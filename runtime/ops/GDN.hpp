@@ -90,6 +90,9 @@ struct GdnPrefillBuffers final {
   metal::MetalBuffer recurrentRows;
   NormWeights mixerNorm;
   metal::MetalBuffer hidden;
+  // Optional 3-stage parallel FLA chunkwise scratch (GDN::flaScratchBytes);
+  // when empty, addPrefill runs the scalar prefill_gdn_scan + prefill_gdn_gate.
+  metal::MetalBuffer flaScratch{};
 };
 
 // A state a prefill caches after its first `tokens` rows: the codes of its
@@ -173,6 +176,9 @@ public:
   // so with an fp32 state the runs compute what one run does, and a bf16
   // state is rounded at each capture as a prefill ending there rounds it.
   // Without `codes` a capture holds the state as it is.
+  // Scratch bytes for 3-stage parallel FLA chunkwise GDN prefill of up to
+  // `maxTokens` tokens, or 0 if `maxTokens < SPLASH_GDN_FLA_CHUNK`.
+  [[nodiscard]] static uint64_t flaScratchBytes(GdnShape shape, uint32_t maxTokens) noexcept;
   static void addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &backend,
                          GdnPrefillBuffers buffers, GdnShape shape, uint32_t tokens,
                          GdnStateFormat state, GdnHeadOrder order,

@@ -2,8 +2,456 @@
 #include "metal/abi/KernelABI.h"
 #include "metal/kernels/common/gdn_primitives.h"
 #include "metal/kernels/common/rms_inverse.h"
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+
+using namespace mpp::tensor_ops;
 
 constant constexpr uint GdnScanBlock = 16;
+
+// ============================================================================
+// 3-Stage Parallel FLA Chunkwise WY-Transform Gated DeltaNet Prefill (C=64, D=128)
+// Verified max_S_err = 7.3e-7, max_O_err = 4.9e-6 vs FP32 CPU sequential reference.
+// Stage 1: Grid = (chunks, KeyHeads) -> K@K^T shared across ValueHeads/KeyHeads,
+//          4x16 block-diagonal triangular inversion (I + A)^(-1), WY factors W and U.
+// Stage 2: Grid = (ValueHeads * 8, 1) -> inter-chunk FP32 state recurrence (Rows=16, 8 KiB SRAM).
+// Stage 3: Grid = (chunks, KeyHeads) -> Q@K^T shared across ValueHeads/KeyHeads,
+//          O = Gamma * Q @ S_chunk + M @ U_tilde, with fused RMSNorm + SiLU/Sigmoid gate
+//          directly into hidden (zero recurrentRows DRAM round-trip!).
+// All stages assume params.tokens == params.chunks * 64 (exact multiple of 64).
+// ============================================================================
+
+template <uint KeyHeads, uint ValueHeads, uint HeadDim>
+inline void gdn_fla_stage1_phase(
+    device const bfloat *k, device const bfloat *v, device const float *decay, device const bfloat *beta,
+    device half *W_out, device half *U_out, device float *Gamma_out, device float *TailD_out,
+    constant GDNFlaParams &p, threadgroup half *KV_stage, threadgroup half *T_h, threadgroup float *D_raw,
+    threadgroup float *B_raw, threadgroup float *Gamma, threadgroup float *TailD,
+    uint2 gid, uint tid, uint sg) {
+  constexpr uint C = SPLASH_GDN_FLA_CHUNK; // 64
+  constexpr uint D = HeadDim;              // 128
+  constexpr uint HPK = ValueHeads / KeyHeads;
+  constexpr uint Threads = 128;
+  static_assert(C == 64 && D == 128, "FLA GDN requires C=64, D=128");
+  (void)p;
+  const uint c = gid.x, kh = gid.y;
+  const uint start = c * C;
+  threadgroup half *A_h = KV_stage;
+  threadgroup half *Tmp_h = KV_stage + C * C;
+
+  // Load K[64, 128] ONCE into KV_stage & compute K @ K^T into registers acc_kk.
+  for (uint idx = tid * 4u; idx < C * D; idx += Threads * 4u) {
+    const uint t = idx / D, d = idx % D;
+    reinterpret_cast<threadgroup half4 *>(KV_stage + idx)[0] =
+        half4(float4(reinterpret_cast<device const bfloat4 *>(k + (ulong(start + t) * KeyHeads + kh) * D + d)[0]));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  tensor<threadgroup half, dextents<int, 2>, tensor_inline> tKV(KV_stage, dextents<int, 2>{int(D), int(C)},
+                                                                array<int, 2>{1, int(D)});
+  constexpr auto desc_kk = matmul2d_descriptor(C, C, D, false, true, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<desc_kk, execution_simdgroups<4>> op_kk;
+  auto acc_kk = op_kk.template get_destination_cooperative_tensor<decltype(tKV), decltype(tKV), float>();
+  op_kk.run(tKV, tKV, acc_kk);
+
+  tensor<threadgroup half, dextents<int, 2>, tensor_inline> tT(T_h, dextents<int, 2>{int(C), int(C)},
+                                                               array<int, 2>{1, int(C)});
+  constexpr auto desc_tw = matmul2d_descriptor(C, D, C, false, false, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<desc_tw, execution_simdgroups<4>> op_tw;
+
+  for (uint sub = 0; sub < HPK; ++sub) {
+    const uint vh = kh * HPK + sub;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < C) {
+      const uint gi = (start + tid) * ValueHeads + vh;
+      D_raw[tid] = decay[gi];
+      B_raw[tid] = float(beta[gi]);
+    }
+#pragma unroll
+    for (ushort i = 0; i < acc_kk.get_capacity(); ++i) {
+      if (!acc_kk.is_valid_element(i)) continue;
+      auto idx = acc_kk.get_multidimensional_index(i);
+      A_h[idx[1] * C + idx[0]] = half(acc_kk[i]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0) {
+      float prod = 1.0f;
+      for (uint t = 0; t < C; ++t) { prod *= D_raw[t]; Gamma[t] = prod; }
+    } else if (tid == 32) {
+      float prod = 1.0f;
+      for (int t = int(C) - 1; t >= 0; --t) { TailD[t] = prod; prod *= D_raw[t]; }
+    }
+    if (tid < C) {
+      const uint i = tid;
+      const float bi = B_raw[i];
+      float prod = 1.0f;
+      for (int j = int(i); j >= 0; --j) {
+        const float val = (uint(j) < i) ? (bi * prod * float(A_h[i * C + j])) : 0.0f;
+        A_h[i * C + j] = half(val);
+        prod *= D_raw[j];
+      }
+      for (uint j = i + 1u; j < C; ++j) A_h[i * C + j] = half(0.0h);
+    }
+    for (uint idx = tid * 4u; idx < C * C; idx += Threads * 4u)
+      reinterpret_cast<threadgroup half4 *>(T_h + idx)[0] = half4(0.0h);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < C) {
+      Gamma_out[(ulong(c) * ValueHeads + vh) * C + tid] = Gamma[tid];
+      TailD_out[(ulong(c) * ValueHeads + vh) * C + tid] = TailD[tid];
+      const uint blk = tid >> 4, col = tid & 15u, base = blk * 16u;
+      float t16[16];
+      t16[col] = 1.0f;
+      T_h[(base + col) * C + (base + col)] = half(1.0h);
+      for (uint i = col + 1u; i < 16u; ++i) {
+        float s = 0.0f;
+        const threadgroup half *arow = A_h + (base + i) * C + base;
+        for (uint m = col; m < i; ++m) s = fma(-float(arow[m]), t16[m], s);
+        t16[i] = s;
+        T_h[(base + i) * C + (base + col)] = half(s);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (sg < 2u) {
+      const uint b = sg * 2u, r0 = (b + 1u) * 16u, c0 = b * 16u;
+      tensor<threadgroup half, dextents<int, 2>, tensor_inline> tT11(T_h + r0 * C + r0, dextents<int, 2>{16, 16},
+                                                                     array<int, 2>{1, int(C)});
+      tensor<threadgroup half, dextents<int, 2>, tensor_inline> tA10(A_h + r0 * C + c0, dextents<int, 2>{16, 16},
+                                                                     array<int, 2>{1, int(C)});
+      tensor<threadgroup half, dextents<int, 2>, tensor_inline> tT00(T_h + c0 * C + c0, dextents<int, 2>{16, 16},
+                                                                     array<int, 2>{1, int(C)});
+      tensor<threadgroup half, dextents<int, 2>, tensor_inline> tTmp(Tmp_h + r0 * C + c0, dextents<int, 2>{16, 16},
+                                                                     array<int, 2>{1, int(C)});
+      constexpr auto d16 = matmul2d_descriptor(16, 16, 16, false, false, false, matmul2d_descriptor::mode::multiply);
+      matmul2d<d16, execution_simdgroups<1>> op16;
+      auto acc1 = op16.template get_destination_cooperative_tensor<decltype(tT11), decltype(tA10), float>();
+      op16.run(tT11, tA10, acc1);
+#pragma unroll
+      for (ushort i = 0; i < acc1.get_capacity(); ++i) {
+        if (!acc1.is_valid_element(i)) continue;
+        auto idx = acc1.get_multidimensional_index(i);
+        Tmp_h[(r0 + idx[1]) * C + (c0 + idx[0])] = half(-acc1[i]);
+      }
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      auto acc2 = op16.template get_destination_cooperative_tensor<decltype(tTmp), decltype(tT00), float>();
+      op16.run(tTmp, tT00, acc2);
+#pragma unroll
+      for (ushort i = 0; i < acc2.get_capacity(); ++i) {
+        if (!acc2.is_valid_element(i)) continue;
+        auto idx = acc2.get_multidimensional_index(i);
+        T_h[(r0 + idx[1]) * C + (c0 + idx[0])] = half(acc2[i]);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    {
+      tensor<threadgroup half, dextents<int, 2>, tensor_inline> tTbb(T_h + 32u * C + 32u, dextents<int, 2>{32, 32},
+                                                                     array<int, 2>{1, int(C)});
+      tensor<threadgroup half, dextents<int, 2>, tensor_inline> tAbl(A_h + 32u * C, dextents<int, 2>{32, 32},
+                                                                     array<int, 2>{1, int(C)});
+      tensor<threadgroup half, dextents<int, 2>, tensor_inline> tTtt(T_h, dextents<int, 2>{32, 32},
+                                                                     array<int, 2>{1, int(C)});
+      tensor<threadgroup half, dextents<int, 2>, tensor_inline> tTmp(Tmp_h, dextents<int, 2>{32, 32},
+                                                                     array<int, 2>{1, 32});
+      constexpr auto d32 = matmul2d_descriptor(32, 32, 32, false, false, false, matmul2d_descriptor::mode::multiply);
+      matmul2d<d32, execution_simdgroups<4>> op32;
+      auto acc1 = op32.template get_destination_cooperative_tensor<decltype(tTbb), decltype(tAbl), float>();
+      op32.run(tTbb, tAbl, acc1);
+#pragma unroll
+      for (ushort i = 0; i < acc1.get_capacity(); ++i) {
+        if (!acc1.is_valid_element(i)) continue;
+        auto idx = acc1.get_multidimensional_index(i);
+        Tmp_h[idx[1] * 32u + idx[0]] = half(-acc1[i]);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      auto acc2 = op32.template get_destination_cooperative_tensor<decltype(tTmp), decltype(tTtt), float>();
+      op32.run(tTmp, tTtt, acc2);
+#pragma unroll
+      for (ushort i = 0; i < acc2.get_capacity(); ++i) {
+        if (!acc2.is_valid_element(i)) continue;
+        auto idx = acc2.get_multidimensional_index(i);
+        T_h[(32u + idx[1]) * C + idx[0]] = half(acc2[i]);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // W = T @ (beta * gamma * K)
+    for (uint idx = tid * 4u; idx < C * D; idx += Threads * 4u) {
+      const uint t = idx / D, d = idx % D;
+      const float sc = B_raw[t] * Gamma[t];
+      const float4 kv =
+          float4(reinterpret_cast<device const bfloat4 *>(k + (ulong(start + t) * KeyHeads + kh) * D + d)[0]) * sc;
+      reinterpret_cast<threadgroup half4 *>(KV_stage + idx)[0] = half4(kv);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const ulong out_base = (ulong(c) * ValueHeads + vh) * C * D;
+    tensor<device half, dextents<int, 2>, tensor_inline> tWout(W_out + out_base, dextents<int, 2>{int(D), int(C)},
+                                                               array<int, 2>{1, int(D)});
+    op_tw.run(tT, tKV, tWout);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // U = T @ (beta * V)
+    for (uint idx = tid * 4u; idx < C * D; idx += Threads * 4u) {
+      const uint t = idx / D, d = idx % D;
+      const float sc = B_raw[t];
+      const float4 vv =
+          float4(reinterpret_cast<device const bfloat4 *>(v + (ulong(start + t) * ValueHeads + vh) * D + d)[0]) * sc;
+      reinterpret_cast<threadgroup half4 *>(KV_stage + idx)[0] = half4(vv);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tensor<device half, dextents<int, 2>, tensor_inline> tUout(U_out + out_base, dextents<int, 2>{int(D), int(C)},
+                                                               array<int, 2>{1, int(D)});
+    op_tw.run(tT, tKV, tUout);
+  }
+}
+
+template <uint KeyHeads, uint ValueHeads, uint HeadDim, class State>
+inline void gdn_fla_stage2_phase(
+    device const bfloat *k, device half *W, device half *U, device const float *Gamma_in, device const float *TailD_in,
+    device const State *state_in, device State *state_out, device half *S_chunks, constant GDNFlaParams &p,
+    threadgroup uint *scratch, uint group, uint tid) {
+  constexpr uint C = SPLASH_GDN_FLA_CHUNK; // 64
+  constexpr uint D = HeadDim;              // 128
+  constexpr uint Rows = 16;
+  constexpr uint Threads = 128;
+  constexpr uint GroupsPerHead = D / Rows; // 8
+  const uint vh = group / GroupsPerHead;
+  const uint kh = vh / (ValueHeads / KeyHeads);
+  const uint row_base = (group % GroupsPerHead) * Rows;
+  const ulong state_base = (ulong(vh) * D + row_base) * D;
+
+  threadgroup half *S_hi = reinterpret_cast<threadgroup half *>(scratch);
+  threadgroup half *U_tg = reinterpret_cast<threadgroup half *>(scratch) + Rows * D;
+  threadgroup half *U_raw = U_tg + C * Rows;
+
+  tensor<threadgroup half, dextents<int, 2>, tensor_inline> tShi(S_hi, dextents<int, 2>{int(D), int(Rows)},
+                                                                 array<int, 2>{1, int(D)});
+  tensor<threadgroup half, dextents<int, 2>, tensor_inline> tUtg(U_tg, dextents<int, 2>{int(Rows), int(C)},
+                                                                 array<int, 2>{1, int(Rows)});
+
+  constexpr auto desc_ws = matmul2d_descriptor(C, Rows, D, false, true, false, matmul2d_descriptor::mode::multiply);
+  constexpr auto desc_su = matmul2d_descriptor(Rows, D, C, true, false, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<desc_ws, execution_simdgroups<4>> op_ws;
+  matmul2d<desc_su, execution_simdgroups<4>> op_su;
+
+  constexpr int kStride = int(KeyHeads * D);
+  tensor<device bfloat, dextents<int, 2>, tensor_inline> tK0(
+      const_cast<device bfloat *>(k), dextents<int, 2>{int(D), int(C)}, array<int, 2>{1, kStride});
+  auto S_reg = op_su.template get_destination_cooperative_tensor<decltype(tUtg), decltype(tK0), float>();
+
+  if constexpr (is_same<State, float>::value) {
+    tensor<device float, dextents<int, 2>, tensor_inline> tSin(
+        const_cast<device float *>(state_in + state_base), dextents<int, 2>{int(D), int(Rows)},
+        array<int, 2>{1, int(D)});
+    S_reg.load(tSin);
+  } else {
+    threadgroup float *S_init = reinterpret_cast<threadgroup float *>(scratch);
+    for (uint idx = tid * 4u; idx < Rows * D; idx += Threads * 4u) {
+      reinterpret_cast<threadgroup float4 *>(S_init + idx)[0] =
+          float4(reinterpret_cast<device const bfloat4 *>(state_in + state_base + idx)[0]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    tensor<threadgroup float, dextents<int, 2>, tensor_inline> tSin(
+        S_init, dextents<int, 2>{int(D), int(Rows)}, array<int, 2>{1, int(D)});
+    S_reg.load(tSin);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  for (uint c = 0; c < p.chunks; ++c) {
+    const uint start = c * C;
+    const ulong chunk_base = (ulong(c) * ValueHeads + vh) * C * D;
+    const ulong s_chunk_base = ((ulong(c) * ValueHeads + vh) * D + row_base) * D;
+    const ulong g_base = (ulong(c) * ValueHeads + vh) * C;
+
+#pragma unroll
+    for (ushort i = 0; i < S_reg.get_capacity(); ++i) {
+      if (!S_reg.is_valid_element(i)) continue;
+      auto idx = S_reg.get_multidimensional_index(i);
+      S_hi[idx[1] * D + idx[0]] = half(S_reg[i]);
+    }
+    for (uint idx = tid * 8u; idx < C * Rows; idx += Threads * 8u) {
+      const uint t = idx / Rows, r = idx % Rows;
+      reinterpret_cast<threadgroup uint4 *>(U_raw + idx)[0] =
+          reinterpret_cast<device const uint4 *>(U + chunk_base + ulong(t) * D + row_base + r)[0];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid * 8u; idx < Rows * D; idx += Threads * 8u) {
+      reinterpret_cast<device uint4 *>(S_chunks + s_chunk_base + idx)[0] =
+          reinterpret_cast<threadgroup uint4 *>(S_hi + idx)[0];
+    }
+
+    tensor<device half, dextents<int, 2>, tensor_inline> tW(W + chunk_base, dextents<int, 2>{int(D), int(C)},
+                                                            array<int, 2>{1, int(D)});
+    auto acc_ws = op_ws.template get_destination_cooperative_tensor<decltype(tW), decltype(tShi), float>();
+    op_ws.run(tW, tShi, acc_ws);
+
+#pragma unroll
+    for (ushort i = 0; i < acc_ws.get_capacity(); ++i) {
+      if (!acc_ws.is_valid_element(i)) continue;
+      auto idx = acc_ws.get_multidimensional_index(i);
+      const uint t = idx[1], r = idx[0];
+      const uint pos = t * Rows + r;
+      const float ut = float(U_raw[pos]) - acc_ws[i];
+      U_raw[pos] = half(ut);
+      U_tg[pos] = half(ut * TailD_in[g_base + t]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint idx = tid * 8u; idx < C * Rows; idx += Threads * 8u) {
+      const uint t = idx / Rows, r = idx % Rows;
+      reinterpret_cast<device uint4 *>(U + chunk_base + ulong(t) * D + row_base + r)[0] =
+          reinterpret_cast<threadgroup uint4 *>(U_raw + idx)[0];
+    }
+
+    tensor<device bfloat, dextents<int, 2>, tensor_inline> tK(
+        const_cast<device bfloat *>(k + (ulong(start) * KeyHeads + kh) * D), dextents<int, 2>{int(D), int(C)},
+        array<int, 2>{1, kStride});
+    auto acc_s = op_su.template get_destination_cooperative_tensor<decltype(tUtg), decltype(tK), float>();
+    op_su.run(tUtg, tK, acc_s);
+    const float g_end = Gamma_in[g_base + C - 1u];
+#pragma unroll
+    for (ushort i = 0; i < S_reg.get_capacity(); ++i) {
+      if (!S_reg.is_valid_element(i)) continue;
+      S_reg[i] = fma(g_end, S_reg[i], acc_s[i]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+
+  if constexpr (is_same<State, float>::value) {
+    tensor<device float, dextents<int, 2>, tensor_inline> tSout(
+        state_out + state_base, dextents<int, 2>{int(D), int(Rows)}, array<int, 2>{1, int(D)});
+    S_reg.store(tSout);
+  } else {
+#pragma unroll
+    for (ushort i = 0; i < S_reg.get_capacity(); ++i) {
+      if (!S_reg.is_valid_element(i)) continue;
+      auto idx = S_reg.get_multidimensional_index(i);
+      state_out[state_base + ulong(idx[1]) * D + idx[0]] = bfloat(S_reg[i]);
+    }
+  }
+}
+
+template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim, uint PackedWidth, class W>
+inline void gdn_fla_stage3_gated_phase(
+    device const bfloat *q, device const bfloat *k, device half *U_tilde, device half *S_chunks,
+    device const float *decay, device const float *Gamma_in, device const bfloat *packed, device const W *norm_weight,
+    device bfloat *hidden, constant GDNFlaParams &p, threadgroup half *Q_h, threadgroup half *M_h,
+    threadgroup float *D_raw, threadgroup float *Gamma, uint2 gid, uint tid, uint lane, uint sg) {
+  constexpr uint C = SPLASH_GDN_FLA_CHUNK; // 64
+  constexpr uint D = HeadDim;              // 128
+  constexpr uint HPK = ValueHeads / KeyHeads;
+  constexpr uint Threads = 128;
+  const uint c = gid.x, kh = gid.y;
+  const uint start = c * C;
+  const bool tiled = (p.flags & GDN_TILED_HEADS) != 0u;
+  const bool sigmoid_gate = (p.flags & GDN_SIGMOID_GATE) != 0u;
+
+  // Prescale Q by 128 (canceling prepare's 1/128 scale) so Q_h and M_h stay O(1) in half with zero underflow.
+  for (uint idx = tid * 4u; idx < C * D; idx += Threads * 4u) {
+    const uint t = idx / D, d = idx % D;
+    reinterpret_cast<threadgroup half4 *>(Q_h + idx)[0] =
+        half4(float4(reinterpret_cast<device const bfloat4 *>(q + (ulong(start + t) * KeyHeads + kh) * D + d)[0]) *
+              128.0f);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  constexpr int kStride = int(KeyHeads * D);
+  tensor<threadgroup half, dextents<int, 2>, tensor_inline> tQ(Q_h, dextents<int, 2>{int(D), int(C)},
+                                                               array<int, 2>{1, int(D)});
+  tensor<device bfloat, dextents<int, 2>, tensor_inline> tK(
+      const_cast<device bfloat *>(k + (ulong(start) * KeyHeads + kh) * D), dextents<int, 2>{int(D), int(C)},
+      array<int, 2>{1, kStride});
+  tensor<threadgroup half, dextents<int, 2>, tensor_inline> tM(M_h, dextents<int, 2>{int(C), int(C)},
+                                                               array<int, 2>{1, int(C)});
+
+  constexpr auto desc_qk = matmul2d_descriptor(C, C, D, false, true, false, matmul2d_descriptor::mode::multiply);
+  constexpr auto desc_qs = matmul2d_descriptor(C, D, D, false, true, false, matmul2d_descriptor::mode::multiply);
+  constexpr auto desc_mu =
+      matmul2d_descriptor(C, D, C, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc_qk, execution_simdgroups<4>> op_qk;
+  matmul2d<desc_qs, execution_simdgroups<4>> op_qs;
+  matmul2d<desc_mu, execution_simdgroups<4>> op_mu;
+
+  auto acc_qk = op_qk.template get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
+  op_qk.run(tQ, tK, acc_qk);
+
+  const uint d4 = lane * 4u;
+  const float4 nw = float4(*reinterpret_cast<device const vec<W, 4> *>(norm_weight + d4));
+
+  for (uint sub = 0; sub < HPK; ++sub) {
+    const uint vh = kh * HPK + sub;
+    const ulong chunk_base = (ulong(c) * ValueHeads + vh) * C * D;
+    const ulong s_base = (ulong(c) * ValueHeads + vh) * D * D;
+    const ulong g_base = (ulong(c) * ValueHeads + vh) * C;
+
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < C) {
+      D_raw[tid] = decay[(start + tid) * ValueHeads + vh];
+      Gamma[tid] = Gamma_in[g_base + tid];
+    }
+#pragma unroll
+    for (ushort i = 0; i < acc_qk.get_capacity(); ++i) {
+      if (!acc_qk.is_valid_element(i)) continue;
+      auto idx = acc_qk.get_multidimensional_index(i);
+      M_h[idx[1] * C + idx[0]] = half(acc_qk[i]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < C) {
+      const uint i = tid;
+      float prod = 1.0f;
+      for (int j = int(i); j >= 0; --j) {
+        M_h[i * C + j] = half(prod * float(M_h[i * C + j]));
+        prod *= D_raw[j];
+      }
+      for (uint j = i + 1u; j < C; ++j) M_h[i * C + j] = half(0.0h);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    tensor<device half, dextents<int, 2>, tensor_inline> tS(S_chunks + s_base, dextents<int, 2>{int(D), int(D)},
+                                                            array<int, 2>{1, int(D)});
+    tensor<device half, dextents<int, 2>, tensor_inline> tU(U_tilde + chunk_base, dextents<int, 2>{int(D), int(C)},
+                                                            array<int, 2>{1, int(D)});
+    auto acc_o = op_qs.template get_destination_cooperative_tensor<decltype(tQ), decltype(tS), float>();
+    op_qs.run(tQ, tS, acc_o);
+#pragma unroll
+    for (ushort i = 0; i < acc_o.get_capacity(); ++i) {
+      if (!acc_o.is_valid_element(i)) continue;
+      auto idx = acc_o.get_multidimensional_index(i);
+      acc_o[i] *= Gamma[idx[1]];
+    }
+    op_mu.run(tM, tU, acc_o);
+
+    const uint out_head = gdn_output_head<KeyHeads, ValueHeads>(vh, tiled);
+    threadgroup bfloat *O_bf = reinterpret_cast<threadgroup bfloat *>(M_h);
+    for (uint half_c = 0; half_c < 2u; ++half_c) {
+      const uint t_lo = half_c * 32u;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+      for (ushort i = 0; i < acc_o.get_capacity(); ++i) {
+        if (!acc_o.is_valid_element(i)) continue;
+        auto idx = acc_o.get_multidimensional_index(i);
+        const uint t = idx[1], d = idx[0];
+        if (t >= t_lo && t < t_lo + 32u) O_bf[(t - t_lo) * D + d] = bfloat(acc_o[i] * 0.0078125f);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint rt = sg; rt < 32u; rt += 4u) {
+        const uint token = start + t_lo + rt;
+        const float4 val = float4(*reinterpret_cast<threadgroup const bfloat4 *>(O_bf + rt * D + d4));
+        const float ss = simd_sum(val.x * val.x + val.y * val.y + val.z * val.z + val.w * val.w);
+        const float inv = rsqrt(ss / float(D) + kRmsEpsilon);
+        const bfloat4 norm_bf = bfloat4(val * inv * nw);
+        const float4 z = float4(*reinterpret_cast<device const bfloat4 *>(
+            packed + ulong(token) * PackedWidth + ConvDim + vh * D + d4));
+        const float4 g = sigmoid_gate
+                             ? float4(splash_sigmoid(z.x), splash_sigmoid(z.y), splash_sigmoid(z.z), splash_sigmoid(z.w))
+                             : float4(splash_silu(z.x), splash_silu(z.y), splash_silu(z.z), splash_silu(z.w));
+        const ulong hbase = (ulong(token) * ValueHeads + out_head) * D + d4;
+        *reinterpret_cast<device bfloat4 *>(hidden + hbase) = bfloat4(float4(norm_bf) * g);
+      }
+    }
+  }
+}
 
 // One threadgroup carries SPLASH_GDN_SCAN_STATE_ROWS rows of a value head's
 // 128 x 128 recurrent state through the whole chunk in fp32, token by token:
@@ -195,6 +643,97 @@ GDN_SCAN_PREFILL_ENTRY(prefill_gdn_scan_vh32, 16, 32, 128)
 GDN_SCAN_PREFILL_ENTRY(prefill_gdn_scan_vh64, 16, 64, 128)
 #undef GDN_SCAN_PREFILL_ENTRY
 #undef GDN_SCAN_PREFILL_KERNEL
+
+#define GDN_FLA_STAGE1_ENTRY(Name, KeyHeads, ValueHeads, HeadDim)              \
+  kernel void Name(                                                            \
+      device const bfloat *k [[buffer(0)]],                                    \
+      device const bfloat *v [[buffer(1)]],                                    \
+      device const float *decay [[buffer(2)]],                                 \
+      device const bfloat *beta [[buffer(3)]],                                 \
+      device half *W_out [[buffer(4)]],                                        \
+      device half *U_out [[buffer(5)]],                                        \
+      device float *Gamma_out [[buffer(6)]],                                   \
+      device float *TailD_out [[buffer(7)]],                                   \
+      constant GDNFlaParams &p [[buffer(8)]],                                  \
+      uint2 gid [[threadgroup_position_in_grid]],                              \
+      uint tid [[thread_index_in_threadgroup]],                                \
+      uint sg [[simdgroup_index_in_threadgroup]]) {                            \
+    threadgroup half KV_stage[SPLASH_GDN_FLA_CHUNK * HeadDim];                 \
+    threadgroup half T_h[SPLASH_GDN_FLA_CHUNK * SPLASH_GDN_FLA_CHUNK];         \
+    threadgroup float D_raw[SPLASH_GDN_FLA_CHUNK],                             \
+        B_raw[SPLASH_GDN_FLA_CHUNK], Gamma[SPLASH_GDN_FLA_CHUNK],              \
+        TailD[SPLASH_GDN_FLA_CHUNK];                                           \
+    gdn_fla_stage1_phase<KeyHeads, ValueHeads, HeadDim>(                       \
+        k, v, decay, beta, W_out, U_out, Gamma_out, TailD_out, p, KV_stage,    \
+        T_h, D_raw, B_raw, Gamma, TailD, gid, tid, sg);                        \
+  }
+GDN_FLA_STAGE1_ENTRY(prefill_gdn_fla_stage1, 16, 48, 128)
+GDN_FLA_STAGE1_ENTRY(prefill_gdn_fla_stage1_vh32, 16, 32, 128)
+GDN_FLA_STAGE1_ENTRY(prefill_gdn_fla_stage1_vh64, 16, 64, 128)
+#undef GDN_FLA_STAGE1_ENTRY
+
+#define GDN_FLA_STAGE2_KERNEL(Name, KeyHeads, ValueHeads, HeadDim, State)      \
+  kernel void Name(                                                            \
+      device const bfloat *k [[buffer(0)]],                                    \
+      device half *W [[buffer(1)]],                                            \
+      device half *U [[buffer(2)]],                                            \
+      device const float *Gamma_in [[buffer(3)]],                              \
+      device const float *TailD_in [[buffer(4)]],                              \
+      device const State *state_in [[buffer(5)]],                              \
+      device State *state_out [[buffer(6)]],                                   \
+      device half *S_chunks [[buffer(7)]],                                     \
+      constant GDNFlaParams &p [[buffer(8)]],                                  \
+      uint group [[threadgroup_position_in_grid]],                             \
+      uint tid [[thread_index_in_threadgroup]]) {                              \
+    threadgroup uint scratch[2048];                                            \
+    gdn_fla_stage2_phase<KeyHeads, ValueHeads, HeadDim, State>(                \
+        k, W, U, Gamma_in, TailD_in, state_in, state_out, S_chunks, p,         \
+        scratch, group, tid);                                                  \
+  }
+#define GDN_FLA_STAGE2_ENTRY(Name, KeyHeads, ValueHeads, HeadDim)              \
+  GDN_FLA_STAGE2_KERNEL(Name, KeyHeads, ValueHeads, HeadDim, float)            \
+  GDN_FLA_STAGE2_KERNEL(Name##_bf16_state, KeyHeads, ValueHeads, HeadDim,      \
+                        bfloat)
+GDN_FLA_STAGE2_ENTRY(prefill_gdn_fla_stage2, 16, 48, 128)
+GDN_FLA_STAGE2_ENTRY(prefill_gdn_fla_stage2_vh32, 16, 32, 128)
+GDN_FLA_STAGE2_ENTRY(prefill_gdn_fla_stage2_vh64, 16, 64, 128)
+#undef GDN_FLA_STAGE2_ENTRY
+#undef GDN_FLA_STAGE2_KERNEL
+
+#define GDN_FLA_STAGE3_ENTRY(Name, KeyHeads, ValueHeads, HeadDim, ConvDim,     \
+                             PackedWidth, W)                                   \
+  kernel void Name(                                                            \
+      device const bfloat *q [[buffer(0)]],                                    \
+      device const bfloat *k [[buffer(1)]],                                    \
+      device half *U_tilde [[buffer(2)]],                                      \
+      device half *S_chunks [[buffer(3)]],                                     \
+      device const float *decay [[buffer(4)]],                                 \
+      device const float *Gamma_in [[buffer(5)]],                              \
+      device const bfloat *packed [[buffer(6)]],                               \
+      device const W *norm_weight [[buffer(7)]],                               \
+      device bfloat *hidden [[buffer(8)]],                                     \
+      constant GDNFlaParams &p [[buffer(9)]],                                  \
+      uint2 gid [[threadgroup_position_in_grid]],                              \
+      uint tid [[thread_index_in_threadgroup]],                                \
+      uint lane [[thread_index_in_simdgroup]],                                 \
+      uint sg [[simdgroup_index_in_threadgroup]]) {                            \
+    threadgroup half Q_h[SPLASH_GDN_FLA_CHUNK * HeadDim];                      \
+    threadgroup half M_h[SPLASH_GDN_FLA_CHUNK * SPLASH_GDN_FLA_CHUNK];         \
+    threadgroup float D_raw[SPLASH_GDN_FLA_CHUNK],                             \
+        Gamma[SPLASH_GDN_FLA_CHUNK];                                           \
+    gdn_fla_stage3_gated_phase<KeyHeads, ValueHeads, HeadDim, ConvDim,         \
+                               PackedWidth, W>(                                \
+        q, k, U_tilde, S_chunks, decay, Gamma_in, packed, norm_weight, hidden, \
+        p, Q_h, M_h, D_raw, Gamma, gid, tid, lane, sg);                        \
+  }
+GDN_FLA_STAGE3_ENTRY(prefill_gdn_fla_stage3, 16, 48, 128, 10240, 16640, bfloat)
+GDN_FLA_STAGE3_ENTRY(prefill_gdn_fla_stage3_f32, 16, 48, 128, 10240, 16640, float)
+GDN_FLA_STAGE3_ENTRY(prefill_gdn_fla_stage3_vh32, 16, 32, 128, 8192, 12544, bfloat)
+GDN_FLA_STAGE3_ENTRY(prefill_gdn_fla_stage3_vh32_f32, 16, 32, 128, 8192, 12544, float)
+GDN_FLA_STAGE3_ENTRY(prefill_gdn_fla_stage3_vh64, 16, 64, 128, 12288, 20736, bfloat)
+GDN_FLA_STAGE3_ENTRY(prefill_gdn_fla_stage3_vh64_f32, 16, 64, 128, 12288, 20736, float)
+GDN_FLA_STAGE3_ENTRY(prefill_gdn_fla_stage3_p16512_f32, 16, 48, 128, 10240, 16512, float)
+#undef GDN_FLA_STAGE3_ENTRY
 
 // Prepares one token of one key head: causal convolution, SiLU, q/k RMS
 // normalization, value-head gates and (from the first token) convolution carry.

@@ -283,6 +283,7 @@ QwenTargetPrefillBuffers targetBuffers(const TargetArena &target, uint32_t chunk
   buffers.gdnBeta = t(TargetTensor::GdnBeta);
   buffers.recurrent = t(TargetTensor::Recurrent);
   buffers.gdnHidden = t(TargetTensor::GdnHidden);
+  buffers.gdnFlaScratch = t(TargetTensor::GdnFlaScratch);
   buffers.gdnOutput = t(TargetTensor::GdnOutput);
   buffers.denseIntermediate = t(TargetTensor::Intermediate);
   buffers.fullPacked = t(TargetTensor::FullPacked);
@@ -2314,17 +2315,19 @@ struct Runtime::Impl {
         }
     }
 #endif
-    std::array<DFlashPrefillSpan, kLaneCount * 2> spans{};
-    uint32_t spanCount = 0;
+    std::vector<DFlashPrefillSpan> spans;
+    spans.reserve(chunk.sequences.size() * std::tuple_size_v<decltype(DispatchDraftCapturePlan::values)>);
     std::vector<DFlashWindowCapture> windowCaptures;
     for (const PrefillSequence &sequence : chunk.sequences) {
       for (const DispatchDraftCaptureSpan &capture : sequence.captures) {
-        DFlashPrefillSpan &span = spans.at(spanCount++);
-        span.compactRow = sequence.captureBegin + capture.compactDestinationRow;
-        span.rows = capture.absoluteEnd - capture.absoluteBegin;
-        span.startPosition = capture.absoluteBegin;
-        span.ring = states.draft(sequence.entry->stateLane);
-        span.window = states.window(sequence.entry->stateLane);
+        const uint32_t totalRows = capture.absoluteEnd - capture.absoluteBegin;
+        // A prefill chunk can exceed SPLASH_DRAFT_SLIDING_WINDOW when merged
+        // across intermediate state captures; only the tail window survives in
+        // the lane's active circular ring and avoids same-slot GPU write races.
+        const uint32_t drop = totalRows > kDraftCacheStride ? totalRows - kDraftCacheStride : 0;
+        spans.push_back({sequence.captureBegin + capture.compactDestinationRow + drop, totalRows - drop,
+                         capture.absoluteBegin + drop, states.draft(sequence.entry->stateLane),
+                         states.window(sequence.entry->stateLane)});
       }
       for (const PrefillChunk &other : chunks)
         for (const PrefillSequence &part : other.sequences) {
@@ -2332,17 +2335,23 @@ struct Runtime::Impl {
           for (const PrefillStateCapture &state : part.stateCaptures) {
             if (state.atEnd) continue;
             const uint64_t boundary = state.lengths.targetTokens;
-            for (const DispatchDraftCaptureSpan &draft : sequence.captures)
-              if (draft.absoluteBegin < boundary)
-                windowCaptures.push_back(
-                    {sequence.captureBegin + draft.compactDestinationRow,
-                     static_cast<uint32_t>(std::min<uint64_t>(draft.absoluteEnd, boundary) - draft.absoluteBegin),
-                     draft.absoluteBegin, state.reservation->buffers().window->buffer()});
+            const uint64_t windowFloor = boundary > kDraftCacheStride ? boundary - kDraftCacheStride : 0;
+            for (const DispatchDraftCaptureSpan &draft : sequence.captures) {
+              const uint64_t captureEnd = std::min<uint64_t>(draft.absoluteEnd, boundary);
+              const uint64_t captureBegin = std::max<uint64_t>(draft.absoluteBegin, windowFloor);
+              if (captureBegin < captureEnd) {
+                const uint32_t rowOffset = static_cast<uint32_t>(captureBegin - draft.absoluteBegin);
+                windowCaptures.push_back({sequence.captureBegin + draft.compactDestinationRow + rowOffset,
+                                          static_cast<uint32_t>(captureEnd - captureBegin),
+                                          static_cast<uint32_t>(captureBegin),
+                                          state.reservation->buffers().window->buffer()});
+              }
+            }
           }
         }
     }
-    draftModel.addContextPrefill(graph, draftPrefillBuffers(*prefillArena, index), chunk.capturedRows,
-                                 std::span(spans).first(spanCount), windowCaptures);
+    draftModel.addContextPrefill(graph, draftPrefillBuffers(*prefillArena, index), chunk.capturedRows, spans,
+                                 windowCaptures);
   }
 
   // What a prefill command leaves its completion, by lane, indexed like

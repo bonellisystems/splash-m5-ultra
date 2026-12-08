@@ -95,11 +95,11 @@ template <class Layout, class Layer> struct QwenTargetWeights final : QwenTarget
 // fragments: the decode arena's row and target step tensors, and a target's
 // own step scratch (Qwen4Steps).
 [[nodiscard]] constexpr uint32_t decodeStorageRows(uint32_t lanes) noexcept {
-  static_assert(ExecutionLimits::stepRows(SPLASH_MAXIMUM_BATCH_WIDTH) <= ops::kMaximumStagedRows,
-                "the decode tiles hold a decode step of the most lanes");
   const uint32_t rows = ExecutionLimits::stepRows(lanes);
-  return std::max({ops::stagedStorageRows(rows, false), ops::stagedStorageRows(rows, false, true),
-                   ops::matrixStorageRows(rows)});
+  if (rows <= ops::kMaximumStagedRows)
+    return std::max({ops::stagedStorageRows(rows, false), ops::stagedStorageRows(rows, false, true),
+                     ops::matrixStorageRows(rows)});
+  return (rows + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS * GGUF_PREFILL_ROWS;
 }
 
 // Runtime-visible tensor geometry shared by the supported Qwen hybrid
@@ -281,7 +281,9 @@ struct QwenTargetPrefillSequence final {
   std::span<const metal::MetalBuffer> convolutionOut;
   std::span<const metal::MetalBuffer> recurrentIn;
   std::span<const metal::MetalBuffer> recurrentOut;
-  std::array<QwenTargetPrefillCapture, 2> captures{};
+  std::array<QwenTargetPrefillCapture,
+             std::tuple_size_v<decltype(DispatchDraftCapturePlan::values)>>
+      captures{};
   uint32_t captureCount = 0;
   // In row order, each inside (0, rows): a cached state's cell, whose
   // recurrent views are codes (ops::StateCodec).
@@ -310,6 +312,7 @@ struct QwenTargetPrefillBuffers final {
   metal::MetalBuffer gdnBeta;
   metal::MetalBuffer recurrent;
   metal::MetalBuffer gdnHidden;
+  metal::MetalBuffer gdnFlaScratch;
   metal::MetalBuffer gdnOutput;
   metal::MetalBuffer denseGateScratch;
   metal::MetalBuffer denseIntermediate;

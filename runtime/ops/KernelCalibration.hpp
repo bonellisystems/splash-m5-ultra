@@ -641,7 +641,10 @@ inline constexpr AttentionCalibration kApple9SmallAttention = [] {
 inline constexpr uint32_t kApple10ProGpuCores = 16;
 // From as many cores an M5 Pro runs 64-row tiles from 64 routes an expert.
 inline constexpr uint32_t kApple10ProMoeFromCores = 20;
+// 64- and 80-core M5 Ultra GPUs (1.2 TB/s) also benefit from 64-row MoE tiles.
+inline constexpr uint32_t kApple10UltraGpuCores = 64;
 inline constexpr MoeCalibration kApple10ProMoe{.wideTileRoutes = 64};
+inline constexpr MoeCalibration kApple10UltraMoe{.wideTileRoutes = 48};
 inline constexpr MoeCalibration kApple10SixteenCoreMoe{.wideTileRoutes = 128};
 inline constexpr MoeCalibration kThirtyTwoRowMoe{.wideTileRoutes = kNever};
 // The expert passes' K partitions follow the staged tile's wave law (they are
@@ -724,9 +727,11 @@ inline KernelCalibration KernelCalibration::of(const DeviceCapabilities &device)
   attention.cores = cores;
   attention.memoryBytesPerSecond = device.memoryBytesPerSecond;
   const bool pro = gpu == GpuClass::Apple10 && cores >= kApple10ProGpuCores && cores < kApple10LargeGpuCores;
-  MoeCalibration moe = !pro                              ? kThirtyTwoRowMoe
-                       : cores < kApple10ProMoeFromCores ? kApple10SixteenCoreMoe
-                                                         : kApple10ProMoe;
+  const bool ultra = gpu == GpuClass::Apple10 && cores >= kApple10UltraGpuCores;
+  MoeCalibration moe = ultra                              ? kApple10UltraMoe
+                       : !pro                             ? kThirtyTwoRowMoe
+                       : cores < kApple10ProMoeFromCores  ? kApple10SixteenCoreMoe
+                                                          : kApple10ProMoe;
   if (gpu == GpuClass::Apple10) moe.partitions = pro ? kApple10ProMoePartitions : kApple10MoePartitions;
   moe.narrowRows = gpu == GpuClass::Apple9 ? kApple9MoeNarrowRows : kApple10MoeNarrowRows;
   if (gpu != GpuClass::Apple9)

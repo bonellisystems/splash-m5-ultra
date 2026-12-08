@@ -28,6 +28,9 @@ std::array<uint64_t, targetTensorCount> targetTensorBytes(const QwenTargetGeomet
   put(TargetTensor::GdnBeta, bytesFor<uint16_t>(gdnRows * target.gdnValueHeads));
   put(TargetTensor::Recurrent, bytesFor<uint16_t>(gdnRows * target.attentionWidth));
   put(TargetTensor::GdnHidden, bytesFor<uint16_t>(gdnRows * target.attentionWidth));
+  put(TargetTensor::GdnFlaScratch,
+      gdnRows >= SPLASH_GDN_FLA_CHUNK ? ops::GDN::flaScratchBytes(target.gdnShape(), static_cast<uint32_t>(gdnRows))
+                                      : 0);
   put(TargetTensor::Intermediate, bytesFor<uint16_t>(rows * target.intermediateSize));
   put(TargetTensor::FullPacked, bytesFor<uint16_t>(rows * target.packedFullWidth));
   put(TargetTensor::FullQueries,
@@ -336,7 +339,7 @@ uint32_t draftStepLanes(const RuntimeGeometry &geometry, const ops::ExecutionPla
                                       {d.hiddenSize, d.attentionSize}, {d.intermediateSize, d.hiddenSize},
                                       {d.hiddenSize, d.intermediateSize}, {d.selectorRank, d.hiddenSize},
                                       {d.hiddenSize, d.targetHiddenSize()}, {d.contextKvSize(), d.hiddenSize}})
-    storage = std::max(storage, operators.draftLinear().storageRows(rows, draftShape(output, input)));
+    storage = std::max(storage, operators.draftDecodeLinear().storageRows(rows, draftShape(output, input)));
   // The target's vocabulary head and the draft's view of its subset's rows,
   // as the target's weights give them (QwenTargetGeometry::finish).
   for (const ops::ProjectionShape &shape : t.decodeProjections)
@@ -381,7 +384,7 @@ ops::LinearScratchSize DecodeArena::linearScratchSize(
        {d.qkvSize, d.hiddenSize}, {d.hiddenSize, d.attentionSize},
        {d.intermediateSize, d.hiddenSize}, {d.hiddenSize, d.intermediateSize},
        {d.selectorRank, d.hiddenSize}})
-    result.include(operators.draftLinear().scratchSize(shape, geometry.target.lanes * kDraftRows));
+    result.include(operators.draftDecodeLinear().scratchSize(shape, geometry.target.lanes * kDraftRows));
   return result;
 }
 

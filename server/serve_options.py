@@ -39,7 +39,7 @@ DEFAULT_QUEUE_SIZE = 32
 # says otherwise (ExecutionLimits::defaultLanes), and the most it can
 # (SPLASH_MAXIMUM_BATCH_WIDTH).
 DEFAULT_CONCURRENT_REQUESTS = 4
-MAX_CONCURRENT_REQUESTS = 8
+MAX_CONCURRENT_REQUESTS = 32
 # The port both commands serve on unless --port names another, or for the
 # launcher SPLASH_PORT does.
 DEFAULT_PORT = 8000
@@ -1095,6 +1095,31 @@ SERVE_OPTIONS = (
         needs="loops",
     ),
     ServeOption(
+        "--loop-cd-omega",
+        "requests",
+        dict(
+            type=float,
+            default=None,
+            metavar="FLOAT",
+            help="override the loop adapter's contrastive decoding strength "
+            "omega at core_end (in [-1.0, 2.0]; default: manifest value, 0.0)",
+        ),
+        engine=EngineArgument("--loop-cd-omega"),
+        needs="loops",
+    ),
+    ServeOption(
+        "--loop-cd-ref",
+        "requests",
+        dict(
+            choices=("first", "prev"),
+            default=None,
+            help="override the loop adapter's contrastive decoding reference "
+            "pass (first or prev; default: manifest value)",
+        ),
+        engine=EngineArgument("--loop-cd-ref"),
+        needs="loops",
+    ),
+    ServeOption(
         "--verify-rows",
         "requests",
         dict(
@@ -1176,6 +1201,8 @@ def check_serve_arguments(parser, args):
             "the effort of requests that set none, and --reasoning-effort "
             "(SPLASH_REASONING_EFFORT) leaves none: it sets every request's"
         )
+    if (args.loop_cd_omega is not None or args.loop_cd_ref is not None) and not args.loop_adapter:
+        parser.error("--loop-cd-omega and --loop-cd-ref require --loop-adapter")
 
 
 def serve_argv(args):

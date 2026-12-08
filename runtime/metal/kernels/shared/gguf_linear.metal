@@ -81,17 +81,87 @@ inline void gguf_store_gate_up(thread Acc &gate, thread Acc &up, uint splits, ui
 // gguf_prefill_sums hands store(row, column, sum) each sum of the simdgroups' rows, padding rows past `rows` in a
 // simdgroup that owns some among them, the row from the tile's first and the column from output_origin's tile's
 // first of the segment; gguf_prefill_tile stores them into bf16 rows through the GGUF epilogue.
+// Direct bfloat16 staging for FmtBF16 / FmtBF1664: avoids half-precision truncation and float conversion
+// when staging 16-bit bfloat weights into threadgroup memory for prefill matmul2d.
 template <class F, ushort RowsPerSG, ushort Simdgroups, ushort TileN, ushort KS, class Store>
-inline void gguf_prefill_sums(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta,
-                              uint input_size, uint output_origin, uint rows, threadgroup half *stage,
-                              threadgroup half2 *tl, uint simd_lane, uint simd_group, Store store) {
-  const bool owns_rows = simd_group * RowsPerSG < rows;   // uniform per simdgroup
+inline void gguf_prefill_bf16_sums_range(device bfloat *input, device uchar *w0, device uchar *meta,
+                                         uint input_size, uint output_origin, uint rows,
+                                         threadgroup half *raw_stage, uint simd_lane, uint simd_group,
+                                         uint step_begin, uint step_end, Store store) {
+  constexpr ushort GPS = KS / 32, Items = TileN * GPS, Threads = Simdgroups * 32,
+                   IPT = (Items + Threads - 1) / Threads;
+  const bool owns_rows = simd_group * RowsPerSG < rows;
   device bfloat *rows_input = input + ulong(simd_group) * RowsPerSG * input_size;
-  auto acc = staged_accumulator<RowsPerSG, TileN, KS>(rows_input, input_size, stage);
+  threadgroup bfloat *stage = reinterpret_cast<threadgroup bfloat *>(raw_stage);
+  auto a = tensor(rows_input, dextents<int, 2>{int(input_size), RowsPerSG}, array<int, 2>{1, int(input_size)});
+  constexpr auto descriptor = matmul2d_descriptor(RowsPerSG, TileN, KS, false, true, false,
+                                                  matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<descriptor, execution_simdgroups<1>> operation;
+  tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> bt0(stage, dextents<int, 2>{KS, TileN}, array<int, 2>{1, KS});
+  tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> bt1(stage + KS * TileN, dextents<int, 2>{KS, TileN}, array<int, 2>{1, KS});
+  auto a0 = a.template slice<KS, RowsPerSG>(0, 0);
+  auto b0 = bt0.slice<KS, TileN>(0, 0), b1 = bt1.slice<KS, TileN>(0, 0);
+  auto acc = operation.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
   gguf_zero(acc);
-  gguf_staged_steps<F, RowsPerSG, TileN, KS, Simdgroups * 32>(rows_input, w0, w1, meta, input_size, output_origin, stage, tl,
-                                                              simd_group * 32 + simd_lane, 0, input_size / KS, 0, owns_rows,
-                                                              acc);
+  const uint thread_index = simd_group * 32 + simd_lane;
+  const uint groups = input_size / 32, units = groups / F::MetaGroups;
+  const uint plane_tile = output_origin / QUANT_TILE_ROWS, plane_row = output_origin % QUANT_TILE_ROWS;
+  device uchar *tw0 = w0 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P0;
+  device uchar *tmeta = meta + (ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row) * F::MetaBytes;
+  typename F::Payload packed[IPT];
+  typename F::Meta hdr[IPT];
+#pragma unroll
+  for (ushort it = 0; it < IPT; ++it) {
+    const uint item = thread_index + it * Threads;
+    const bool live = item < Items;
+    const uint col = live ? item % TileN : 0, gi = live ? item / TileN : 0;
+    const ulong g = ulong(step_begin) * GPS + gi;
+    if (live && step_begin < step_end) packed[it] = F::load(tw0 + (g * QUANT_TILE_ROWS + col) * F::P0, nullptr);
+    hdr[it] = F::loadMeta(tmeta + (ulong(g / F::MetaGroups) * QUANT_TILE_ROWS + col) * F::MetaBytes);
+  }
+  const auto stage_bf16 = [](typename F::Payload w, float scale, threadgroup bfloat *dst) __attribute__((always_inline)) {
+    if (scale == 1.0f) {
+      *((threadgroup uint2 *)(dst + 0))  = w.a.xy; *((threadgroup uint2 *)(dst + 16)) = w.a.zw;
+      *((threadgroup uint2 *)(dst + 4))  = w.b.xy; *((threadgroup uint2 *)(dst + 20)) = w.b.zw;
+      *((threadgroup uint2 *)(dst + 8))  = w.c.xy; *((threadgroup uint2 *)(dst + 24)) = w.c.zw;
+      *((threadgroup uint2 *)(dst + 12)) = w.d.xy; *((threadgroup uint2 *)(dst + 28)) = w.d.zw;
+    } else {
+      const auto put = [&](uint4 v, ushort off) __attribute__((always_inline)) {
+        *((threadgroup bfloat4 *)(dst + off))      = bfloat4(float4(as_type<bfloat4>(v.xy)) * scale);
+        *((threadgroup bfloat4 *)(dst + 16 + off)) = bfloat4(float4(as_type<bfloat4>(v.zw)) * scale);
+      };
+      put(w.a, 0); put(w.b, 4); put(w.c, 8); put(w.d, 12);
+    }
+  };
+  for (uint step = step_begin; step < step_end; ++step) {
+    const uint buffer = (step - step_begin) & 1u;
+    threadgroup bfloat *buf = stage + buffer * (KS * TileN);
+#pragma unroll
+    for (ushort it = 0; it < IPT; ++it) {
+      const uint item = thread_index + it * Threads;
+      if (item >= Items) break;
+      const uint col = item % TileN, gi = item / TileN;
+      stage_bf16(packed[it], hdr[it], buf + col * KS + gi * 32);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (step + 1 < step_end) {
+#pragma unroll
+      for (ushort it = 0; it < IPT; ++it) {
+        const uint item = thread_index + it * Threads;
+        if (item >= Items) break;
+        const uint col = item % TileN, gi = item / TileN;
+        const ulong g = ulong(step + 1) * GPS + gi;
+        packed[it] = F::load(tw0 + (g * QUANT_TILE_ROWS + col) * F::P0, nullptr);
+        const uint unit = uint(g / F::MetaGroups);
+        if (unit != (step * GPS + gi) / F::MetaGroups)
+          hdr[it] = F::loadMeta(tmeta + (ulong(unit) * QUANT_TILE_ROWS + col) * F::MetaBytes);
+      }
+    }
+    if (owns_rows) {
+      auto a_slice = a.template slice<KS, RowsPerSG>(step * KS, 0);
+      if (buffer) operation.run(a_slice, b1, acc); else operation.run(a_slice, b0, acc);
+    }
+  }
   if (!owns_rows) return;
 #pragma unroll
   for (ushort i = 0; i < acc.get_capacity(); ++i) {
@@ -99,6 +169,40 @@ inline void gguf_prefill_sums(device bfloat *input, device uchar *w0, device uch
     auto index = acc.get_multidimensional_index(i);
     store(simd_group * RowsPerSG + index[1], output_origin + index[0], acc[i]);
   }
+}
+
+template <class F, ushort RowsPerSG, ushort Simdgroups, ushort TileN, ushort KS, class Store>
+inline void gguf_prefill_sums_range(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta,
+                                    uint input_size, uint output_origin, uint rows, threadgroup half *stage,
+                                    threadgroup half2 *tl, uint simd_lane, uint simd_group,
+                                    uint step_begin, uint step_end, Store store) {
+  if constexpr (is_same<F, FmtBF16>::value || is_same<F, FmtBF1664>::value) {
+    gguf_prefill_bf16_sums_range<F, RowsPerSG, Simdgroups, TileN, KS>(
+        input, w0, meta, input_size, output_origin, rows, stage, simd_lane, simd_group, step_begin, step_end, store);
+    return;
+  }
+  const bool owns_rows = simd_group * RowsPerSG < rows;   // uniform per simdgroup
+  device bfloat *rows_input = input + ulong(simd_group) * RowsPerSG * input_size;
+  auto acc = staged_accumulator<RowsPerSG, TileN, KS>(rows_input, input_size, stage);
+  gguf_zero(acc);
+  gguf_staged_steps<F, RowsPerSG, TileN, KS, Simdgroups * 32>(rows_input, w0, w1, meta, input_size, output_origin, stage, tl,
+                                                              simd_group * 32 + simd_lane, step_begin, step_end, step_begin,
+                                                              owns_rows, acc);
+  if (!owns_rows) return;
+#pragma unroll
+  for (ushort i = 0; i < acc.get_capacity(); ++i) {
+    if (!acc.is_valid_element(i)) continue;
+    auto index = acc.get_multidimensional_index(i);
+    store(simd_group * RowsPerSG + index[1], output_origin + index[0], acc[i]);
+  }
+}
+
+template <class F, ushort RowsPerSG, ushort Simdgroups, ushort TileN, ushort KS, class Store>
+inline void gguf_prefill_sums(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta,
+                              uint input_size, uint output_origin, uint rows, threadgroup half *stage,
+                              threadgroup half2 *tl, uint simd_lane, uint simd_group, Store store) {
+  gguf_prefill_sums_range<F, RowsPerSG, Simdgroups, TileN, KS>(
+      input, w0, w1, meta, input_size, output_origin, rows, stage, tl, simd_lane, simd_group, 0, input_size / KS, store);
 }
 template <class F, ushort RowsPerSG, ushort Simdgroups, ushort TileN, ushort KS, GgufEpilogue Ep = EpNone>
 inline void gguf_prefill_tile(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta, device bfloat *output,
@@ -305,10 +409,85 @@ GGUF_DECODE_FUSED(8) GGUF_DECODE_FUSED(16) GGUF_DECODE_FUSED(32) GGUF_DECODE_FUS
                                              group.y * GGUF_TILE_COLUMNS, rows, stage, tl, simd_lane, simd_group,  \
                                              p.out_stride, p.out_offset, aux + ulong(first) * p.out_stride);       \
   }
+#define GGUF_PREFILL_SPLIT(F, f)                                                                                   \
+  kernel void gguf_prefill_##f##_a_split(                                                                          \
+      device bfloat *input [[buffer(0)]], GGUF_SEGMENTS,                                                           \
+      device float *partials [[buffer(10)]],                                                                       \
+      constant GgufPrefillSplitParams &p [[buffer(11)]],                                                           \
+      uint3 group [[threadgroup_position_in_grid]], uint simd_lane [[thread_index_in_simdgroup]],                  \
+      uint simd_group [[simdgroup_index_in_threadgroup]]) {                                                        \
+    GGUF_PREFILL_TABLES(F);                                                                                        \
+    GGUF_SEGMENT_OF(group.y, p.seg.cols, GGUF_TILE_COLUMNS);                                                       \
+    const uint first = group.x * GGUF_PREFILL_ROWS, rows = p.seg.rows > first ? p.seg.rows - first : 0;            \
+    const uint per = p.seg.input_size / GGUF_PREFILL_STEP / p.splits;                                              \
+    const uint sb = group.z * per, se = sb + per;                                                                  \
+    const ulong split_base = ulong(group.z) * p.storage_rows * p.seg.out_stride;                                   \
+    const uint stride = p.seg.out_stride, out_offset = p.seg.offset[s];                                            \
+    gguf_prefill_sums_range<F, GGUF_PREFILL_SIMDGROUP_ROWS, GGUF_PREFILL_SIMDGROUPS, GGUF_TILE_COLUMNS,            \
+                            GGUF_PREFILL_STEP>(                                                                    \
+        input + ulong(first) * p.seg.input_size, w0, w1, meta, p.seg.input_size, local * GGUF_TILE_COLUMNS, rows,  \
+        stage, tl, simd_lane, simd_group, sb, se, [&](uint row, uint column, float v) {                            \
+          partials[split_base + ulong(first + row) * stride + out_offset + column] = v;                            \
+        });                                                                                                        \
+  }
+kernel void gguf_prefill_split_reduce(device const float *partials [[buffer(0)]],
+                                      device bfloat *output [[buffer(1)]],
+                                      constant GgufPrefillSplitReduceParams &p [[buffer(2)]],
+                                      uint2 gid [[thread_position_in_grid]]) {
+  const uint col = gid.x * 4u;
+  const uint row = gid.y;
+  if (row >= p.rows || col >= p.columns) return;
+  const ulong row_base = ulong(row) * p.out_stride + p.out_offset + col;
+  const ulong split_stride = ulong(p.storage_rows) * p.out_stride;
+  float4 sum = float4(0.0f);
+  for (uint sp = 0; sp < p.splits; ++sp)
+    sum += *((device const float4 *)(partials + ulong(sp) * split_stride + row_base));
+  *((device bfloat4 *)(output + row_base)) = bfloat4(sum);
+}
 #define GGUF_PREFILL_FORMAT(F, f) \
-  GGUF_PREFILL(F, f) GGUF_PREFILL_EPILOGUE(F, f, r, EpResidual) GGUF_PREFILL_EPILOGUE(F, f, g, EpUpWithGate)
+  GGUF_PREFILL(F, f) GGUF_PREFILL_SPLIT(F, f) GGUF_PREFILL_EPILOGUE(F, f, r, EpResidual) GGUF_PREFILL_EPILOGUE(F, f, g, EpUpWithGate)
 QUANT_FORMATS(GGUF_PREFILL_FORMAT)
 #undef GGUF_PREFILL_FORMAT
+#undef GGUF_PREFILL_SPLIT
+
+// Fused BF16 hyper.up (rank -> 4 * hidden) + hyper_connection_mix (RowsPerSG=16, 4 SGs = 64 rows/TG).
+#define GGUF_PREFILL_BF16_HMIX(F, f)                                                                               \
+  kernel void gguf_prefill_##f##_hmix(GGUF_PREFILL_BUFFERS, device const bfloat *aux [[buffer(5)]],                \
+                                      constant GgufPrefillParams &p [[buffer(6)]], GGUF_PREFILL_THREAD) {          \
+    GGUF_PREFILL_TABLES(F);                                                                                        \
+    (void)w1; (void)tl;                                                                                            \
+    constexpr ushort kRowsSG = 16;                                                                                 \
+    constexpr ushort kTileRows = kRowsSG * GGUF_PREFILL_SIMDGROUPS;                                                \
+    const uint first = group.x * kTileRows, rows = p.rows > first ? p.rows - first : 0;                            \
+    const uint hidden = p.out_stride, stream_width = 4u * hidden;                                                  \
+    const uint d_origin = group.y * GGUF_TILE_COLUMNS;                                                             \
+    const uint steps = p.input_size / GGUF_PREFILL_STEP;                                                           \
+    float mix_sum[32];                                                                                             \
+    for (uint i = 0; i < 32u; ++i) mix_sum[i] = 0.0f;                                                              \
+    for (uint s = 0; s < 4u; ++s) {                                                                                \
+      uint k = 0;                                                                                                  \
+      const uint s_off = s * hidden;                                                                               \
+      gguf_prefill_bf16_sums_range<F, kRowsSG, GGUF_PREFILL_SIMDGROUPS, GGUF_TILE_COLUMNS, GGUF_PREFILL_STEP>(     \
+          input + ulong(first) * p.input_size, w0, meta, p.input_size, s_off + d_origin, rows, stage, simd_lane,   \
+          simd_group, 0u, steps, [&](uint row, uint col_s, float v) __attribute__((always_inline)) {               \
+            const uint m = first + row;                                                                            \
+            if (m < p.rows) {                                                                                      \
+              const float nrm = float(aux[ulong(m) * stream_width + col_s]);                                       \
+              const float acc = mix_sum[k] + nrm * splash_sigmoid(float(bfloat(v)));                               \
+              if (s == 3u) {                                                                                       \
+                output[ulong(m) * hidden + (col_s - s_off)] = bfloat(acc * 0.25f);                                 \
+              } else {                                                                                             \
+                mix_sum[k] = acc;                                                                                  \
+              }                                                                                                    \
+            }                                                                                                      \
+            ++k;                                                                                                   \
+          });                                                                                                      \
+      if (s < 3u) threadgroup_barrier(mem_flags::mem_threadgroup);                                                 \
+    }                                                                                                              \
+  }
+GGUF_PREFILL_BF16_HMIX(FmtBF16, bf16)
+GGUF_PREFILL_BF16_HMIX(FmtBF1664, bf1664)
+#undef GGUF_PREFILL_BF16_HMIX
 
 // The dense instances (ops::DenseLinear), of a vision image's quantized format, Q8_0: each sum through the dense
 // epilogue (kernels/common/dense_epilogue.h) with the output's bias, and LayerScale for the scaled residual (buffer

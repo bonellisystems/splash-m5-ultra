@@ -33,3 +33,8 @@ inline bool int8_activation_not_finite(bfloat value) { return (as_type<ushort>(v
 inline bool int8_activation_not_finite(bfloat4 value) {
   return any((as_type<ushort4>(value) & ushort(0x7f80)) == ushort(0x7f80));
 }
+// The schedule position, within its 32-group, of the input at slot s of the planes.
+inline uint prefill_int8_position(uint slot) {
+  const uint c = slot >> 3, u = slot & 7;
+  return 16 * (c >> 1) + 4 * (2 * (c & 1) + ((u >> 1) & 1)) + (((u & 1) << 1) | (u >> 2));
+}

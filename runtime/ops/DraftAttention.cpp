@@ -225,16 +225,13 @@ void DraftAttention::addDecode(
   DraftAttentionBatchParams params{kWindow, lanes, plan.splits(), {}};
   std::copy(cacheLengths.begin(), cacheLengths.end(),
             std::begin(params.cache_length));
-  metal::BufferList bindings{buffers.groupedQueries};
-  appendLaneBindings(bindings, buffers.persistentKeys,
-                     buffers.persistentValues);
-  bindings.push_back(buffers.queryKeys);
-  bindings.push_back(buffers.queryValues);
+  metal::BufferList bindings{buffers.groupedQueries, buffers.queryKeys, buffers.queryValues};
   // A grid of the query groups, each four query heads of one KV head.
   const uint32_t groups = draft_query_groups(shape.queryHeads);
   graph.add(kernelName("draft_attention_bf16_split", shape) + (shape.causal ? "_causal" : ""), std::move(bindings),
             params,
             {groups, lanes, plan.splits()});
+  graph.addresses(laneTable(buffers.persistentKeys, buffers.persistentValues), false);
   graph.add(kernelName("draft_attention_bf16_reduce", shape), {buffers.groupedQueries}, params,
             {groups, lanes, 1});
 }
@@ -289,12 +286,10 @@ void DraftAttention::addContextCommit(
             std::begin(params.start_position));
   metal::BufferList bindings{
       std::move(contextKv), std::move(keyNorm), std::move(ropeCos),
-      std::move(ropeSin)};
-  appendLaneBindings(bindings, persistentKeys, persistentValues);
-  bindings.push_back(std::move(retainedRows));
-  bindings.push_back(std::move(laneRows));
+      std::move(ropeSin), std::move(retainedRows), std::move(laneRows)};
   graph.add(kernelName("draft_context_kv_commit", shape, true), std::move(bindings), params,
             {uint64_t{step.laneCap} * shape.kvHeads, lanes, 1});
+  graph.addresses(laneTable(persistentKeys, persistentValues), true);
 }
 
 uint64_t DraftAttention::contextWindowBytes(uint32_t width) {

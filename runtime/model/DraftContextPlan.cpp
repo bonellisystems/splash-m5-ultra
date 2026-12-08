@@ -78,10 +78,13 @@ planDraftContext(uint32_t replayBegin, uint32_t replayEnd,
   return result;
 }
 
-// A dispatch holds at most two capture spans (DispatchDraftCapturePlan):
-// every span after the first is at least draftContextTokens long, so a third
-// would need a dispatch of more rows than the window, 2048.
-static_assert(model::ExecutionLimits::prefillTokenBudget <= model::ExecutionLimits::draftContextTokens);
+// Every span after the first is at least draftContextTokens long, so a
+// dispatch of prefillTokenBudget rows intersects at most
+// ceil(prefillTokenBudget / draftContextTokens) + 1 capture spans.
+static_assert((model::ExecutionLimits::prefillTokenBudget + model::ExecutionLimits::draftContextTokens - 1) /
+                  model::ExecutionLimits::draftContextTokens +
+              1 <=
+              std::tuple_size_v<decltype(DispatchDraftCapturePlan::values)>);
 
 DispatchDraftCapturePlan
 draftCaptureSpansForDispatch(const DraftContextPlan &plan,

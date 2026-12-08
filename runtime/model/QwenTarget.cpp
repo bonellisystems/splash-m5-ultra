@@ -277,7 +277,7 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
            u16(b.gdnKeys, geometry_.gdnKeyWidth()), u16(b.gdnValues, geometry_.attentionWidth), mixer.decay,
            mixer.timeBias, f32(b.gdnDecay, geometry_.gdnValueHeads), u16(b.gdnBeta, geometry_.gdnValueHeads),
            sequence.recurrentIn[layer], sequence.recurrentOut[layer], u16(b.recurrent, geometry_.attentionWidth),
-           mixer.mixerNorm, u16(b.gdnHidden, geometry_.attentionWidth)},
+           mixer.mixerNorm, u16(b.gdnHidden, geometry_.attentionWidth), b.gdnFlaScratch},
           geometry_.gdnShape(), sequence.rows, geometry_.stateLayout.format, mixer.outputHeadOrder, captures,
           geometry_.stateLayout.cachedCodes);
     }

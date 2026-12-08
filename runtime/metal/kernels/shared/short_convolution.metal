@@ -85,30 +85,21 @@ inline void short_convolution_row(device const bfloat *input, uint state_column,
 }
 
 #define SHORT_CONVOLUTION(Name, Out, Residual)                                                                 \
-  kernel void Name(device const bfloat *input [[buffer(0)]], device const bfloat *state_in0 [[buffer(1)]],     \
-                   device const bfloat *state_in1 [[buffer(2)]], device const bfloat *state_in2 [[buffer(3)]], \
-                   device const bfloat *state_in3 [[buffer(4)]], device const bfloat *state_in4 [[buffer(5)]], \
-                   device const bfloat *state_in5 [[buffer(6)]], device const bfloat *state_in6 [[buffer(7)]], \
-                   device const bfloat *state_in7 [[buffer(8)]], device bfloat *state_out0 [[buffer(9)]],      \
-                   device bfloat *state_out1 [[buffer(10)]], device bfloat *state_out2 [[buffer(11)]],         \
-                   device bfloat *state_out3 [[buffer(12)]], device bfloat *state_out4 [[buffer(13)]],         \
-                   device bfloat *state_out5 [[buffer(14)]], device bfloat *state_out6 [[buffer(15)]],         \
-                   device bfloat *state_out7 [[buffer(16)]], device const float *taps [[buffer(17)]],          \
-                   device const bfloat *dynamic_taps [[buffer(18)]],                                           \
-                   device const Residual *residual [[buffer(19)]], device Out *output [[buffer(20)]],          \
-                   device const SplashLaneRows *layout [[buffer(21)]],                                         \
-                   device const SplashTreeRow *tree [[buffer(22)]], device bfloat *tape [[buffer(23)]],        \
-                   device bfloat *capture0 [[buffer(24)]], device bfloat *capture1 [[buffer(25)]],             \
-                   device bfloat *capture2 [[buffer(26)]], device bfloat *capture3 [[buffer(27)]],             \
-                   constant ShortConvolutionParams &p [[buffer(28)]],                                          \
-                   uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {    \
+  kernel void Name(device const bfloat *input [[buffer(0)]], device const float *taps [[buffer(1)]],           \
+                   device const bfloat *dynamic_taps [[buffer(2)]],                                            \
+                   device const Residual *residual [[buffer(3)]], device Out *output [[buffer(4)]],            \
+                   device const SplashLaneRows *layout [[buffer(5)]],                                          \
+                   device const SplashTreeRow *tree [[buffer(6)]], device bfloat *tape [[buffer(7)]],          \
+                   device bfloat *capture0 [[buffer(8)]], device bfloat *capture1 [[buffer(9)]],               \
+                   device bfloat *capture2 [[buffer(10)]], device bfloat *capture3 [[buffer(11)]],             \
+                   constant ShortConvolutionParams &p [[buffer(12)]],                                          \
+                   constant ulong *lane_ptrs [[buffer(13)]],                                                   \
+                   uint3 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {   \
     const uint s = group.z;                                                                                    \
-    const ShortConvolutionCaptured captured{{capture0, capture1, capture2, capture3}};                        \
+    const ShortConvolutionCaptured captured{{capture0, capture1, capture2, capture3}};                         \
     short_convolution_row(input + p.input_column, p.state_column,                                              \
-                          SPLASH_LANE_BINDING(s, state_in0, state_in1, state_in2, state_in3, state_in4,        \
-                                              state_in5, state_in6, state_in7),                                \
-                          SPLASH_LANE_BINDING(s, state_out0, state_out1, state_out2, state_out3, state_out4,   \
-                                              state_out5, state_out6, state_out7),                             \
+                          splash_lane_ptr<const bfloat>(lane_ptrs, 0, s),                                      \
+                          splash_lane_ptr<bfloat>(lane_ptrs, 1, s),                                            \
                           taps, dynamic_taps, residual, output, layout, tree, tape, captured, p, group, tid);  \
   }
 static_assert(SHORT_CONVOLUTION_CAPTURES == 4, "the kernels bind four captures");
@@ -125,21 +116,14 @@ SHORT_CONVOLUTION(short_convolution_sum, float, bfloat)
 // pair_state_column), so each writes the bits of its own dispatch. It writes
 // no state: the commit writes the lanes' from the tape.
 kernel void short_convolution_pair(device const bfloat *input0 [[buffer(0)]], device const bfloat *input1 [[buffer(1)]],
-                                   device const bfloat *state_in0 [[buffer(2)]],
-                                   device const bfloat *state_in1 [[buffer(3)]],
-                                   device const bfloat *state_in2 [[buffer(4)]],
-                                   device const bfloat *state_in3 [[buffer(5)]],
-                                   device const bfloat *state_in4 [[buffer(6)]],
-                                   device const bfloat *state_in5 [[buffer(7)]],
-                                   device const bfloat *state_in6 [[buffer(8)]],
-                                   device const bfloat *state_in7 [[buffer(9)]], device const float *taps0 [[buffer(10)]],
-                                   device const float *taps1 [[buffer(11)]],
-                                   device const bfloat *dynamic_taps0 [[buffer(12)]],
-                                   device const bfloat *dynamic_taps1 [[buffer(13)]],
-                                   device bfloat *output0 [[buffer(14)]], device bfloat *output1 [[buffer(15)]],
-                                   device const SplashLaneRows *layout [[buffer(16)]],
-                                   device const SplashTreeRow *tree [[buffer(17)]], device bfloat *tape [[buffer(18)]],
-                                   constant ShortConvolutionParams &p [[buffer(19)]],
+                                   device const float *taps0 [[buffer(2)]], device const float *taps1 [[buffer(3)]],
+                                   device const bfloat *dynamic_taps0 [[buffer(4)]],
+                                   device const bfloat *dynamic_taps1 [[buffer(5)]],
+                                   device bfloat *output0 [[buffer(6)]], device bfloat *output1 [[buffer(7)]],
+                                   device const SplashLaneRows *layout [[buffer(8)]],
+                                   device const SplashTreeRow *tree [[buffer(9)]], device bfloat *tape [[buffer(10)]],
+                                   constant ShortConvolutionParams &p [[buffer(11)]],
+                                   constant ulong *lane_ptrs [[buffer(12)]],
                                    uint3 group [[threadgroup_position_in_grid]],
                                    uint tid [[thread_index_in_threadgroup]]) {
   const uint groups = (p.channels + kConvolutionThreads - 1) / kConvolutionThreads;
@@ -152,8 +136,7 @@ kernel void short_convolution_pair(device const bfloat *input0 [[buffer(0)]], de
   const ShortConvolutionCaptured captured{{output, output, output, output}};
   short_convolution_row(second ? input1 + p.pair_input_column : input0 + p.input_column,
                         second ? p.pair_state_column : p.state_column,
-                        SPLASH_LANE_BINDING(group.z, state_in0, state_in1, state_in2, state_in3, state_in4, state_in5,
-                                            state_in6, state_in7),
+                        splash_lane_ptr<const bfloat>(lane_ptrs, 0, group.z),
                         output, taps, second ? dynamic_taps1 : dynamic_taps0, taps, output, layout, tree, tape,
                         captured, p, uint3(group.x, second ? group.y - groups : group.y, group.z), tid);
 }
@@ -169,21 +152,10 @@ kernel void short_convolution_pair(device const bfloat *input0 [[buffer(0)]], de
 // of fewer leaves its state_out as it was. A lane whose rows run past the
 // step's writes nothing.
 kernel void short_convolution_commit(device const bfloat *tape [[buffer(0)]],
-                                     device const bfloat *state_in0 [[buffer(1)]],
-                                     device const bfloat *state_in1 [[buffer(2)]],
-                                     device const bfloat *state_in2 [[buffer(3)]],
-                                     device const bfloat *state_in3 [[buffer(4)]],
-                                     device const bfloat *state_in4 [[buffer(5)]],
-                                     device const bfloat *state_in5 [[buffer(6)]],
-                                     device const bfloat *state_in6 [[buffer(7)]],
-                                     device const bfloat *state_in7 [[buffer(8)]],
-                                     device bfloat *state_out0 [[buffer(9)]], device bfloat *state_out1 [[buffer(10)]],
-                                     device bfloat *state_out2 [[buffer(11)]], device bfloat *state_out3 [[buffer(12)]],
-                                     device bfloat *state_out4 [[buffer(13)]], device bfloat *state_out5 [[buffer(14)]],
-                                     device bfloat *state_out6 [[buffer(15)]], device bfloat *state_out7 [[buffer(16)]],
-                                     device const uint *paths [[buffer(17)]],
-                                     device const SplashLaneRows *layout [[buffer(18)]],
-                                     constant ShortConvolutionParams &p [[buffer(19)]],
+                                     device const uint *paths [[buffer(1)]],
+                                     device const SplashLaneRows *layout [[buffer(2)]],
+                                     constant ShortConvolutionParams &p [[buffer(3)]],
+                                     constant ulong *lane_ptrs [[buffer(4)]],
                                      uint3 group [[threadgroup_position_in_grid]],
                                      uint tid [[thread_index_in_threadgroup]]) {
   const uint lane = group.z, c = group.y * kConvolutionThreads + tid, j = group.x;
@@ -194,10 +166,8 @@ kernel void short_convolution_commit(device const bfloat *tape [[buffer(0)]],
   const uint taken = p.captures ? p.capture_rows[0] : retained;
   if (taken > retained) return;
   const int source = int(taken) - kStateRows + int(j);
-  device const bfloat *state_in = SPLASH_LANE_BINDING(lane, state_in0, state_in1, state_in2, state_in3, state_in4,
-                                                      state_in5, state_in6, state_in7);
-  device bfloat *state_out = SPLASH_LANE_BINDING(lane, state_out0, state_out1, state_out2, state_out3, state_out4,
-                                                 state_out5, state_out6, state_out7);
+  device const bfloat *state_in = splash_lane_ptr<const bfloat>(lane_ptrs, 0, lane);
+  device bfloat *state_out = splash_lane_ptr<bfloat>(lane_ptrs, 1, lane);
   state_out[ulong(j) * p.state_stride + c] =
       source < 0 ? state_in[ulong(kStateRows + source) * p.state_stride + c]
                  : tape[ulong(rows.first + splash_path_row(path, uint(source))) * p.state_stride + c];

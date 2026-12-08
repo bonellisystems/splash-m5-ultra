@@ -2109,7 +2109,7 @@ struct MetalBackend::Impl {
                             [encoder setBuffers:buffers + first
                                         offsets:offsets + first
                                       withRange:NSMakeRange(first, count)];
-                            unbound &= ~(((uint32_t{1} << count) - 1) << first);
+                            unbound &= ~static_cast<uint32_t>(((uint64_t{1} << count) - 1) << first);
                         }
                         for (const BytesBinding &binding : dispatch.bytes) {
                             [encoder setBytes:binding.data

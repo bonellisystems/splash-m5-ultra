@@ -399,7 +399,7 @@ inline constexpr auto kMoeWorkspaceFields = [] {
 // average at most 48 routes an expert) on M64 tiles throws. A row's bits are
 // the same on every tile: the tiles' 8-, 16-, 32- and 64-row matmuls sum its
 // products in one order (moe_live_rows).
-enum class MoeExpertTile : uint8_t { M8 = 8, M16 = 16, M32 = 32, M64 = 64 };
+enum class MoeExpertTile : uint8_t { M8 = 8, M16 = 16, M32 = 32, M64 = 64, M128 = 128 };
 
 // The device's policy for a MoE plan, which the execution plans derive.
 struct MoeConfig final {

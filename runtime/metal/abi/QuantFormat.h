@@ -294,12 +294,10 @@ inline constexpr bool quant_prefill_int8_format(uint32_t format) {
 #undef QUANT_PREFILL_INT8_IS
 }
 // Whether the MoE experts' int8 prefill passes (kernels/shared/moe_int8.metal
-// moe_expert_int8_*) take a format: MLX affine 4 and 5 bits in groups of 64.
-// Not Q8_0 or af8g64, which the dense tile takes: no real model has run 8-bit
-// experts on these passes, and their six routes an expert (ops::selectMoe)
-// were measured on af4g64.
+// moe_expert_int8_*) take a format: MLX affine 4-, 5- and 8-bit in groups of 64, and Q8_0.
 inline constexpr bool quant_moe_int8_format(uint32_t format) {
-  return format == GGUF_FMT_AF4G64 || format == GGUF_FMT_AF5G64;
+  return format == GGUF_FMT_AF4G64 || format == GGUF_FMT_AF5G64 || format == GGUF_FMT_AF8G64 ||
+         format == GGUF_FMT_Q80;
 }
 // The MLX affine format of b bits in groups of g; GGUF_FMT_COUNT when none
 // (QUANT_AFFINE_TYPE holds b and g in a byte each).

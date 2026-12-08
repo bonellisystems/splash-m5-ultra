@@ -213,9 +213,16 @@ constant constexpr ushort kColumns = 32;
 constant constexpr ushort kStep = 32;   // inputs per stage
 constant constexpr ushort kPerThread = kColumns * kStep / (kSimdgroups * 32);
 constant constexpr uint kPlane = kColumns * kStep;
-// The bf16 parts of a weight of type W, one for BF16 values and three for fp32 ones (F32 values, a quantized format's
-// decoded), and the stage of a K step's (two such stages alternate).
-template <typename W> constant constexpr ushort kParts = is_same_v<W, bfloat> ? 1 : 3;
+// The bf16 parts of a weight of type W: one for BF16 values, two (16 sig bits) for MLX affine
+// bf16-scaled formats (fma(code_u8, s_bf16, z_bf16)), and three for general F32 / quantized formats.
+template <typename W> struct AffineNative {
+  static constexpr constant bool value = false;
+};
+template <uint Bits, uint Group> struct AffineNative<Native<GgufEmbedAffine<Bits, Group>>> {
+  static constexpr constant bool value = true;
+};
+template <typename W>
+constant constexpr ushort kParts = is_same_v<W, bfloat> ? 1 : (AffineNative<W>::value ? 2 : 3);
 template <typename W> constant constexpr uint kBuffer = kParts<W> * kPlane;
 using gguf_float::Eight;
 static_assert(kPerThread == 8, "a thread stages one run of 8 weights of a step");
@@ -255,9 +262,8 @@ inline void project(device bfloat *input, FloatProjection<T> projection, constan
         stage + buffer * Buffer + part * kPlane, dextents<int, 2>{kStep, kColumns}, array<int, 2>{1, kStep});
     return b.template slice<kStep, kColumns>(0, 0);
   };
-  // A weight of one part has no mid and lo planes: their views alias its one, and no matmul runs them. Its products
-  // never reach `low`, which keeps the +0 that the F32 tensor of its values sums from its zero parts.
-  constexpr uint mid = Parts == 3 ? 1 : 0, lo = Parts == 3 ? 2 : 0;
+  // A weight of one part has no mid and lo planes; two-part affine weights use hi + mid (16 sig bits).
+  constexpr uint mid = Parts >= 2 ? 1 : 0, lo = Parts == 3 ? 2 : 0;
   auto h0 = plane(0, 0), m0 = plane(0, mid), l0 = plane(0, lo), h1 = plane(1, 0), m1 = plane(1, mid), l1 = plane(1, lo);
   auto a0 = a.template slice<kStep, kRowsPerSimdgroup>(0, 0);
   auto high = operation.template get_destination_cooperative_tensor<decltype(a0), decltype(h0), float>();
@@ -272,6 +278,19 @@ inline void project(device bfloat *input, FloatProjection<T> projection, constan
     if constexpr (Parts == 1) {
       *reinterpret_cast<threadgroup uint2 *>(parts) = next.pairs.xy;
       *reinterpret_cast<threadgroup uint2 *>(parts + 4) = next.pairs.zw;
+    } else if constexpr (Parts == 2) {
+#pragma unroll
+      for (ushort j = 0; j < kPerThread / 4; ++j) {
+        const auto s2 = [](float w) -> ushort2 {
+          const uint hi = as_type<uint>(w) & 0xFFFF0000u;
+          const float r = w - as_type<float>(hi);
+          return ushort2(ushort(hi >> 16), ushort(as_type<uint>(r) >> 16));
+        };
+        const ushort2 x = s2(next[4 * j]), y = s2(next[4 * j + 1]), z = s2(next[4 * j + 2]),
+                      v = s2(next[4 * j + 3]);
+        *reinterpret_cast<threadgroup ushort4 *>(parts + 4 * j) = ushort4(x[0], y[0], z[0], v[0]);
+        *reinterpret_cast<threadgroup ushort4 *>(parts + kPlane + 4 * j) = ushort4(x[1], y[1], z[1], v[1]);
+      }
     } else {
 #pragma unroll
       for (ushort j = 0; j < kPerThread / 4; ++j) {
@@ -289,16 +308,12 @@ inline void project(device bfloat *input, FloatProjection<T> projection, constan
       auto slice = a.template slice<kStep, kRowsPerSimdgroup>(step * kStep, 0);
       if (step & 1) {
         operation.run(slice, h1, high);
-        if constexpr (Parts == 3) {
-          operation.run(slice, m1, low);
-          operation.run(slice, l1, low);
-        }
+        if constexpr (Parts >= 2) operation.run(slice, m1, low);
+        if constexpr (Parts == 3) operation.run(slice, l1, low);
       } else {
         operation.run(slice, h0, high);
-        if constexpr (Parts == 3) {
-          operation.run(slice, m0, low);
-          operation.run(slice, l0, low);
-        }
+        if constexpr (Parts >= 2) operation.run(slice, m0, low);
+        if constexpr (Parts == 3) operation.run(slice, l0, low);
       }
     }
   }

@@ -141,33 +141,17 @@ inline void draft_context_kv_commit_body(
       device const bfloat *k_norm [[buffer(1)]],                               \
       device const float *rope_cos [[buffer(2)]],                              \
       device const float *rope_sin [[buffer(3)]],                              \
-      device bfloat *keys0 [[buffer(4)]], device bfloat *keys1 [[buffer(5)]],  \
-      device bfloat *keys2 [[buffer(6)]], device bfloat *keys3 [[buffer(7)]],  \
-      device bfloat *keys4 [[buffer(8)]], device bfloat *keys5 [[buffer(9)]],  \
-      device bfloat *keys6 [[buffer(10)]],                                     \
-      device bfloat *keys7 [[buffer(11)]],                                     \
-      device bfloat *values0 [[buffer(12)]],                                   \
-      device bfloat *values1 [[buffer(13)]],                                   \
-      device bfloat *values2 [[buffer(14)]],                                   \
-      device bfloat *values3 [[buffer(15)]],                                   \
-      device bfloat *values4 [[buffer(16)]],                                   \
-      device bfloat *values5 [[buffer(17)]],                                   \
-      device bfloat *values6 [[buffer(18)]],                                   \
-      device bfloat *values7 [[buffer(19)]],                                   \
-      device const uint *retained_rows [[buffer(20)]],                         \
-      device const SplashLaneRows *lane_rows [[buffer(21)]],                   \
-      constant DraftContextBatchParams &params [[buffer(22)]],                 \
+      device const uint *retained_rows [[buffer(4)]],                          \
+      device const SplashLaneRows *lane_rows [[buffer(5)]],                    \
+      constant DraftContextBatchParams &params [[buffer(6)]],                  \
+      constant ulong *lane_ptrs [[buffer(7)]],                                 \
       uint2 group [[threadgroup_position_in_grid]],                            \
       uint thread_index [[thread_index_in_threadgroup]],                       \
       uint lane [[thread_index_in_simdgroup]],                                 \
       uint simd_group [[simdgroup_index_in_threadgroup]]) {                    \
     const uint batch = group.y;                                                \
-    device bfloat *keys = SPLASH_LANE_BINDING(batch, keys0, keys1, keys2,      \
-                                              keys3, keys4, keys5, keys6,      \
-                                              keys7);                          \
-    device bfloat *values = SPLASH_LANE_BINDING(batch, values0, values1,       \
-                                                values2, values3, values4,     \
-                                                values5, values6, values7);    \
+    device bfloat *keys = splash_lane_ptr<bfloat>(lane_ptrs, 0, batch);        \
+    device bfloat *values = splash_lane_ptr<bfloat>(lane_ptrs, 1, batch);      \
     threadgroup float reductions[8];                                           \
     threadgroup bfloat normalized[SPLASH_DRAFT_HEAD_DIMENSION];                \
     draft_context_kv_commit_body<KV_HEADS>(                                    \
@@ -621,33 +605,18 @@ inline void draft_attention_split_body(
 #define SPLASH_DRAFT_ATTENTION_SPLIT(NAME, Q_HEADS, KV_HEADS, CAUSAL)          \
   kernel void NAME(                                                            \
       device bfloat *queries [[buffer(0)]],                                    \
-      device bfloat *keys0 [[buffer(1)]], device bfloat *keys1 [[buffer(2)]],  \
-      device bfloat *keys2 [[buffer(3)]], device bfloat *keys3 [[buffer(4)]],  \
-      device bfloat *keys4 [[buffer(5)]], device bfloat *keys5 [[buffer(6)]],  \
-      device bfloat *keys6 [[buffer(7)]], device bfloat *keys7 [[buffer(8)]],  \
-      device bfloat *values0 [[buffer(9)]],                                    \
-      device bfloat *values1 [[buffer(10)]],                                   \
-      device bfloat *values2 [[buffer(11)]],                                   \
-      device bfloat *values3 [[buffer(12)]],                                   \
-      device bfloat *values4 [[buffer(13)]],                                   \
-      device bfloat *values5 [[buffer(14)]],                                   \
-      device bfloat *values6 [[buffer(15)]],                                   \
-      device bfloat *values7 [[buffer(16)]],                                   \
-      device bfloat *query_keys [[buffer(17)]],                                \
-      device bfloat *query_values [[buffer(18)]],                              \
-      constant DraftAttentionBatchParams &params [[buffer(19)]],               \
+      device bfloat *query_keys [[buffer(1)]],                                 \
+      device bfloat *query_values [[buffer(2)]],                               \
+      constant DraftAttentionBatchParams &params [[buffer(3)]],                \
+      constant ulong *lane_ptrs [[buffer(4)]],                                 \
       uint3 group [[threadgroup_position_in_grid]],                            \
       uint thread_index [[thread_index_in_threadgroup]],                       \
       uint lane [[thread_index_in_simdgroup]],                                 \
       uint simd_group [[simdgroup_index_in_threadgroup]]) {                    \
     constexpr uint AttentionM = SPLASH_DRAFT_ATTENTION_ROWS, AttentionN = 128; \
     uint batch = group.y;                                                      \
-    device bfloat *keys = SPLASH_LANE_BINDING(batch, keys0, keys1, keys2,      \
-                                              keys3, keys4, keys5, keys6,      \
-                                              keys7);                          \
-    device bfloat *values = SPLASH_LANE_BINDING(batch, values0, values1,       \
-                                                values2, values3, values4,     \
-                                                values5, values6, values7);    \
+    device bfloat *keys = splash_lane_ptr<bfloat>(lane_ptrs, 0, batch);        \
+    device bfloat *values = splash_lane_ptr<bfloat>(lane_ptrs, 1, batch);      \
     threadgroup float workspace[AttentionM * AttentionN + 3 * AttentionM];     \
     draft_attention_split_body<Q_HEADS, KV_HEADS, CAUSAL>(                     \
         queries, keys, values, query_keys, query_values, params, group,        \

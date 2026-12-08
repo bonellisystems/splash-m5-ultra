@@ -148,6 +148,7 @@ std::vector<Tensor> tensors(const QwenTargetGeometry &g, uint64_t pleRowBytes, b
   if (looped) {
     result.push_back({&Qwen4Scratch::loopAnchor, bytesFor<float>(g.streamWidth()), 0, true});
     result.push_back({&Qwen4Scratch::loopExit, bytesFor<float>(g.streamWidth()), 0, true});
+    result.push_back({&Qwen4Scratch::loopFirstExit, bytesFor<float>(g.streamWidth()), 0, true});
     result.push_back({&Qwen4Scratch::loopInput, bytesFor<uint16_t>(2 * g.streamWidth()), 0, false});
     result.push_back({&Qwen4Scratch::loopDelta, bytesFor<float>(g.streamWidth()), 0, false});
   }

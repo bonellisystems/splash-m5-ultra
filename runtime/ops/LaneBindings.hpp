@@ -3,33 +3,58 @@
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/CommandGraph.hpp"
 
-#include <array>
+#include <memory>
 #include <span>
 #include <stdexcept>
+#include <vector>
 
 namespace splash::ops {
 
-// Batched kernels bind one buffer per lane for each per-lane state tensor and
-// index them by lane, so every slot must be bound even when fewer lanes run.
-inline void appendLaneBindings(metal::BufferList &bindings,
-                               std::span<const metal::MetalBuffer> first,
-                               std::span<const metal::MetalBuffer> second) {
-  constexpr size_t lanes = SPLASH_MAXIMUM_BATCH_WIDTH;
-  if (first.size() != lanes || second.size() != lanes)
-    throw std::invalid_argument("lane bindings must cover every lane");
-  bindings.insert(bindings.end(), first.begin(), first.end());
-  bindings.insert(bindings.end(), second.begin(), second.end());
+namespace detail {
+
+inline void packLaneGroup(std::vector<metal::MetalBuffer> &table,
+                          std::span<const metal::MetalBuffer> lanes) {
+  constexpr size_t width = SPLASH_MAXIMUM_BATCH_WIDTH;
+  if (lanes.empty() || lanes.size() > width || !lanes[0])
+    throw std::invalid_argument("lane bindings must name 1 to every lane");
+  const size_t base = table.size();
+  table.resize(base + width);
+  for (size_t lane = 0; lane < width; ++lane)
+    table[base + lane] = lane < lanes.size() && lanes[lane] ? lanes[lane] : lanes[0];
 }
 
-// A per-lane buffer of each lane of `lanes` (at least one), and lane 0's in
-// every slot past them, as a padded lane binds.
-inline std::array<metal::MetalBuffer, SPLASH_MAXIMUM_BATCH_WIDTH>
-laneBindings(std::span<const metal::MetalBuffer> lanes) {
-  if (lanes.empty() || lanes.size() > SPLASH_MAXIMUM_BATCH_WIDTH)
-    throw std::invalid_argument("lane bindings must name 1 to every lane");
-  std::array<metal::MetalBuffer, SPLASH_MAXIMUM_BATCH_WIDTH> result;
-  for (size_t lane = 0; lane < result.size(); ++lane) result[lane] = lanes[lane < lanes.size() ? lane : 0];
-  return result;
+} // namespace detail
+
+// Packs 1, 2 or 3 per-lane buffer groups into a GPU address table for
+// CommandGraph::addresses (kernels/common/lane_bindings.h, splash_lane_ptr).
+inline std::shared_ptr<const std::vector<metal::MetalBuffer>>
+laneTable(std::span<const metal::MetalBuffer> first) {
+  auto table = std::make_shared<std::vector<metal::MetalBuffer>>();
+  table->reserve(SPLASH_MAXIMUM_BATCH_WIDTH);
+  detail::packLaneGroup(*table, first);
+  return table;
+}
+
+inline std::shared_ptr<const std::vector<metal::MetalBuffer>>
+laneTable(std::span<const metal::MetalBuffer> first,
+          std::span<const metal::MetalBuffer> second) {
+  auto table = std::make_shared<std::vector<metal::MetalBuffer>>();
+  table->reserve(2 * SPLASH_MAXIMUM_BATCH_WIDTH);
+  detail::packLaneGroup(*table, first);
+  detail::packLaneGroup(*table, second);
+  return table;
+}
+
+inline std::shared_ptr<const std::vector<metal::MetalBuffer>>
+laneTable(std::span<const metal::MetalBuffer> first,
+          std::span<const metal::MetalBuffer> second,
+          std::span<const metal::MetalBuffer> third) {
+  auto table = std::make_shared<std::vector<metal::MetalBuffer>>();
+  table->reserve(3 * SPLASH_MAXIMUM_BATCH_WIDTH);
+  detail::packLaneGroup(*table, first);
+  detail::packLaneGroup(*table, second);
+  detail::packLaneGroup(*table, third);
+  return table;
 }
 
 } // namespace splash::ops

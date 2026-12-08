@@ -175,8 +175,7 @@ metal::BufferList projectionBindings(const CompiledAttention &compiled, Attentio
                                      uint64_t rows, metal::MetalBuffer packed,
                                      const NormWeights &queryNorm, const NormWeights &keyNorm,
                                      metal::MetalBuffer ropeCos, metal::MetalBuffer ropeSin,
-                                     metal::MetalBuffer queries,
-                                     std::span<const metal::MetalBuffer> pageTables) {
+                                     metal::MetalBuffer queries) {
   metal::BufferList bindings{std::move(packed), queryNorm.buffer, keyNorm.buffer};
   if (variant.rotated) {
     const uint64_t bytes = rows * compiled.rotaryPairs * sizeof(float);
@@ -185,8 +184,6 @@ metal::BufferList projectionBindings(const CompiledAttention &compiled, Attentio
     bindings.insert(bindings.end(), {std::move(ropeCos), std::move(ropeSin)});
   }
   bindings.push_back(std::move(queries));
-  const auto tables = laneBindings(pageTables);
-  bindings.insert(bindings.end(), tables.begin(), tables.end());
   return bindings;
 }
 
@@ -272,8 +269,12 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
     plan.sequences_[plan.sequenceCount_++] = {chunk.chunk_tokens, chunk.committed_tokens, 0, splits};
   }
   const std::string suffix = splitSuffix(kernel, variant);
-  const bool int8Queries = !sparse && int8Activations == Int8Activations::On && layout.format == kv::Format::Int8 &&
-                           splitReads >= calibration.int8QueriesFromPages;
+  const bool sparseInt8Q =
+      sparse && int8Activations == Int8Activations::On && layout.format == kv::Format::Int8 &&
+      queryHeads / layout.kvHeads == 8 && sequences.size() == 1 && sequences[0].chunk_tokens >= 256;
+  const bool int8Queries = (!sparse && int8Activations == Int8Activations::On && layout.format == kv::Format::Int8 &&
+                            splitReads >= calibration.int8QueriesFromPages) ||
+                           sparseInt8Q;
   plan.splitPipeline_ =
       kernelName((int8Queries ? "q8q" : kernelFormat(layout)) + (sparse ? "_sparse" : "_split"), suffix);
   if (sparse) plan.locatedSplitPipeline_ = kernelName(kernelFormat(layout) + "_sparse_located", kernel.suffix);
@@ -336,13 +337,14 @@ void PagedAttention::addProjection(metal::CommandGraph &graph, metal::MetalBuffe
   for (size_t s = 0; s < sequences.size(); ++s) requirePageTable(pageTables[s], sequences[s]);
   metal::BufferList bindings = projectionBindings(
       kernel, variant, rows.rows, std::move(packed), queryNorm, keyNorm, std::move(ropeCos), std::move(ropeSin),
-      std::move(queries), pageTables);
+      std::move(queries));
   bindings.push_back(rows.layout);
   graph.add(qkNormKernel(kernelName(kernelFormat(layout) + "_qkv",
                                     std::string(kernel.suffix) + (variant.rotated ? "" : "_nope")),
                          queryNorm, keyNorm, layout.headDimension),
             std::move(bindings), everyRow(sequences, command, rows, layer),
             rowGroups(queryHeads + layout.kvHeads, command, sequences.size()), {layout.headDimension, 1, 1});
+  graph.addresses(laneTable(pageTables), false);
 }
 
 PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const AttentionPlan &plan,
@@ -443,9 +445,7 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
       slot += tiles * plan.layout.kvHeads * sequence.splits;
       tables[d] = history.pageTable;
     }
-    const auto bound = laneBindings(std::span(tables).first(dispatch.sequences));
     metal::BufferList split{queries, partials, statistics};
-    split.insert(split.end(), bound.begin(), bound.end());
     // Without tree rows a split binds another buffer of the dispatch for
     // them, of which it reads nothing.
     split.insert(split.end(), {rows.tree ? rows.tree : partials, rows.layout});
@@ -464,6 +464,7 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
     if (plan.sinks) reduce.push_back(sinks);
     graph.add(std::string(plan.splitPipeline(static_cast<bool>(blocks.locations))), std::move(split), params,
               plan.splitGroups(dispatch));
+    graph.addresses(laneTable(std::span(tables).first(dispatch.sequences)), false);
     graph.add(reducePipeline, std::move(reduce), params, plan.reduceGroups(dispatch), reduceThreads(plan.layout));
     return slot;
   };

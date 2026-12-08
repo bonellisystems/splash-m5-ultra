@@ -430,6 +430,12 @@ public:
   // HyperLow workload as it plans the plain one, so its sums are the plain
   // plan's bit for bit.
   [[nodiscard]] static bool takesHyperLow(const LinearPlan &plan, const Projection &projection) noexcept;
+  // Whether hyper.up (rank -> streams * hidden) can fuse hyper_connection_mix directly in prefill,
+  // eliminating the [rows, streams * hidden] gate tensor DRAM round-trip.
+  [[nodiscard]] bool canFuseHyperUpMix(const LinearPlan &plan, const Projection &projection, uint32_t hidden,
+                                       uint32_t streams) const noexcept;
+  void addHyperUpMix(metal::CommandGraph &graph, const LinearBuffers &buffers, const Projection &projection,
+                     const LinearPlan &plan, uint32_t hidden, uint32_t streams) const;
   // Returns what the scratch table describes after the dispatch.
   PreparedInput add(metal::CommandGraph &graph, LinearBuffers buffers,
                     const Projection &projection, const LinearPlan &plan,

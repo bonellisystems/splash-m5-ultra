@@ -66,3 +66,23 @@ struct HyperStreamMeanParams {
 
 static_assert(sizeof(HyperStreamMeanParams) == 24,
               "hyper-connection stream mean parameters are 24 bytes on both sides");
+
+struct HyperConnectionQ8Params {
+  HyperConnectionParams hyper;
+  uint32_t storage_rows;
+};
+
+static_assert(sizeof(HyperConnectionQ8Params) == 24,
+              "hyper-connection q8 parameters are 24 bytes on both sides");
+
+// Post-loop contrastive decoding on the fp32 residual streams at core_end
+// (kernels/shared/loop_adapter.metal): extrapolates the final loop pass away
+// from a reference pass (first or prev), RMS-matched per stream.
+struct HyperLoopContrastiveParams {
+  HyperConnectionParams hyper;
+  float omega;
+  uint32_t rms_match;
+};
+
+static_assert(sizeof(HyperLoopContrastiveParams) == 28,
+              "loop contrastive parameters are 28 bytes on both sides");

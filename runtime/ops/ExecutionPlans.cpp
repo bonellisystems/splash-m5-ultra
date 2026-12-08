@@ -172,7 +172,7 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
     throw std::invalid_argument("a decode step takes one to the most lanes");
   const FloatTileCalibration &floats = calibration().floatTile;
   std::vector<uint32_t> first;
-  std::tuple<LinearTile, uint32_t, bool, uint32_t, bool, uint32_t, uint32_t, uint32_t, bool, uint32_t> last{};
+  std::tuple<LinearTile, uint32_t, bool, uint32_t, bool, bool, uint32_t, uint32_t, uint32_t, bool, uint32_t> last{};
   for (uint32_t rows = 1; rows <= mostRows; ++rows) {
     const LinearPlan plan = decodeLinear_.plan({{GGUF_TILE_COLUMNS, GGUF_TILE_COLUMNS}, rows});
     const LinearTile tile = plan.configuration().tile;
@@ -182,7 +182,8 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
     if (moe)
       config = selectMoe(calibration(), linear_.int8Activations(), StepKind::Decode, moe->first, moe->second, rows);
     const std::tuple key{tile, named ? plan.storageRows() : 0, floats.neuralAccelerator && rows >= floats.minimumRows,
-                         uint32_t(config.expertTile), moe && MoE::plan(moe->first, rows, config).narrow(),
+                         uint32_t(config.expertTile), config.int8Passes,
+                         moe && MoE::plan(moe->first, rows, config).narrow(),
                          uint32_t(config.gateUpPartitions), uint32_t(config.downPartitions),
                          kernels.messageGates ? MessageGate::groupRows(rows) : 0u,
                          kernels.blockResidualMixes && BlockResidualMix::rowKernels(rows),
@@ -262,8 +263,9 @@ uint64_t ExecutionPlans::gateUpWorkspace(ProjectionShape shape, uint32_t maximum
   uint32_t storage = 0;
   for (uint32_t rows = 1; rows <= maximumRows; ++rows) {
     const LinearEpilogue epilogue = rows <= kMaximumDecodeTileRows ? LinearEpilogue::GateUp : LinearEpilogue::UpWithGate;
-    storage = std::max({storage, stagedStorageRows(rows, true),
-                        decodeLinear_.plan({{shape.outputSize, shape.inputSize}, rows, epilogue}).storageRows()});
+    storage = std::max({storage, rows <= kMaximumStagedRows ? stagedStorageRows(rows, true) : 0u,
+                        decodeLinear_.plan({{shape.outputSize, shape.inputSize}, rows, epilogue}).storageRows(),
+                        draftDecodeLinear_.plan({{shape.outputSize, shape.inputSize}, rows, epilogue}).storageRows()});
   }
   return uint64_t{storage} * shape.outputSize * 2;
 }

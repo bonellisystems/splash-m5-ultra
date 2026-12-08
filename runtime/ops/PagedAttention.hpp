@@ -90,7 +90,10 @@ struct AttentionWorkspace final {
 // The tile splits all of a sequence's tiles take at most (PagedAttention.cpp
 // attentionSplits): a workspace of this many, a prompt chunk's, holds any one
 // sequence's partials.
-inline constexpr uint32_t kAttentionSequenceSplits = 2 * kv::kAttentionMaximumSplits;
+inline constexpr uint32_t kAttentionSequenceSplits =
+    2 * kv::kAttentionMaximumSplits > kv::attentionTiles(kv::kChunkedPrefillMaximumRows)
+        ? 2 * kv::kAttentionMaximumSplits
+        : kv::attentionTiles(kv::kChunkedPrefillMaximumRows);
 
 // How one attention layer attends, of the variants its geometry is compiled
 // for (kCompiledAttention, PagedAttention.cpp): its queries and keys rotated

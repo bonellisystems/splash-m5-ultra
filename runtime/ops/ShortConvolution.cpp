@@ -15,7 +15,6 @@
 namespace splash::ops {
 
 // The kernels bind each lane's state, eight (metal/kernels/common/lane_bindings.h).
-static_assert(SPLASH_MAXIMUM_BATCH_WIDTH == 8, "the lane bindings name eight lanes");
 namespace {
 
 constexpr uint32_t kThreads = 256;
@@ -142,7 +141,7 @@ void ShortConvolution::addConvolution(metal::CommandGraph &graph, const ShortCon
   p.dynamic_stride = buffers.dynamicStride;
   p.input_stride = inputStride(buffers, shape);
   p.input_column = buffers.inputColumn;
-  const auto in = laneBindings(stateIn), out = laneBindings(writeState ? stateOut : stateIn);
+  const auto states = laneTable(stateIn, writeState ? stateOut : stateIn);
   // The buffers a dispatch does not touch bind another of its buffers: the
   // dynamic taps and the tree the static taps, the residual, the tape and
   // the unused captures the output.
@@ -162,14 +161,12 @@ void ShortConvolution::addConvolution(metal::CommandGraph &graph, const ShortCon
     }
     // Rows past a sequence's: its state after them, then each capture's.
     const uint32_t stateRows = kStateRows * (count ? 1 + uint32_t(count) : writeState ? 1 : 0);
-    static_assert(1 + 2 * SPLASH_MAXIMUM_BATCH_WIDTH + 7 + SHORT_CONVOLUTION_CAPTURES <= metal::kInlineBufferBindings,
-                  "short convolution bindings outgrow the inline binding capacity");
     graph.add(sum ? "short_convolution_sum" : "short_convolution",
-              {buffers.input, in[0], in[1], in[2], in[3], in[4], in[5], in[6], in[7], out[0], out[1], out[2], out[3],
-               out[4], out[5], out[6], out[7], taps, shape.dynamic() ? buffers.dynamicTaps : taps,
+              {buffers.input, taps, shape.dynamic() ? buffers.dynamicTaps : taps,
                residual ? buffers.residual : result, result, layout, inTree ? tree : taps, inTree ? tape : result,
                captured[0], captured[1], captured[2], captured[3]},
               p, {rows.bound + stateRows, groups(shape.channels), rows.sequences}, {kThreads, 1, 1});
+    graph.addresses(states, writeState);
     first += count;
   } while (first < captures.size());
 }
@@ -209,15 +206,15 @@ void ShortConvolution::addConvolutionPair(metal::CommandGraph &graph, std::span<
   p.input_column = first.inputColumn;
   p.pair_input_column = second.inputColumn;
   p.pair_state_column = states[1].column;
-  const auto in = laneBindings(stateIn);
   // A static shape binds each convolution's taps in its dynamic taps' slot,
   // which it does not read.
   graph.add("short_convolution_pair",
-            {first.input, second.input, in[0], in[1], in[2], in[3], in[4], in[5], in[6], in[7], first.taps,
-             second.taps, shape.dynamic() ? first.dynamicTaps : first.taps,
+            {first.input, second.input, first.taps, second.taps,
+             shape.dynamic() ? first.dynamicTaps : first.taps,
              shape.dynamic() ? second.dynamicTaps : second.taps, first.output, second.output, std::move(layout),
              std::move(tree), std::move(tape)},
             p, {rows.bound, 2 * groups(shape.channels), rows.sequences}, {kThreads, 1, 1});
+  graph.addresses(laneTable(stateIn), false);
 }
 
 ShortConvolutionParams ShortConvolution::verifyParams(const ShortConvBuffers &buffers, ShortConvShape shape,
@@ -280,11 +277,10 @@ void addPathState(metal::CommandGraph &graph, metal::MetalBuffer tape, std::span
   p.state_stride = columns;
   p.captures = pathRows ? 1u : 0u;
   p.capture_rows[0] = pathRows;
-  const auto in = laneBindings(stateIn), out = laneBindings(stateOut);
   graph.add("short_convolution_commit",
-            {std::move(tape), in[0], in[1], in[2], in[3], in[4], in[5], in[6], in[7], out[0], out[1], out[2], out[3],
-             out[4], out[5], out[6], out[7], std::move(paths), std::move(layout)},
+            {std::move(tape), std::move(paths), std::move(layout)},
             p, {kStateRows, groups(columns), sequences}, {kThreads, 1, 1});
+  graph.addresses(laneTable(stateIn, stateOut), true);
 }
 
 } // namespace

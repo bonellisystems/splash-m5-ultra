@@ -1,5 +1,6 @@
 #pragma once
 
+#include "metal/kernels/common/activation.h"
 #include "metal/kernels/common/paged_attention_tile.h"
 
 // Sparse paged attention: a tile of RowsPerTile query rows of one KV head
@@ -141,9 +142,9 @@ inline void splash_sparse_gather(
 // path or, through a list, one its row mask (`attended`, the indexer's of
 // the tile's rows) leaves out; rows past the tile's active ones mirror the
 // last active row.
-template <uint QueryHeadsPerKVHead, uint Tokens, uint HeadDim, bool Quantized>
+template <uint QueryHeadsPerKVHead, uint Tokens, uint HeadDim, bool Quantized, typename Score = float>
 inline void splash_sparse_softmax_lane(
-    threadgroup const float *scores, threadgroup bfloat *probabilities,
+    threadgroup const Score *scores, float score_scale, threadgroup bfloat *probabilities,
     threadgroup float *row_max, threadgroup float *row_sum,
     threadgroup float *previous_scale, threadgroup atomic_uint *rescale,
     threadgroup const float *key_scales, threadgroup const float *value_scales,
@@ -151,7 +152,6 @@ inline void splash_sparse_softmax_lane(
     SplashAttentionTree tree, device const uint *attended, uint lane_index) {
   constexpr uint TokensPerLane = 8;
   constexpr uint LanesPerRow = Tokens / TokensPerLane;
-  constexpr float Scale = splash_attention_scale<HeadDim>();
   static_assert(TokensPerLane == 2 * SplashSparseBlockTokens, "a lane's tokens are two blocks");
   static_assert(LanesPerRow == 2 || LanesPerRow == 4, "a row's lanes shuffle as a pair or a quad");
   const uint fused_row = lane_index / LanesPerRow;
@@ -178,10 +178,10 @@ inline void splash_sparse_softmax_lane(
   float score[TokensPerLane];
 #pragma unroll
   for (uint j = 0; j < TokensPerLane; ++j) {
-    float value = scores[fused_row * Tokens + column + j];
+    float value = float(scores[fused_row * Tokens + column + j]);
     if constexpr (Quantized)
       value *= key_scales[column + j];
-    score[j] = (allowed >> j) & 1u ? value * Scale : -INFINITY;
+    score[j] = (allowed >> j) & 1u ? value * score_scale : -INFINITY;
   }
   float local_max = -INFINITY;
 #pragma unroll
@@ -240,7 +240,7 @@ inline void splash_sparse_softmax_lane(
 // probabilities and values before PV; and PV's reads before the next step's
 // entries and stage.
 template <uint KVHeads, uint QueryHeadsPerKVHead, uint RowsPerTile, uint HeadDim,
-          typename CacheElement, bool Located = false>
+          typename CacheElement, bool Located = false, bool Int8Queries = false>
 inline void splash_sparse_attention_tile(
     device bfloat *tile_queries, device const SplashKvPage *page_table,
     SplashKvLayer kv, uint kv_head, uint first_position, uint active_rows,
@@ -256,24 +256,39 @@ inline void splash_sparse_attention_tile(
   constexpr bool Quantized = is_same<CacheElement, int8_t>::value;
   constexpr uint AllRows = (1u << RowsPerTile) - 1u;
   static_assert(RowsPerTile <= SPLASH_ATTENTION_BLOCK_ROW_BITS, "an entry has a bit per row");
+  static_assert(!Int8Queries || (Quantized && M == 64 && N == 32), "INT8 sparse queries require int8 KV with M=64, N=32");
   const uint per_split = splash_sparse_split_entries(count, splits);
   const uint begin = split * per_split;
   if (begin >= count)
     return;
   const uint end = min(count, begin + per_split);
   const uint history = splash_sparse_history_blocks(first_position, active_rows);
+
+  using QueryElement = conditional_t<Int8Queries, int8_t, bfloat>;
+  using Score = conditional_t<Int8Queries, int, float>;
+  device QueryElement *queries;
+  float score_scale = splash_attention_scale<HeadDim>();
+  if constexpr (Int8Queries) {
+    queries = reinterpret_cast<device int8_t *>(partials + slot * M * D);
+    score_scale *= splash_attention_query_codes<M, HeadDim>(tile_queries, queries, thread_index);
+  } else {
+    queries = tile_queries;
+  }
   if (thread_index < M) {
     scratch.row_max[thread_index] = -INFINITY;
     scratch.row_sum[thread_index] = 0.0f;
   }
+  if constexpr (Int8Queries)
+    threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
 
-  auto qt = tensor(tile_queries, dextents<int, 2>{D, M}, array<int, 2>{1, D});
-  auto st = tensor(scratch.scores, dextents<int, 2>{N, M}, array<int, 2>{1, N});
+  threadgroup Score *score_tile = reinterpret_cast<threadgroup Score *>(scratch.scores);
+  auto qt = tensor(queries, dextents<int, 2>{D, M}, array<int, 2>{1, D});
+  auto st = tensor(score_tile, dextents<int, 2>{N, M}, array<int, 2>{1, N});
   auto pt = tensor(scratch.probabilities, dextents<int, 2>{N, M}, array<int, 2>{1, N});
   // The stage holds the step's keys, then its values, both [token][dimension].
   tensor<threadgroup CacheElement, dextents<int, 2>, tensor_inline> kv_stage(
       scratch.stage, dextents<int, 2>{D, N}, array<int, 2>{1, D});
-  auto q0 = qt.slice<D, M>(0, 0);
+  auto q0 = qt.template slice<D, M>(0, 0);
   auto p0 = pt.template slice<N, M>(0, 0);
   auto stage0 = kv_stage.template slice<D, N>(0, 0);
   const SplashKvAddressing<KVHeads, HeadDim, CacheElement> addressing(kv, kv_head);
@@ -344,7 +359,7 @@ inline void splash_sparse_attention_tile(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     auto step_scores = qk.template get_destination_cooperative_tensor<
-        decltype(q0), decltype(stage0), float>();
+        decltype(q0), decltype(stage0), Score>();
     qk.run(q0, stage0, step_scores);
     step_scores.store(st.template slice<N, M>(0, 0));
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -354,8 +369,8 @@ inline void splash_sparse_attention_tile(
     splash_sparse_gather<KVHeads, HeadDim, CacheElement, N, Located>(scratch.stage, scratch.entries, scratch.pages,
                                                                       places, addressing, true, thread_index);
     for (uint lane = thread_index; lane < M * N / 8; lane += 256)
-      splash_sparse_softmax_lane<QueryHeadsPerKVHead, N, HeadDim, Quantized>(
-          scratch.scores, scratch.probabilities, scratch.row_max, scratch.row_sum,
+      splash_sparse_softmax_lane<QueryHeadsPerKVHead, N, HeadDim, Quantized, Score>(
+          score_tile, score_scale, scratch.probabilities, scratch.row_max, scratch.row_sum,
           scratch.previous_scale, &scratch.rescale, scratch.key_scales,
           scratch.value_scales, scratch.entries, first_position, active_rows, tree, attended, lane);
     threadgroup_barrier(mem_flags::mem_threadgroup);

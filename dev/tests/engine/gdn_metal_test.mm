@@ -816,12 +816,92 @@ void bufferExtents(MetalBackend &backend, const GdnShape &shape, bool float32,
                                 });
 }
 
+void runFlaCase(MetalBackend &backend, const GdnShape &shape, uint32_t tokens,
+                bool float32, GdnHeadOrder order, GdnStateFormat state) {
+  const std::string label =
+      "FLA vh" + std::to_string(shape.valueHeads) + " tokens=" + std::to_string(tokens) +
+      (float32 ? " f32" : " bf16") + (order == GdnHeadOrder::Tiled ? " tiled" : " grouped") +
+      (state == GdnStateFormat::BFloat16 ? " bf16s" : " fp32s") +
+      (shape.sigmoidGate ? " sig: " : " silu: ");
+  GdnPrefillBuffers ref = randomPrefill(backend, shape, tokens, float32);
+  GdnPrefillBuffers fla = randomPrefill(backend, shape, tokens, float32);
+  const uint64_t stateElements = uint64_t{shape.valueHeads} * kHeadDim * kHeadDim;
+  if (state == GdnStateFormat::BFloat16) {
+    MetalBuffer sInRef = shared(backend, stateElements * 2, "ref bf16 in");
+    MetalBuffer sInFla = shared(backend, stateElements * 2, "fla bf16 in");
+    const auto *src = data<float>(ref.recurrentIn);
+    auto *dRef = data<uint16_t>(sInRef);
+    auto *dFla = data<uint16_t>(sInFla);
+    for (uint64_t i = 0; i < stateElements; ++i) dRef[i] = dFla[i] = toBf16(src[i]);
+    ref.recurrentIn = sInRef;
+    ref.recurrentOut = shared(backend, stateElements * 2, "ref bf16 out");
+    fla.recurrentIn = sInFla;
+    fla.recurrentOut = shared(backend, stateElements * 2, "fla bf16 out");
+  }
+  fla.flaScratch = shared(backend, GDN::flaScratchBytes(shape, tokens), "fla scratch");
+
+  {
+    CommandGraph g;
+    GDN::addPrefill(g, backend, ref, shape, tokens, state, order);
+    (void)backend.submitCommandAsync(g.dispatches()).wait();
+  }
+  {
+    CommandGraph g;
+    GDN::addPrefill(g, backend, fla, shape, tokens, state, order);
+    (void)backend.submitCommandAsync(g.dispatches()).wait();
+  }
+
+  Worst stateErr, hiddenErr;
+  double hiddenMaxUlp = 0.0;
+  uint64_t worstStateIdx = 0, worstHiddenIdx = 0;
+  if (state == GdnStateFormat::Float32) {
+    const auto *r = data<float>(ref.recurrentOut);
+    const auto *f = data<float>(fla.recurrentOut);
+    for (uint64_t i = 0; i < stateElements; ++i) {
+      const double e = std::fabs(double(f[i]) - double(r[i]));
+      if (e > stateErr.error) worstStateIdx = i;
+      stateErr.add(f[i], r[i]);
+    }
+  } else {
+    const auto *r = data<uint16_t>(ref.recurrentOut);
+    const auto *f = data<uint16_t>(fla.recurrentOut);
+    for (uint64_t i = 0; i < stateElements; ++i) {
+      const double e = std::fabs(fromBf16(f[i]) - fromBf16(r[i]));
+      if (e > stateErr.error) worstStateIdx = i;
+      stateErr.add(fromBf16(f[i]), fromBf16(r[i]));
+    }
+  }
+  const uint64_t hiddenCount = uint64_t{tokens} * shape.valueHeads * kHeadDim;
+  const auto *rh = data<uint16_t>(ref.hidden);
+  const auto *fh = data<uint16_t>(fla.hidden);
+  uint64_t diffCount = 0;
+  for (uint64_t i = 0; i < hiddenCount; ++i) {
+    const double rv = fromBf16(rh[i]), fv = fromBf16(fh[i]);
+    const double e = std::fabs(fv - rv);
+    if (e > hiddenErr.error) worstHiddenIdx = i;
+    hiddenErr.add(fv, rv);
+    hiddenMaxUlp = std::max(hiddenMaxUlp, e / bf16Ulp(rv));
+    if (rh[i] != fh[i]) ++diffCount;
+  }
+  std::cout << label << "state max|err|=" << stateErr.error << " (ref=" << stateErr.reference
+            << " @" << worstStateIdx << "), hidden max|err|=" << hiddenErr.error
+            << " (ref=" << hiddenErr.reference << " @" << worstHiddenIdx << "), maxUlp=" << hiddenMaxUlp
+            << ", diff=" << (100.0 * double(diffCount) / double(hiddenCount)) << "%\n";
+  require(stateErr.error < 1e-2, label + "FLA state error too large: " + std::to_string(stateErr.error));
+  require(hiddenErr.error < 0.2, label + "FLA hidden error too large: " + std::to_string(hiddenErr.error));
+}
+
 void run(const std::string &metallib) {
   MetalBackend backend(metallib);
   for (const GdnShape &shape : splash::test::familyGdnShapes()) {
     // The reference cases and the fp32 state's extents run norms of each
     // type the shape's families store; the other cases draw F32 ones.
     const std::vector<bool> norms = splash::test::familyNorms(shape);
+    for (bool float32 : norms)
+      for (uint32_t tokens : {64u, 199u, 512u})
+        runFlaCase(backend, shape, tokens, float32, GdnHeadOrder::Grouped, GdnStateFormat::Float32);
+    runFlaCase(backend, shape, 199, true, GdnHeadOrder::Tiled, GdnStateFormat::Float32);
+    runFlaCase(backend, shape, 199, true, GdnHeadOrder::Grouped, GdnStateFormat::BFloat16);
     for (bool float32 : norms)
       bufferExtents(backend, shape, float32, GdnStateFormat::Float32);
     bufferExtents(backend, shape, true, GdnStateFormat::BFloat16);

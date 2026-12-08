@@ -68,6 +68,7 @@ struct Qwen4Scratch final {
   // through the loop, and the entry's projection input and a step's delta.
   metal::MetalBuffer loopAnchor;
   metal::MetalBuffer loopExit;
+  metal::MetalBuffer loopFirstExit;
   metal::MetalBuffer loopInput;
   metal::MetalBuffer loopDelta;
   uint32_t scoreRows = 0;
@@ -115,6 +116,7 @@ public:
 
   // Chunk `index`'s scratch of a prefill command.
   [[nodiscard]] Qwen4Scratch prefillScratch(uint32_t index) const;
+  [[nodiscard]] uint32_t prefillChunks() const noexcept { return prefillChunks_; }
   // Writes the PLE rows and QSA blocks of chunk `index`'s sequences and,
   // when the table streams, stages the chunk's PLE rows. Returns each
   // sequence's blocks.

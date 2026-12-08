@@ -252,7 +252,7 @@ TargetSamplingParams Sampling::selection(std::span<const SamplingPolicy> policie
       params.exclude_stop_mask |= uint32_t{1} << lane;
   }
   const uint64_t end = rows.end;
-  const uint32_t all = (uint32_t{1} << lanes) - 1;
+  const uint32_t all = lanes >= 32 ? ~uint32_t{0} : (uint32_t{1} << lanes) - 1;
   const SamplingWorkspace none{}, every = workspace(static_cast<uint32_t>(end));
   const SamplingWorkspace &greedy = params.sampling_mask == all ? none : every;
   const SamplingWorkspace &sampled = params.sampling_mask ? every : none;
@@ -288,7 +288,8 @@ void Sampling::addSelection(metal::CommandGraph &graph, const TargetSamplingPara
   // past a lane's rows, return at once.
   const uint32_t lanes = static_cast<uint32_t>(policies.size());
   const uint32_t most = rows.laneCap;
-  if (params.sampling_mask != (uint32_t{1} << lanes) - 1) {
+  const uint32_t all = lanes >= 32 ? ~uint32_t{0} : (uint32_t{1} << lanes) - 1;
+  if (params.sampling_mask != all) {
     graph.add("decode_sample_argmax_sharded",
               {buffers.logits, buffers.constraintMasks, buffers.argmaxValues, buffers.argmaxIndices,
                buffers.laneRows},

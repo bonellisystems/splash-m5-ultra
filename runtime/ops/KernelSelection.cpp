@@ -255,7 +255,14 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
   const auto [n, k] = w.matrix;
   const ProjectionCalibration &p = calibration.projection;
   const uint32_t cores = calibration.cores;
-  if (w.rows > decodeTileRows(step)) return {.tile = LinearTile::GgufPrefill};
+  if (w.rows > decodeTileRows(step)) {
+    uint32_t splits = 1;
+    if (cores >= 64 && w.epilogue == LinearEpilogue::None && w.rows >= 512 && n <= 512 && k >= 4096) {
+      if ((k / GGUF_PREFILL_STEP) % 8 == 0) splits = 8;
+      else if ((k / GGUF_PREFILL_STEP) % 4 == 0) splits = 4;
+    }
+    return {.tile = LinearTile::GgufPrefill, .splits = splits};
+  }
   const bool gateUp = w.epilogue == LinearEpilogue::GateUp;
   // A plan of at most GGUF_COLUMN_ROWS rows runs the column tile, which reads
   // them alone, a gate/up pair of one format in one pass: the staged and
@@ -287,8 +294,9 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
 // decode tiles at any of its rows: a rotated PQ2_0 (Ternary-Bonsai) unit at
 // every plan of 16 rows or more (decodeInt8).
 bool int8PrefillPaths(const KernelCalibration &calibration, Int8Activations int8Activations,
-                      StepKind step) noexcept {
-  return int8Activations == Int8Activations::On && calibration.projection.prefillInt8 && step == StepKind::Prefill;
+                      StepKind step, uint32_t rows) noexcept {
+  return int8Activations == Int8Activations::On && calibration.projection.prefillInt8 &&
+         (step == StepKind::Prefill || rows > kMaximumStagedRows);
 }
 
 // Whether a staged `config` of `w` runs the int8 decode tiles, for a unit they
@@ -369,7 +377,8 @@ LinearConfig selectProjection(const KernelCalibration &calibration, Int8Activati
                               LinearWorkload w, const UnitFormats &unit, std::span<const UnitFormats> pairTensors) {
   LinearConfig config = bf16Projection(calibration, step, w, unit, pairTensors);
   if (int8Activations == Int8Activations::Off) return config;
-  if (w.rows > kMaximumDecodeTileRows && int8PrefillPaths(calibration, int8Activations, step) && unit.prefillInt8Takes)
+  if (w.rows > kMaximumDecodeTileRows && int8PrefillPaths(calibration, int8Activations, step, w.rows) &&
+      unit.prefillInt8Takes)
     return {.tile = LinearTile::GgufPrefillInt8};
   config.decodeInt8 = unit.decodeInt8Takes && decodeInt8(calibration.projection, step, w, config);
   return config;
@@ -503,7 +512,7 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   const uint64_t routes = uint64_t{rows} * shape.expertsPerToken;
   MoeConfig config;
   config.ggufRouterTile = selectFloatTile(calibration, rows, shape.experts, routerFormat);
-  config.int8Passes = shape.int8Experts && int8PrefillPaths(calibration, int8Activations, step) &&
+  config.int8Passes = shape.int8Experts && int8PrefillPaths(calibration, int8Activations, step, rows) &&
                       rows > kMaximumDecodeTileRows && routes >= uint64_t{kInt8PassRoutesPerExpert} * shape.experts;
   // A step of at most the device's narrow rows reads its rows in place
   // (MoeCalibration::narrowRows, MoePlan::narrow), and a decode step of more
@@ -516,7 +525,13 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   config.expertTile = step == StepKind::Decode && rows > uint32_t(MoeExpertTile::M8) && rows <= config.narrowRows
                           ? MoeExpertTile::M16
                       : routes <= shape.experts ? MoeExpertTile::M8
-                      : step == StepKind::Prefill && !config.int8Passes &&
+                      : step == StepKind::Prefill && config.int8Passes && rows >= 512 &&
+                              routes >= uint64_t{64} * shape.experts
+                          ? MoeExpertTile::M128
+                      : step == StepKind::Prefill && config.int8Passes && rows >= 512 &&
+                              routes >= uint64_t{32} * shape.experts
+                          ? MoeExpertTile::M64
+                      : step == StepKind::Prefill && !config.int8Passes && shape.sharedSlices != 2 &&
                               routes >= uint64_t{calibration.moe.wideTileRoutes} * shape.experts
                           ? MoeExpertTile::M64
                           : MoeExpertTile::M32;

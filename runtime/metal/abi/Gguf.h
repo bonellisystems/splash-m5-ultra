@@ -117,6 +117,23 @@ struct GgufPrefillSegmentsParams {
   uint32_t offset[3];   // first destination column per segment
 };
 static_assert(sizeof(GgufPrefillSegmentsParams) == 36, "GGUF segmented prefill parameters are 36 bytes on both sides");
+// Split-K plain prefill kernels (gguf_prefill_<format>_a_split): grid (row tiles, column tiles, splits),
+// followed by gguf_prefill_split_reduce over the output rows.
+struct GgufPrefillSplitParams {
+  GgufPrefillSegmentsParams seg;
+  uint32_t storage_rows;  // row stride between K splits in partials
+  uint32_t splits;        // K partitions (grid.z)
+};
+static_assert(sizeof(GgufPrefillSplitParams) == 44, "GGUF split prefill parameters are 44 bytes on both sides");
+struct GgufPrefillSplitReduceParams {
+  uint32_t rows;
+  uint32_t storage_rows;
+  uint32_t out_stride;
+  uint32_t out_offset;
+  uint32_t columns;
+  uint32_t splits;
+};
+static_assert(sizeof(GgufPrefillSplitReduceParams) == 24, "GGUF split prefill reduce parameters are 24 bytes on both sides");
 
 // Int8 prefill tile (kernels/prefill/gguf_prefill_int8.metal), MLX affine
 // weights in groups of 64 and Q8_0: gguf_prefill_int8_quantize writes each

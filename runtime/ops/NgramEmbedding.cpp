@@ -12,7 +12,6 @@
 namespace splash::ops {
 
 // The kernels bind each lane's buffers, eight (metal/kernels/common/lane_bindings.h).
-static_assert(SPLASH_MAXIMUM_BATCH_WIDTH == 8, "the lane bindings name eight lanes");
 namespace {
 
 constexpr uint32_t kThreads = HYPER_CONNECTION_ROW_THREADS;
@@ -59,13 +58,11 @@ void addPathHistory(metal::CommandGraph &graph, metal::MetalBuffer convolutionIn
     requireBytes(history, historyBytes(shape), "n-gram embedding next history");
   requireBytes(paths, uint64_t{sequences} * sizeof(uint32_t), "n-gram embedding accepted path");
   requireBytes(layout, uint64_t{sequences} * sizeof(SplashLaneRows), "n-gram embedding layout");
-  const auto in = laneBindings(historyIn), out = laneBindings(historyOut);
   graph.add("ngram_embedding_commit",
-            {std::move(convolutionInput), in[0], in[1], in[2], in[3], in[4], in[5], in[6], in[7],
-             out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7], std::move(paths),
-             std::move(layout)},
+            {std::move(convolutionInput), std::move(paths), std::move(layout)},
             ngramParams(shape, stepRows, true, false, sequences, foldRows),
             {shape.history(), groups(shape.width()), sequences}, {kThreads, 1, 1});
+  graph.addresses(laneTable(historyIn, historyOut), true);
 }
 
 } // namespace
@@ -114,17 +111,16 @@ void NgramEmbedding::addConvolution(metal::CommandGraph &graph, metal::MetalBuff
   requireBytes(taps, uint64_t{shape.width()} * shape.taps * sizeof(float), "n-gram embedding convolution taps");
   requireBytes(gated, floatRows(shape, rows.rows), "n-gram embedding gated");
   requireBytes(streams, floatRows(shape, rows.rows), "n-gram embedding streams");
-  const auto in = laneBindings(historyIn), out = laneBindings(writeHistory ? historyOut : historyIn);
   // Without a tree the kernel binds another buffer for it, of which it reads
   // nothing.
   metal::MetalBuffer treeRows = inTree ? std::move(tree) : taps;
   graph.add("ngram_embedding_conv",
-            {std::move(convolutionInput), in[0], in[1], in[2], in[3], in[4], in[5], in[6], in[7],
-             out[0], out[1], out[2], out[3], out[4], out[5], out[6], out[7], std::move(taps),
-             std::move(gated), std::move(streams), std::move(layout), std::move(treeRows)},
+            {std::move(convolutionInput), std::move(taps), std::move(gated), std::move(streams), std::move(layout),
+             std::move(treeRows)},
             ngramParams(shape, rows.rows, writeHistory, inTree, rows.sequences),
             {rows.bound + (writeHistory ? shape.history() : 0), groups(shape.width()), rows.sequences},
             {kThreads, 1, 1});
+  graph.addresses(laneTable(historyIn, writeHistory ? historyOut : historyIn), writeHistory);
 }
 
 void NgramEmbedding::addHistory(metal::CommandGraph &graph, metal::MetalBuffer convolutionInput,

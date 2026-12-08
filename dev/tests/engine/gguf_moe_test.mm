@@ -954,7 +954,8 @@ MoeRun runPlan(MetalBackend &backend, const Model &m, Buffers &b, const MoePlan 
     const uint32_t *grid = nullptr;
     if (const MetalBuffer &buffer = dispatch.indirectThreadgroups.buffer)
       grid = static_cast<const uint32_t *>(buffer.contents()) + dispatch.indirectThreadgroups.offsetBytes / 4;
-    require(dispatch.pipelineName.starts_with("moe_expert_gguf") == (grid != nullptr) &&
+    require((dispatch.pipelineName.starts_with("moe_expert_gguf") ||
+             dispatch.pipelineName.starts_with("moe_expert_int8")) == (grid != nullptr) &&
                 (!grid || (grid[0] == dispatch.threadgroups.x && grid[1] == tiles && grid[2] == 1 &&
                            dispatch.threadgroups.y == plan.maximumTiles())),
             label + ": " + dispatch.pipelineName + " runs another grid than its live tiles");
@@ -1824,8 +1825,8 @@ int chunkedSlots(MetalBackend &backend) {
 int laneRowsRoute(MetalBackend &backend, const std::string &name, uint32_t rows,
                   const std::vector<SplashLaneRows> &lanes) {
   const MoeShape shape = kShape;
-  static_assert(kTopK + SPLASH_MAXIMUM_BATCH_WIDTH <= std::min(kExperts, kHidden) && kExperts <= 2 * kHidden,
-                "each lane's first row has an expert of its own, each expert a router column");
+  if (kTopK + lanes.size() > std::min(kExperts, kHidden) || kExperts > 2 * kHidden)
+    throw std::invalid_argument("each lane's first row needs an expert of its own");
   int failures = 0;
   Model m = makeModel(backend, shape, 0, false);
   // Expert e scores 4 x[e % kHidden], negated past kHidden (routingLoads).

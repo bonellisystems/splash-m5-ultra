@@ -42,6 +42,36 @@ struct GDNGatePrefillParams {
 static_assert(sizeof(GDNGatePrefillParams) == 4,
               "GDN prefill gate parameters are 4 bytes on both sides");
 
+// 3-Stage Parallel FLA chunkwise WY-transform GDN prefill (C=64 tokens per chunk, D=128).
+#define SPLASH_GDN_FLA_CHUNK 64u
+
+struct GDNFlaParams {
+  uint32_t tokens;
+  uint32_t chunks;
+  uint32_t flags; // Same bits as GDNGatePrefillParams (GDN_TILED_HEADS, GDN_SIGMOID_GATE).
+};
+
+static_assert(sizeof(GDNFlaParams) == 12,
+              "GDN FLA prefill parameters are 12 bytes on both sides");
+
+inline constexpr uint64_t gdn_fla_align256(uint64_t n) { return (n + 255u) & ~uint64_t(255u); }
+inline constexpr uint64_t gdn_fla_wu_bytes(uint32_t value_heads, uint32_t head_dim, uint32_t chunks) {
+  return gdn_fla_align256(uint64_t(chunks) * value_heads * SPLASH_GDN_FLA_CHUNK * head_dim * 2u);
+}
+inline constexpr uint64_t gdn_fla_states_bytes(uint32_t value_heads, uint32_t head_dim, uint32_t chunks) {
+  return gdn_fla_align256(uint64_t(chunks) * value_heads * head_dim * head_dim * 2u);
+}
+inline constexpr uint64_t gdn_fla_gamma_bytes(uint32_t value_heads, uint32_t chunks) {
+  return gdn_fla_align256(uint64_t(chunks) * value_heads * SPLASH_GDN_FLA_CHUNK * 4u);
+}
+inline constexpr uint64_t gdn_fla_scratch_bytes(uint32_t value_heads, uint32_t head_dim, uint32_t max_tokens) {
+  const uint32_t chunks = max_tokens / SPLASH_GDN_FLA_CHUNK;
+  if (!chunks) return 0;
+  return 2u * gdn_fla_wu_bytes(value_heads, head_dim, chunks) +
+         gdn_fla_states_bytes(value_heads, head_dim, chunks) +
+         2u * gdn_fla_gamma_bytes(value_heads, chunks);
+}
+
 // A decode step leaves its rows on the lane's tape: one layer's holds room
 // for SPLASH_TARGET_VERIFY_ROWS rows and, each field for every row of the
 // lane's block in turn, the rows' convolution inputs ([conv_dim] bf16), their

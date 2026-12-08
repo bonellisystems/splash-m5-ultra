@@ -55,7 +55,7 @@ inline constexpr uint32_t kSharedSplits = 32;
 inline constexpr uint32_t kTilePagesPerSplit = 16;
 inline uint32_t attentionSplits(uint32_t tiles, uint64_t pages, uint32_t windowTokens, uint32_t pagesPerSplit) {
   const uint32_t fewest = std::clamp(kSharedSplits / tiles, 1U, kSharedSplits);
-  const uint32_t most = std::clamp(kAttentionSequenceSplits / tiles, fewest, kSharedSplits);
+  const uint32_t most = std::clamp(2U * kv::kAttentionMaximumSplits / tiles, fewest, kSharedSplits);
   const uint32_t splits = static_cast<uint32_t>(
       tiles == 1 ? std::clamp<uint64_t>((pages + kTilePagesPerSplit - 1) / kTilePagesPerSplit, kSharedSplits,
                                         kv::kAttentionMaximumSplits)
@@ -280,12 +280,9 @@ inline void addKvPathCommit(metal::CommandGraph &graph, std::string (*kernel)(kv
     params.committed_tokens[lane] = committed[lane];
   }
   requireBytes(paths, uint64_t{lanes} * sizeof(uint32_t), "KV path commit paths");
-  const auto tables = laneBindings(pageTables);
-  metal::BufferList bindings;
-  bindings.insert(bindings.end(), tables.begin(), tables.end());
-  bindings.push_back(paths);
-  graph.add(kernel(layout), std::move(bindings), params, {uint64_t{regions} * layout.kvHeads, lanes, 1},
+  graph.add(kernel(layout), {paths}, params, {uint64_t{regions} * layout.kvHeads, lanes, 1},
             {layout.headDimension, 1, 1});
+  graph.addresses(laneTable(pageTables), false);
 }
 
 } // namespace splash::ops

@@ -110,7 +110,13 @@ inspectModelRoot(const std::filesystem::path &root);
 // rows of each layer it reads, and a source identity of the adapter's files
 // too. std::invalid_argument for a target other than a Qwen4 one, or a
 // manifest whose loop or steps Splash does not run.
-[[nodiscard]] ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::path &adapter);
+struct LoopCdOverrides final {
+  std::optional<float> omega;
+  std::optional<bool> refFirst;
+};
+
+[[nodiscard]] ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::path &adapter,
+                                              LoopCdOverrides cd = {});
 
 // What a family's layout gives the options a start takes, which the
 // installer reports to the app (the engine's families command): whether its

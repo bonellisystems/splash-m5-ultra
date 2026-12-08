@@ -57,11 +57,20 @@ struct HyperConnection final {
   static void addNorm(metal::CommandGraph &graph, metal::MetalBuffer streams, const NormWeights &norm,
                       metal::MetalBuffer inject, metal::MetalBuffer normalized, metal::MetalBuffer weights,
                       HyperShape shape, uint32_t rows, metal::MetalBuffer branch = {});
+  // Fused prefill norm (+ optional combine) + int8 activation quantization into scratch for hyper.down.
+  static PreparedInput addNormPrefillInt8(metal::CommandGraph &graph, metal::MetalBuffer streams,
+                                          const NormWeights &norm, metal::MetalBuffer inject,
+                                          metal::MetalBuffer normalized, metal::MetalBuffer weights, HyperShape shape,
+                                          uint32_t rows, LinearScratch scratch, uint32_t storageRows,
+                                          metal::MetalBuffer branch = {});
   // silu(low / streams) in place or, with a table layout, into the table
   // alone, leaving `low` as it was: a mix's low step, where its down
   // projection does not apply it (LinearEpilogue::HyperLow).
   static PreparedInput addLow(metal::CommandGraph &graph, metal::MetalBuffer low, HyperShape shape, uint32_t rows,
                               LinearScratch scratch = {}, LinearInput layout = LinearInput::Plain);
+  // Fused prefill silu(low / streams) + int8 activation quantization into scratch for hyper.up.
+  static PreparedInput addLowPrefillInt8(metal::CommandGraph &graph, metal::MetalBuffer low, HyperShape shape,
+                                         uint32_t rows, LinearScratch scratch, uint32_t storageRows);
   // The block's input: the mean of the normalized streams gated by sigmoid of
   // the mix's up projection.
   static PreparedInput addMix(metal::CommandGraph &graph, metal::MetalBuffer normalized, metal::MetalBuffer gate,
@@ -82,6 +91,10 @@ struct HyperConnection final {
   static void addLoopEntry(metal::CommandGraph &graph, const HyperLoopEntry &entry, HyperShape shape, uint32_t rows);
   static void addLoopMixer(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer delta,
                            metal::MetalBuffer kappa, metal::MetalBuffer gamma, HyperShape shape, uint32_t rows);
+  // Post-loop contrastive extrapolation on the residual streams at core_end:
+  // rms_match((1 + omega) * streams - omega * (reference * rms(streams) / rms(reference))) per stream.
+  static void addLoopContrastive(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer reference,
+                                 HyperShape shape, uint32_t rows, float omega, bool rmsMatch = true);
 };
 
 } // namespace splash::ops

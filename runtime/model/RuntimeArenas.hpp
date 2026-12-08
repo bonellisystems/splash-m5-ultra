@@ -250,6 +250,7 @@ enum class TargetTensor : uint32_t {
   GdnBeta,
   Recurrent,
   GdnHidden,
+  GdnFlaScratch,
   GdnOutput,
   Intermediate,
   FullPacked,
@@ -341,6 +342,7 @@ enum class TargetPhase : uint8_t { Carried, Gdn, Attention, DenseFfn, MoeFfn, Co
   case TargetTensor::GdnBeta:
   case TargetTensor::Recurrent:
   case TargetTensor::GdnHidden:
+  case TargetTensor::GdnFlaScratch:
     return TargetPhase::Gdn;
   case TargetTensor::FullPacked:
   case TargetTensor::FullQueries:

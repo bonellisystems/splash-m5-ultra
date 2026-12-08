@@ -23,6 +23,7 @@
 // record (one uint2 of its bytes, chunk slots {0, 4, 1, 5} from it in the even step, {2, 6, 3, 7} in the odd one).
 // af8g64 keeps its codes in Q8_0's planes and takes Q8_0's schedule, its group's four steps summed before its fold.
 #include "metal/abi/Gguf.h"
+#include "metal/kernels/common/activation.h"
 #include "metal/kernels/common/gguf_prefill_int8_tile.h"
 #include "metal/kernels/common/gguf_tile.h"
 #include "metal/kernels/common/int8_activations.h"
@@ -30,13 +31,6 @@
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 #include <metal_stdlib>
 using namespace metal;
-
-// The schedule position, within its 32-group, of the input at slot s of the planes: chunk c = s >> 3 is lane half
-// c >> 1 and step half c & 1; chunk slot u holds step bit (u >> 1) & 1 and lane input ((u & 1) << 1) | (u >> 2).
-inline uint prefill_int8_position(uint slot) {
-  const uint c = slot >> 3, u = slot & 7;
-  return 16 * (c >> 1) + 4 * (2 * (c & 1) + ((u >> 1) & 1)) + (((u & 1) << 1) | (u >> 2));
-}
 
 // grid (groups / GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS, rows): simdgroup s of threadgroup (b, row) quantizes group
 // b * GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS + s of the row by the int8-activation rule
@@ -101,3 +95,117 @@ inline uint2 prefill_int8_walk(uint at, uint2 grid) {
 QUANT_PREFILL_INT8_FORMATS(GGUF_PREFILL_INT8_FORMAT)
 #undef GGUF_PREFILL_INT8_FORMAT
 #undef GGUF_PREFILL_INT8_KERNEL
+
+// 4-simdgroup (2 row-halves x 2 col-halves = 64 rows x 64 cols) zero-SRAM zero-barrier int8 prefill tile:
+// shares weight cache lines in L1 across both 32-row halves on the same core!
+#define GGUF_PREFILL_INT8_M64_KERNEL(F, f, ep, Ep)                                                                      \
+  kernel void gguf_prefill_int8_m64_##f##_##ep(                                                                         \
+      device const char *codes [[buffer(0)]], device const float2 *scales [[buffer(1)]],                                \
+      device const uchar *w0 [[buffer(2)]], device const uchar *w1 [[buffer(3)]],                                       \
+      device const uchar *meta [[buffer(4)]], device bfloat *output [[buffer(5)]],                                      \
+      device const bfloat *aux [[buffer(6)]], constant GgufPrefillInt8Params &p [[buffer(7)]],                          \
+      uint2 tid [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],                            \
+      ushort simd_group [[simdgroup_index_in_threadgroup]]) {                                                           \
+    const uint rows64 = (p.rows + 63u) / 64u;                                                                           \
+    const uint at = tid.y * GGUF_PREFILL_INT8_WALK + tid.x;                                                             \
+    if (at >= p.column_tiles * rows64) return;                                                                          \
+    const uint2 tile = prefill_int8_walk(at, uint2(p.column_tiles, rows64));                                            \
+    const uint row_h = simd_group >> 1, col_h = simd_group & 1;                                                         \
+    const uint row_base = tile.y * 64u + row_h * 32u;                                                                   \
+    if (row_base >= p.rows) return;                                                                                     \
+    prefill_int8_tile_sg<F>(                                                                                            \
+        codes, scales, w0, w1, meta,                                                                                    \
+        {p.input_size, p.rows, p.storage_rows, p.out_stride, p.out_offset, p.plane_input_size}, int(row_base),          \
+        int(tile.x * GGUF_TILE_COLUMNS + col_h * kInt8FragN), lane, 1.0f,                                               \
+        [&](int, int, int m, int n, float v) __attribute__((always_inline)) {                                           \
+          const ulong o = ulong(m) * p.out_stride + p.out_offset + uint(n);                                             \
+          output[o] = gguf_epilogue<Ep>(v, aux, o);                                                                     \
+        });                                                                                                             \
+  }
+#define GGUF_PREFILL_INT8_M64_FORMAT(F, f)                                                                              \
+  GGUF_PREFILL_INT8_M64_KERNEL(F, f, a, EpNone) GGUF_PREFILL_INT8_M64_KERNEL(F, f, r, EpResidual)                       \
+  GGUF_PREFILL_INT8_M64_KERNEL(F, f, g, EpUpWithGate)
+QUANT_PREFILL_INT8_FORMATS(GGUF_PREFILL_INT8_M64_FORMAT)
+#undef GGUF_PREFILL_INT8_M64_FORMAT
+#undef GGUF_PREFILL_INT8_M64_KERNEL
+
+// 8-simdgroup (4 row-quarters x 2 col-halves = 128 rows x 64 cols) zero-SRAM zero-barrier int8 prefill tile:
+// shares weight cache lines in L1 across all 4 32-row quarters on the same core (just like moe_expert_int8_m128).
+#define GGUF_PREFILL_INT8_M128_KERNEL(F, f, ep, Ep)                                                                     \
+  kernel void gguf_prefill_int8_m128_##f##_##ep(                                                                        \
+      device const char *codes [[buffer(0)]], device const float2 *scales [[buffer(1)]],                                \
+      device const uchar *w0 [[buffer(2)]], device const uchar *w1 [[buffer(3)]],                                       \
+      device const uchar *meta [[buffer(4)]], device bfloat *output [[buffer(5)]],                                      \
+      device const bfloat *aux [[buffer(6)]], constant GgufPrefillInt8Params &p [[buffer(7)]],                          \
+      uint2 tid [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],                            \
+      ushort simd_group [[simdgroup_index_in_threadgroup]]) {                                                           \
+    const uint rows128 = (p.rows + 127u) / 128u;                                                                        \
+    const uint at = tid.y * GGUF_PREFILL_INT8_WALK + tid.x;                                                             \
+    if (at >= p.column_tiles * rows128) return;                                                                         \
+    const uint2 tile = prefill_int8_walk(at, uint2(p.column_tiles, rows128));                                           \
+    const uint row_q = simd_group >> 1, col_h = simd_group & 1;                                                         \
+    const uint row_base = tile.y * 128u + row_q * 32u;                                                                  \
+    if (row_base >= p.rows) return;                                                                                     \
+    prefill_int8_tile_sg<F>(                                                                                            \
+        codes, scales, w0, w1, meta,                                                                                    \
+        {p.input_size, p.rows, p.storage_rows, p.out_stride, p.out_offset, p.plane_input_size}, int(row_base),          \
+        int(tile.x * GGUF_TILE_COLUMNS + col_h * kInt8FragN), lane, 1.0f,                                               \
+        [&](int, int, int m, int n, float v) __attribute__((always_inline)) {                                           \
+          const ulong o = ulong(m) * p.out_stride + p.out_offset + uint(n);                                             \
+          output[o] = gguf_epilogue<Ep>(v, aux, o);                                                                     \
+        });                                                                                                             \
+  }
+#define GGUF_PREFILL_INT8_M128_FORMAT(F, f)                                                                             \
+  GGUF_PREFILL_INT8_M128_KERNEL(F, f, a, EpNone) GGUF_PREFILL_INT8_M128_KERNEL(F, f, r, EpResidual)                     \
+  GGUF_PREFILL_INT8_M128_KERNEL(F, f, g, EpUpWithGate)
+QUANT_PREFILL_INT8_FORMATS(GGUF_PREFILL_INT8_M128_FORMAT)
+#undef GGUF_PREFILL_INT8_M128_FORMAT
+#undef GGUF_PREFILL_INT8_M128_KERNEL
+
+// Fused hyper.up (rank -> 4 * hidden) + hyper_connection_mix: eliminates the [rows, 4 * hidden] gate tensor DRAM
+// write/read (10.87 GB across 81 mixes at 4K rows) and all 81 hyper_connection_mix dispatches.
+// p.out_stride == hidden, p.column_tiles == hidden / 64, aux == normalized [rows, 4 * hidden], output == mixed [rows, hidden].
+#define GGUF_PREFILL_INT8_M64_HMIX_KERNEL(F, f)                                                                         \
+  kernel void gguf_prefill_int8_m64_##f##_hmix(                                                                         \
+      device const char *codes [[buffer(0)]], device const float2 *scales [[buffer(1)]],                                \
+      device const uchar *w0 [[buffer(2)]], device const uchar *w1 [[buffer(3)]],                                       \
+      device const uchar *meta [[buffer(4)]], device bfloat *output [[buffer(5)]],                                      \
+      device const bfloat *aux [[buffer(6)]], constant GgufPrefillInt8Params &p [[buffer(7)]],                          \
+      uint2 tid [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],                            \
+      ushort simd_group [[simdgroup_index_in_threadgroup]]) {                                                           \
+    const uint rows64 = (p.rows + 63u) / 64u;                                                                           \
+    const uint at = tid.y * GGUF_PREFILL_INT8_WALK + tid.x;                                                             \
+    if (at >= p.column_tiles * rows64) return;                                                                          \
+    const uint2 tile = prefill_int8_walk(at, uint2(p.column_tiles, rows64));                                            \
+    const uint row_h = simd_group >> 1, col_h = simd_group & 1;                                                         \
+    const uint row_base = tile.y * 64u + row_h * 32u;                                                                   \
+    if (row_base >= p.rows) return;                                                                                     \
+    const uint hidden = p.out_stride;                                                                                   \
+    const uint stream_width = 4u * hidden;                                                                              \
+    const uint d_base = tile.x * GGUF_TILE_COLUMNS + col_h * kInt8FragN;                                                \
+    const PrefillInt8Shape shape{p.input_size, p.rows, p.storage_rows, hidden, 0u, p.plane_input_size};                 \
+    float4 mix_sum[kInt8RowFrags][4];                                                                                   \
+    _Pragma("unroll")                                                                                                   \
+    for (int i = 0; i < kInt8RowFrags; ++i)                                                                             \
+      _Pragma("unroll")                                                                                                 \
+      for (int q = 0; q < 4; ++q) mix_sum[i][q] = float4(0.0f);                                                         \
+    for (uint s = 0; s < 4u; ++s) {                                                                                     \
+      const uint s_off = s * hidden;                                                                                    \
+      prefill_int8_tile_sg<F, true>(                                                                                    \
+          codes, scales, w0, w1, meta, shape, int(row_base), int(s_off + d_base), lane, 1.0f,                           \
+          [&](int i, int q, int m, int n_s, float4 v4) __attribute__((always_inline)) {                                 \
+            const float4 nrm = float4(*reinterpret_cast<device const bfloat4 *>(aux + ulong(m) * stream_width + n_s));  \
+            const float4 g = float4(bfloat4(v4));                                                                       \
+            const float4 sig = float4(splash_sigmoid(g.x), splash_sigmoid(g.y), splash_sigmoid(g.z), splash_sigmoid(g.w)); \
+            const float4 acc = mix_sum[i][q] + nrm * sig;                                                               \
+            if (s == 3u) {                                                                                              \
+              *reinterpret_cast<device bfloat4 *>(output + ulong(m) * hidden + (uint(n_s) - s_off)) =                   \
+                  bfloat4(acc * 0.25f);                                                                                 \
+            } else {                                                                                                    \
+              mix_sum[i][q] = acc;                                                                                      \
+            }                                                                                                           \
+          });                                                                                                           \
+    }                                                                                                                   \
+  }
+QUANT_PREFILL_INT8_FORMATS(GGUF_PREFILL_INT8_M64_HMIX_KERNEL)
+#undef GGUF_PREFILL_INT8_M64_HMIX_KERNEL

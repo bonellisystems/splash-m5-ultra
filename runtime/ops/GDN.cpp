@@ -11,6 +11,7 @@
 #include <array>
 #include <bit>
 #include <cstddef>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -129,6 +130,11 @@ void requireStates(const GdnShape &shape, GdnStateStrides strides, uint32_t laye
 
 } // namespace
 
+uint64_t GDN::flaScratchBytes(GdnShape shape, uint32_t maxTokens) noexcept {
+  if (!shape.valid() || shape.headDimension != 128u || maxTokens < SPLASH_GDN_FLA_CHUNK) return 0;
+  return gdn_fla_scratch_bytes(shape.valueHeads, shape.headDimension, maxTokens);
+}
+
 void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &backend,
                      GdnPrefillBuffers buffers, GdnShape shape, uint32_t tokens,
                      GdnStateFormat state, GdnHeadOrder order,
@@ -176,37 +182,121 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
   const std::string prepare = std::string("prefill_gdn_prepare") + std::string(kernel.suffix);
   const std::string scan =
       stateKernel(std::string("prefill_gdn_scan") + std::string(kernel.scanSuffix), state);
+  const std::string flaS1 = std::string("prefill_gdn_fla_stage1") + std::string(kernel.scanSuffix);
+  const std::string flaS2 =
+      stateKernel(std::string("prefill_gdn_fla_stage2") + std::string(kernel.scanSuffix), state);
+  const std::string flaS3 = normKernel(std::string("prefill_gdn_fla_stage3") + std::string(kernel.suffix),
+                                       buffers.mixerNorm, shape.headDimension);
+  const bool flaAllowed = [] {
+    const char *env = std::getenv("SPLASH_GDN_FLA");
+    return !(env && env[0] == '0');
+  }();
+  const uint32_t flags = headFlags(shape, order);
   metal::MetalBuffer convolution = buffers.convolutionIn;
   metal::MetalBuffer recurrent = buffers.recurrentIn;
   const metal::MetalBuffer recurrentOut = buffers.recurrentOut;
+  const bool useFlaAny = flaAllowed && buffers.flaScratch && tokens >= SPLASH_GDN_FLA_CHUNK;
   uint32_t begin = 0;
   for (size_t index = 0; index < runs; ++index) {
     const bool last = index + 1 == runs;
     const uint32_t end = last ? tokens : captures[index].tokens;
+    const uint32_t runTokens = end - begin;
     const metal::MetalBuffer convolutionOut = last ? buffers.convolutionOut : captures[index].convolution;
-    // The run's rows of a buffer whose rows are `stride` values of `bytes`
-    // bytes apart, to the last row's `width` values the kernels read.
-    const auto rows = [&](const metal::MetalBuffer &buffer, uint64_t stride, uint64_t width, uint64_t bytes) {
-      return backend.view(buffer, begin * stride * bytes, rowBytes(end - begin, stride, width, bytes));
+    const auto sliceRows = [&](const metal::MetalBuffer &buffer, uint32_t rowStart, uint32_t count,
+                               uint64_t stride, uint64_t width, uint64_t bytes) {
+      return backend.view(buffer, rowStart * stride * bytes, rowBytes(count, stride, width, bytes));
     };
-    const metal::MetalBuffer queries = rows(buffers.queries, keyWidth, keyWidth, 2);
-    const metal::MetalBuffer keys = rows(buffers.keys, keyWidth, keyWidth, 2);
-    const metal::MetalBuffer values = rows(buffers.values, valueWidth(shape), valueWidth(shape), 2);
-    const metal::MetalBuffer decay = rows(buffers.decay, shape.valueHeads, shape.valueHeads, sizeof(float));
-    const metal::MetalBuffer beta = rows(buffers.beta, shape.valueHeads, shape.valueHeads, 2);
-    const GDNPrefillParams params{end - begin};
+    const metal::MetalBuffer packed =
+        sliceRows(buffers.packed, begin, runTokens, shape.packedWidth, packedValues(shape), 2);
+    const metal::MetalBuffer queries = sliceRows(buffers.queries, begin, runTokens, keyWidth, keyWidth, 2);
+    const metal::MetalBuffer keys = sliceRows(buffers.keys, begin, runTokens, keyWidth, keyWidth, 2);
+    const metal::MetalBuffer values =
+        sliceRows(buffers.values, begin, runTokens, valueWidth(shape), valueWidth(shape), 2);
+    const metal::MetalBuffer decay =
+        sliceRows(buffers.decay, begin, runTokens, shape.valueHeads, shape.valueHeads, sizeof(float));
+    const metal::MetalBuffer beta = sliceRows(buffers.beta, begin, runTokens, shape.valueHeads, shape.valueHeads, 2);
     graph.add(prepare,
-              {rows(buffers.packed, shape.packedWidth, packedValues(shape), 2), buffers.convolutionWeights,
-               convolution, convolutionOut, queries, keys, values, buffers.decayWeights, buffers.timeBias, decay,
-               beta},
-              params, {uint64_t{end - begin} * shape.keyHeads, 1, 1}, {shape.headDimension, 1, 1});
-    // A threadgroup loads the rows it carries before it stores them, and no
-    // other one reads or writes those rows, so a run continues in place.
-    graph.add(scan,
-              {queries, keys, values, decay, beta, recurrent, recurrentOut,
-               rows(buffers.recurrentRows, valueWidth(shape), valueWidth(shape), 2)},
-              params, {uint64_t{shape.valueHeads} * shape.headDimension / SPLASH_GDN_SCAN_STATE_ROWS, 1, 1},
-              {SPLASH_GDN_SCAN_THREADS, 1, 1});
+              {packed, buffers.convolutionWeights, convolution, convolutionOut, queries, keys, values,
+               buffers.decayWeights, buffers.timeBias, decay, beta},
+              GDNPrefillParams{runTokens}, {uint64_t{runTokens} * shape.keyHeads, 1, 1}, {shape.headDimension, 1, 1});
+
+    const uint32_t flaChunks = useFlaAny ? runTokens / SPLASH_GDN_FLA_CHUNK : 0u;
+    const uint32_t flaTokens = flaChunks * SPLASH_GDN_FLA_CHUNK;
+    const uint64_t neededFla = flaChunks ? gdn_fla_scratch_bytes(shape.valueHeads, shape.headDimension, flaTokens) : 0;
+    const bool useFla = flaChunks > 0 && buffers.flaScratch.sizeBytes() >= neededFla;
+
+    if (useFla) {
+      const uint64_t wuBytes = gdn_fla_wu_bytes(shape.valueHeads, shape.headDimension, flaChunks);
+      const uint64_t stBytes = gdn_fla_states_bytes(shape.valueHeads, shape.headDimension, flaChunks);
+      const uint64_t gmBytes = gdn_fla_gamma_bytes(shape.valueHeads, flaChunks);
+      uint64_t off = 0;
+      const metal::MetalBuffer bW = backend.view(buffers.flaScratch, off, wuBytes);
+      off += wuBytes;
+      const metal::MetalBuffer bU = backend.view(buffers.flaScratch, off, wuBytes);
+      off += wuBytes;
+      const metal::MetalBuffer bSc = backend.view(buffers.flaScratch, off, stBytes);
+      off += stBytes;
+      const metal::MetalBuffer bGamma = backend.view(buffers.flaScratch, off, gmBytes);
+      off += gmBytes;
+      const metal::MetalBuffer bTailD = backend.view(buffers.flaScratch, off, gmBytes);
+      const GDNFlaParams flaParams{flaTokens, flaChunks, flags};
+
+      const metal::MetalBuffer flaQ = sliceRows(buffers.queries, begin, flaTokens, keyWidth, keyWidth, 2);
+      const metal::MetalBuffer flaK = sliceRows(buffers.keys, begin, flaTokens, keyWidth, keyWidth, 2);
+      const metal::MetalBuffer flaV =
+          sliceRows(buffers.values, begin, flaTokens, valueWidth(shape), valueWidth(shape), 2);
+      const metal::MetalBuffer flaD =
+          sliceRows(buffers.decay, begin, flaTokens, shape.valueHeads, shape.valueHeads, sizeof(float));
+      const metal::MetalBuffer flaB = sliceRows(buffers.beta, begin, flaTokens, shape.valueHeads, shape.valueHeads, 2);
+      const metal::MetalBuffer flaPacked =
+          sliceRows(buffers.packed, begin, flaTokens, shape.packedWidth, packedValues(shape), 2);
+      const metal::MetalBuffer flaHidden =
+          sliceRows(buffers.hidden, begin, flaTokens, valueWidth(shape), valueWidth(shape), 2);
+
+      graph.add(flaS1, {flaK, flaV, flaD, flaB, bW, bU, bGamma, bTailD}, flaParams, {flaChunks, shape.keyHeads, 1},
+                {128, 1, 1});
+      graph.add(flaS2, {flaK, bW, bU, bGamma, bTailD, recurrent, recurrentOut, bSc}, flaParams,
+                {uint64_t{shape.valueHeads} * (shape.headDimension / 16u), 1, 1}, {128, 1, 1});
+      graph.add(flaS3, {flaQ, flaK, bU, bSc, flaD, bGamma, flaPacked, buffers.mixerNorm.buffer, flaHidden}, flaParams,
+                {flaChunks, shape.keyHeads, 1}, {128, 1, 1});
+      recurrent = recurrentOut;
+
+      const uint32_t rem = runTokens - flaTokens;
+      if (rem > 0) {
+        const uint32_t remStart = begin + flaTokens;
+        const metal::MetalBuffer remRec =
+            sliceRows(buffers.recurrentRows, remStart, rem, valueWidth(shape), valueWidth(shape), 2);
+        const metal::MetalBuffer remPacked =
+            sliceRows(buffers.packed, remStart, rem, shape.packedWidth, packedValues(shape), 2);
+        const metal::MetalBuffer remHidden =
+            sliceRows(buffers.hidden, remStart, rem, valueWidth(shape), valueWidth(shape), 2);
+        graph.add(scan,
+                  {sliceRows(buffers.queries, remStart, rem, keyWidth, keyWidth, 2),
+                   sliceRows(buffers.keys, remStart, rem, keyWidth, keyWidth, 2),
+                   sliceRows(buffers.values, remStart, rem, valueWidth(shape), valueWidth(shape), 2),
+                   sliceRows(buffers.decay, remStart, rem, shape.valueHeads, shape.valueHeads, sizeof(float)),
+                   sliceRows(buffers.beta, remStart, rem, shape.valueHeads, shape.valueHeads, 2), recurrent,
+                   recurrentOut, remRec},
+                  GDNPrefillParams{rem},
+                  {uint64_t{shape.valueHeads} * shape.headDimension / SPLASH_GDN_SCAN_STATE_ROWS, 1, 1},
+                  {SPLASH_GDN_SCAN_THREADS, 1, 1});
+        graph.add(gate, {remRec, remPacked, buffers.mixerNorm.buffer, remHidden}, GDNGatePrefillParams{flags},
+                  {uint64_t{rem} * shape.valueHeads, 1, 1}, {128, 1, 1});
+      }
+    } else {
+      const metal::MetalBuffer runRec =
+          sliceRows(buffers.recurrentRows, begin, runTokens, valueWidth(shape), valueWidth(shape), 2);
+      graph.add(scan, {queries, keys, values, decay, beta, recurrent, recurrentOut, runRec},
+                GDNPrefillParams{runTokens},
+                {uint64_t{shape.valueHeads} * shape.headDimension / SPLASH_GDN_SCAN_STATE_ROWS, 1, 1},
+                {SPLASH_GDN_SCAN_THREADS, 1, 1});
+      if (useFlaAny) {
+        const metal::MetalBuffer runHidden =
+            sliceRows(buffers.hidden, begin, runTokens, valueWidth(shape), valueWidth(shape), 2);
+        graph.add(gate, {runRec, packed, buffers.mixerNorm.buffer, runHidden}, GDNGatePrefillParams{flags},
+                  {uint64_t{runTokens} * shape.valueHeads, 1, 1}, {128, 1, 1});
+      }
+    }
     if (index < captures.size() && captures[index].tokens == end) {
       if (codes)
         StateCodec::addQuantize(graph, recurrentOut, captures[index].recurrent, codec);
@@ -217,9 +307,10 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
     recurrent = recurrentOut;
     begin = end;
   }
-  graph.add(gate, {buffers.recurrentRows, buffers.packed, buffers.mixerNorm.buffer, buffers.hidden},
-            GDNGatePrefillParams{headFlags(shape, order)}, {uint64_t{tokens} * shape.valueHeads, 1, 1},
-            {128, 1, 1});
+  if (!useFlaAny) {
+    graph.add(gate, {buffers.recurrentRows, buffers.packed, buffers.mixerNorm.buffer, buffers.hidden},
+              GDNGatePrefillParams{flags}, {uint64_t{tokens} * shape.valueHeads, 1, 1}, {128, 1, 1});
+  }
 }
 
 PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffers,
@@ -276,15 +367,10 @@ PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffer
         throw std::invalid_argument("invalid GDN decode tape");
     requireBytes(buffers.tape, std::max(params.pending_tape[lane], params.step_tape[lane]) + tapeBytes, "GDN tape");
   }
-  // The widest production dispatch: two inputs, two states per lane, seven
-  // tensors and two scratch buffers.
-  static_assert(2 + 2 * SPLASH_MAXIMUM_BATCH_WIDTH + 7 + 2 <= metal::kInlineBufferBindings,
-                "GDN decode bindings outgrow the inline binding capacity");
   metal::BufferList bindings{buffers.packed, buffers.convolutionWeights};
   const bool prepare = input != LinearInput::Plain;
   if (prepare)
     requireTableScratch(buffers.linearScratch, input, shape.valueHeads * shape.headDimension, rows);
-  appendLaneBindings(bindings, buffers.currentStates, buffers.nextStates);
   requireStates(shape, state, layer, lanes, buffers.currentStates, buffers.nextStates);
   bindings.insert(bindings.end(), {buffers.tape, buffers.decayWeights, buffers.timeBias, buffers.mixerNorm.buffer,
                                    buffers.hidden, buffers.tree, buffers.laneRows});
@@ -294,6 +380,7 @@ PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffer
   graph.add(stateKernel(normKernel(name, buffers.mixerNorm, shape.headDimension), state.format) +
                 (most > SPLASH_GDN_NARROW_ROWS ? "_r16" : ""),
             std::move(bindings), params, {shape.valueHeads, lanes, 1});
+  graph.addresses(laneTable(buffers.currentStates, buffers.nextStates), true);
   if (!prepare) return {};
   return {buffers.hidden, input};
 }

@@ -83,14 +83,13 @@ void addConvolved(metal::CommandGraph &graph, const char *name, const BlockResid
       {{mix, mix}, 1, output && normalized ? 1u : 0u},
       ShortConvolution::verifyParams(c.buffers, c.shape, c.stateIn, c.state, c.layout, c.rows, c.tree, c.tape,
                                      ShortConvOutput::Sum)};
-  const auto in = laneBindings(c.stateIn);
   const MixLaunch convolved = launch(shape, rows);
   graph.add(std::string(name) + "_convolved",
             {stackBinding(states, shape), states.current, queries, output ? output : states.current,
-             norm ? norm : queries, normalized ? normalized : states.current, c.buffers.input, in[0], in[1], in[2],
-             in[3], in[4], in[5], in[6], in[7], c.buffers.taps, c.buffers.residual ? c.buffers.residual : states.current,
-             c.layout, c.tree, c.tape},
+             norm ? norm : queries, normalized ? normalized : states.current, c.buffers.input, c.buffers.taps,
+             c.buffers.residual ? c.buffers.residual : states.current, c.layout, c.tree, c.tape},
             p, convolved.groups, convolved.threads);
+  graph.addresses(laneTable(c.stateIn), false);
 }
 
 } // namespace

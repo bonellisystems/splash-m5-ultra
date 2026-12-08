@@ -83,6 +83,41 @@ void HyperConnection::addNorm(metal::CommandGraph &graph, metal::MetalBuffer str
             {quarters ? HYPER_CONNECTION_NORM_QUARTER_THREADS : kThreads, 1, 1});
 }
 
+PreparedInput HyperConnection::addNormPrefillInt8(metal::CommandGraph &graph, metal::MetalBuffer streams,
+                                                  const NormWeights &norm, metal::MetalBuffer inject,
+                                                  metal::MetalBuffer normalized, metal::MetalBuffer weights,
+                                                  HyperShape shape, uint32_t rows, LinearScratch scratch,
+                                                  uint32_t storageRows, metal::MetalBuffer branch) {
+  requireShape(shape);
+  if (shape.streams != HYPER_CONNECTION_MAXIMUM_STREAMS || !hyper_connection_norm_compiled(shape.hidden))
+    throw std::invalid_argument("no hyper-connection norm kernel for the shape");
+  if (!norm.float32) throw std::invalid_argument("the hyper-connection norm is not F32");
+  const bool injects = static_cast<bool>(inject), combines = static_cast<bool>(branch);
+  requireBytes(streams, streamBytes(shape, rows), "hyper-connection streams");
+  requireBytes(norm.buffer, norm.bytes(shape.width()), "hyper-connection norm");
+  requireBytes(normalized, bfloat16Bytes(rows, shape.width()), "hyper-connection normalized");
+  requireBytes(scratch.input, gguf_prefill_int8_table_bytes(shape.width(), storageRows), "prefill int8 codes");
+  requireBytes(scratch.sums, gguf_prefill_int8_scale_bytes(shape.width(), storageRows), "prefill int8 scales");
+  if (injects)
+    requireBytes(inject, uint64_t{shape.streams} * shape.width() * sizeof(float), "hyper-connection injection");
+  if (injects || combines) requireBytes(weights, weightBytes(shape, rows), "hyper-connection weight");
+  if (combines) requireBytes(branch, bfloat16Bytes(rows, shape.hidden), "hyper-connection branch");
+  std::vector<metal::MetalBuffer> bindings{std::move(streams),
+                                           norm.buffer,
+                                           injects ? inject : norm.buffer,
+                                           normalized,
+                                           injects || combines ? weights : norm.buffer,
+                                           combines ? branch : norm.buffer,
+                                           scratch.input,
+                                           scratch.sums};
+  const std::string kernel = std::string(combines ? "hyper_connection_combine_norm_loaded_q8_"
+                                                  : "hyper_connection_norm_loaded_q8_") +
+                             std::to_string(shape.hidden);
+  graph.add(kernel, std::move(bindings), HyperConnectionQ8Params{hyperParams(shape, rows, injects), storageRows},
+            {rows, 1, 1}, {kThreads, 1, 1});
+  return {std::move(normalized), LinearInput::PrefillInt8};
+}
+
 PreparedInput HyperConnection::addLow(metal::CommandGraph &graph, metal::MetalBuffer low, HyperShape shape,
                                       uint32_t rows, LinearScratch scratch, LinearInput layout) {
   requireShape(shape);
@@ -98,6 +133,17 @@ PreparedInput HyperConnection::addLow(metal::CommandGraph &graph, metal::MetalBu
   return {std::move(low), layout};
 }
 
+PreparedInput HyperConnection::addLowPrefillInt8(metal::CommandGraph &graph, metal::MetalBuffer low, HyperShape shape,
+                                                 uint32_t rows, LinearScratch scratch, uint32_t storageRows) {
+  requireShape(shape);
+  requireBytes(low, bfloat16Bytes(rows, shape.rank), "hyper-connection low");
+  requireBytes(scratch.input, gguf_prefill_int8_table_bytes(shape.rank, storageRows), "prefill int8 codes");
+  requireBytes(scratch.sums, gguf_prefill_int8_scale_bytes(shape.rank, storageRows), "prefill int8 scales");
+  graph.add("hyper_connection_low_q8", {low, scratch.input, scratch.sums},
+            HyperConnectionQ8Params{hyperParams(shape, rows), storageRows}, {rows, 1, 1}, {128, 1, 1});
+  return {std::move(low), LinearInput::PrefillInt8};
+}
+
 PreparedInput HyperConnection::addMix(metal::CommandGraph &graph, metal::MetalBuffer normalized,
                                       metal::MetalBuffer gate, metal::MetalBuffer mixed, HyperShape shape,
                                       uint32_t rows, LinearScratch scratch, LinearInput layout) {
@@ -106,8 +152,13 @@ PreparedInput HyperConnection::addMix(metal::CommandGraph &graph, metal::MetalBu
   requireBytes(gate, bfloat16Bytes(rows, shape.width()), "hyper-connection gate");
   requireBytes(mixed, bfloat16Bytes(rows, shape.hidden), "hyper-connection mix");
   if (layout == LinearInput::Plain) {
-    graph.add("hyper_connection_mix", {std::move(normalized), std::move(gate), std::move(mixed)},
-              hyperParams(shape, rows), {rows, groups(shape.hidden), 1}, {kThreads, 1, 1});
+    if (rows >= 64 && shape.hidden % 4 == 0) {
+      graph.add("hyper_connection_mix_vec4", {std::move(normalized), std::move(gate), std::move(mixed)},
+                hyperParams(shape, rows), {rows, groups(shape.hidden / 4), 1}, {kThreads, 1, 1});
+    } else {
+      graph.add("hyper_connection_mix", {std::move(normalized), std::move(gate), std::move(mixed)},
+                hyperParams(shape, rows), {rows, groups(shape.hidden), 1}, {kThreads, 1, 1});
+    }
     return {};
   }
   // Each threadgroup writes whole spans of its 256 values.
@@ -125,8 +176,13 @@ void HyperConnection::addCombine(metal::CommandGraph &graph, metal::MetalBuffer 
   requireBytes(streams, streamBytes(shape, rows), "hyper-connection streams");
   requireBytes(branch, bfloat16Bytes(rows, shape.hidden), "hyper-connection branch");
   requireBytes(weights, weightBytes(shape, rows), "hyper-connection weight");
-  graph.add("hyper_connection_combine", {std::move(streams), std::move(branch), std::move(weights)},
-            hyperParams(shape, rows), {rows, groups(shape.hidden), 1}, {kThreads, 1, 1});
+  if (rows >= 64 && shape.hidden % 4 == 0) {
+    graph.add("hyper_connection_combine_vec4", {std::move(streams), std::move(branch), std::move(weights)},
+              hyperParams(shape, rows), {rows, groups(shape.hidden / 4), 1}, {kThreads, 1, 1});
+  } else {
+    graph.add("hyper_connection_combine", {std::move(streams), std::move(branch), std::move(weights)},
+              hyperParams(shape, rows), {rows, groups(shape.hidden), 1}, {kThreads, 1, 1});
+  }
 }
 
 void HyperConnection::addStreamMean(metal::CommandGraph &graph, metal::MetalBuffer streams,
@@ -169,6 +225,17 @@ void HyperConnection::addLoopMixer(metal::CommandGraph &graph, metal::MetalBuffe
   graph.add("loop_adapter_mixer_" + std::to_string(shape.hidden),
             {std::move(streams), std::move(delta), std::move(kappa), std::move(gamma)}, hyperParams(shape, rows),
             {rows, 1, 1}, {kThreads, 1, 1});
+}
+
+void HyperConnection::addLoopContrastive(metal::CommandGraph &graph, metal::MetalBuffer streams,
+                                         metal::MetalBuffer reference, HyperShape shape, uint32_t rows, float omega,
+                                         bool rmsMatch) {
+  requireLoopShape(shape);
+  requireBytes(streams, streamBytes(shape, rows), "loop contrastive streams");
+  requireBytes(reference, streamBytes(shape, rows), "loop contrastive reference");
+  graph.add("loop_adapter_cd_" + std::to_string(shape.hidden), {std::move(streams), std::move(reference)},
+            HyperLoopContrastiveParams{hyperParams(shape, rows), omega, rmsMatch ? 1u : 0u}, {rows, 1, 1},
+            {kThreads, 1, 1});
 }
 
 } // namespace splash::ops

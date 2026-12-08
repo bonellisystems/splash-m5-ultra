@@ -241,13 +241,10 @@ kernel void block_residual_mix_convolved(
     device const bfloat *stack [[buffer(0)]], device float *current [[buffer(1)]],
     device const float *queries [[buffer(2)]], device float *out [[buffer(3)]], device const float *norm [[buffer(4)]],
     device bfloat *normalized [[buffer(5)]], device const bfloat *input [[buffer(6)]],
-    device const bfloat *state_in0 [[buffer(7)]], device const bfloat *state_in1 [[buffer(8)]],
-    device const bfloat *state_in2 [[buffer(9)]], device const bfloat *state_in3 [[buffer(10)]],
-    device const bfloat *state_in4 [[buffer(11)]], device const bfloat *state_in5 [[buffer(12)]],
-    device const bfloat *state_in6 [[buffer(13)]], device const bfloat *state_in7 [[buffer(14)]],
-    device const float *taps [[buffer(15)]], device const bfloat *residual [[buffer(16)]],
-    device const SplashLaneRows *layout [[buffer(17)]], device const SplashTreeRow *tree [[buffer(18)]],
-    device bfloat *tape [[buffer(19)]], constant BlockResidualMixConvolutionParams &params [[buffer(20)]],
+    device const float *taps [[buffer(7)]], device const bfloat *residual [[buffer(8)]],
+    device const SplashLaneRows *layout [[buffer(9)]], device const SplashTreeRow *tree [[buffer(10)]],
+    device bfloat *tape [[buffer(11)]], constant BlockResidualMixConvolutionParams &params [[buffer(12)]],
+    constant ulong *lane_ptrs [[buffer(13)]],
     uint2 group [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
   threadgroup BlockResidualMixShared shared;
@@ -258,8 +255,7 @@ kernel void block_residual_mix_convolved(
   const uint s = block_residual_mix_lane(layout, c.sequences, row);
   if (s < SPLASH_MAXIMUM_BATCH_WIDTH)
     block_residual_mix_convolve<kMixThreads>(
-        input, SPLASH_LANE_BINDING(s, state_in0, state_in1, state_in2, state_in3, state_in4, state_in5, state_in6,
-                                   state_in7),
+        input, splash_lane_ptr<const bfloat>(lane_ptrs, 0, s),
         taps, residual, current, layout[s], tree, tape, c, row, tid);
   const BlockResidualMixRow<float> mix{stack + ulong(row) * p.hidden, current + ulong(row) * p.hidden, p.stack,
                                        p.stack_plane};
@@ -296,11 +292,9 @@ BLOCK_RESIDUAL_MIX_INSTANCES(float, "_f32")
 // block_residual_mix_norm's.
 using BlockResidualMixConvolvedKernel =
     void(device const bfloat *, device float *, device const float *, device float *, device const float *,
-         device bfloat *, device const bfloat *, device const bfloat *, device const bfloat *, device const bfloat *,
-         device const bfloat *, device const bfloat *, device const bfloat *, device const bfloat *,
-         device const bfloat *, device const float *, device const bfloat *, device const SplashLaneRows *,
-         device const SplashTreeRow *, device bfloat *, constant BlockResidualMixConvolutionParams &, uint2, uint,
-         uint, uint);
+         device bfloat *, device const bfloat *, device const float *, device const bfloat *,
+         device const SplashLaneRows *, device const SplashTreeRow *, device bfloat *,
+         constant BlockResidualMixConvolutionParams &, constant ulong *, uint2, uint, uint, uint);
 template [[host_name("block_residual_mix_convolved")]] kernel BlockResidualMixConvolvedKernel
     block_residual_mix_convolved<false>;
 template [[host_name("block_residual_mix_norm_convolved")]] kernel BlockResidualMixConvolvedKernel

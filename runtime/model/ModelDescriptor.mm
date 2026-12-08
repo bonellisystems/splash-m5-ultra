@@ -1129,7 +1129,7 @@ ModelDescriptor servedFor(ModelDescriptor model, uint32_t contextTokens) {
   return model;
 }
 
-ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::path &adapter) {
+ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::path &adapter, LoopCdOverrides cd) {
   @autoreleasepool {
     const auto *target = std::get_if<Qwen4ExpLayout>(&model.target);
     if (!target || !target->hyperConnected())
@@ -1139,14 +1139,45 @@ ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::pa
     const std::string weightsDigest = fileDigest(adapter / kLoopAdapterWeights, "loop adapter weights");
     // The open-channel recurrence the target's loop steps run
     // (model/Qwen4Loop.hpp): each pass's entry from the pass before's exit
-    // and the loop's anchor, matched in RMS, and its mixers from that exit;
-    // no contrast after the loop, no LoRA and no draft bridges.
+    // and the loop's anchor, matched in RMS, its mixers from that exit, and
+    // optional post-loop contrastive decoding (loop_cd_omega) at core_end;
+    // no LoRA and no draft bridges.
     const std::string_view where = "loop adapter";
     requireEqual(requireString(manifest, @"format", "loop adapter format"), "mlx_serve_looped_qwen4_exp_v1",
                  "adapter", "loop adapter format");
     requireNumbers(manifest, "adapter", where,
                    {{"hc_count", target->hyperConnections}, {"hidden_size", target->hiddenSize},
-                    {"loop_cd_omega", 0}, {"coda_lora_layers", 0}});
+                    {"coda_lora_layers", 0}});
+    float cdOmega = 0.0F;
+    if (id omegaValue = manifest[@"loop_cd_omega"]; omegaValue != nil) {
+      const double raw = requireNumber(omegaValue, "loop adapter loop_cd_omega").doubleValue;
+      if (!std::isfinite(raw) || raw < -1.0 || raw > 2.0)
+        throw std::invalid_argument("loop adapter loop_cd_omega must be in [-1.0, 2.0]");
+      cdOmega = static_cast<float>(raw);
+    }
+    if (cd.omega) {
+      if (!std::isfinite(*cd.omega) || *cd.omega < -1.0F || *cd.omega > 2.0F)
+        throw std::invalid_argument("--loop-cd-omega must be in [-1.0, 2.0]");
+      cdOmega = *cd.omega;
+    }
+    bool cdRefFirst = true;
+    if (id refValue = manifest[@"loop_cd_ref"]; refValue != nil) {
+      const std::string ref = requireString(manifest, @"loop_cd_ref", "loop adapter loop_cd_ref");
+      if (ref != "first" && ref != "prev")
+        throw std::invalid_argument("loop adapter loop_cd_ref must be first or prev");
+      cdRefFirst = ref == "first";
+    }
+    if (cd.refFirst) cdRefFirst = *cd.refFirst;
+    if (id modeValue = manifest[@"loop_cd_rms_mode"]; modeValue != nil)
+      requireEqual(requireString(manifest, @"loop_cd_rms_mode", "loop adapter loop_cd_rms_mode"), "per_stream",
+                   "adapter", "loop adapter loop_cd_rms_mode");
+    bool cdRmsMatch = true;
+    if (id matchValue = manifest[@"loop_cd_rms_match"]; matchValue != nil) {
+      if (![matchValue isKindOfClass:[NSNumber class]] ||
+          CFGetTypeID((__bridge CFTypeRef)matchValue) != CFBooleanGetTypeID())
+        throw std::invalid_argument("loop adapter loop_cd_rms_match must be a boolean");
+      cdRmsMatch = [matchValue boolValue];
+    }
     requireEqual(requireString(manifest, @"mixer_source", "loop adapter mixer_source"), "core_exit", "adapter",
                  "loop adapter mixer_source");
     requireEqual(requireString(manifest, @"s_hat_mode", "loop adapter s_hat_mode"), "rms_match", "adapter",
@@ -1166,7 +1197,9 @@ ModelDescriptor withLoopAdapter(ModelDescriptor model, const std::filesystem::pa
       throw std::invalid_argument("the loop adapter's loop does not fit " + std::string(target->family) +
                                   ": whole periods of its attention layers after its PLE layer, its mixers inside, "
                                   "at least two passes");
-    const Qwen4ExpLayout looped = target->withLoop(first, end, passes, mixers);
+    if (cdOmega != 0.0F && end >= target->layers)
+      throw std::invalid_argument("loop_cd_omega requires coda layers after core_end");
+    const Qwen4ExpLayout looped = target->withLoop(first, end, passes, mixers, cdOmega, cdRefFirst, cdRmsMatch);
     // The draft reads each layer's last pass, whose rows the layers after it read.
     for (uint32_t index = 0; index < model.draft.targetLayerCount; ++index)
       model.draft.targetLayers[index] = looped.loop().lastApplication(model.draft.targetLayers[index]);
