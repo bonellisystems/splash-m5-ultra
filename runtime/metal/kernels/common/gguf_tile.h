@@ -16,3 +16,17 @@ template <GgufEpilogue Ep, class Out = bfloat> inline Out gguf_epilogue(float v,
   if constexpr (Ep == EpHyperLow) v = splash_silu(float(bfloat(v)) / float(HYPER_CONNECTION_MAXIMUM_STREAMS));
   return Out(v);
 }
+
+template <GgufEpilogue Ep> inline bfloat4 gguf_epilogue4(float4 v, device const bfloat *aux, ulong at) {
+  if constexpr (Ep == EpResidual) {
+    v += float4(*reinterpret_cast<device const bfloat4 *>(aux + at));
+  } else if constexpr (Ep == EpUpWithGate) {
+    const float4 g = float4(*reinterpret_cast<device const bfloat4 *>(aux + at));
+    const float4 u = float4(bfloat4(v));
+    v = float4(u.x * splash_silu(g.x), u.y * splash_silu(g.y), u.z * splash_silu(g.z), u.w * splash_silu(g.w));
+  } else if constexpr (Ep == EpHyperLow) {
+    const float4 u = float4(bfloat4(v)) / float(HYPER_CONNECTION_MAXIMUM_STREAMS);
+    v = float4(splash_silu(u.x), splash_silu(u.y), splash_silu(u.z), splash_silu(u.w));
+  }
+  return bfloat4(v);
+}

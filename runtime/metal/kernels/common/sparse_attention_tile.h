@@ -33,17 +33,18 @@ constant uint SplashSparseSplitBlocks = SPLASH_SPARSE_SPLIT_BLOCKS;
 constant uint SplashSparseMinimumSplits = SPLASH_SPARSE_MINIMUM_SPLITS;
 constant uint SplashSparseBlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
 
-template <typename CacheElement> struct SplashSparseStep {
-  // A step's staged keys or values take 8 KiB in either format, which leaves
-  // the 96-row tile's scores and probabilities room in 32 KiB: 32 INT8 tokens
-  // or 16 BF16 ones.
+template <typename CacheElement, uint M = 96> struct SplashSparseStep {
+  // 32 tokens (8 blocks) fits in 32 KiB TGEM for INT8 (any M) and for BF16 when M <= 64
+  // (g8: 16 KiB stage + 8 KiB scores + 4 KiB probs = ~29 KiB), halving loop steps, barriers,
+  // and softmax passes while utilizing all 256 threads; BF16 g12 (M=96) stays at 16 tokens.
   static constexpr constant uint Blocks =
-      is_same<CacheElement, int8_t>::value ? 8 : 4;
+      (is_same<CacheElement, int8_t>::value || M <= 64u) ? 8u : 4u;
   static constexpr constant uint Tokens = Blocks * SplashSparseBlockTokens;
 };
 
-static_assert(SplashSparsePartitionBlocks % SplashSparseStep<int8_t>::Blocks == 0 &&
-                  SplashSparsePartitionBlocks % SplashSparseStep<bfloat>::Blocks == 0,
+static_assert(SplashSparsePartitionBlocks % SplashSparseStep<int8_t, 96>::Blocks == 0 &&
+                  SplashSparsePartitionBlocks % SplashSparseStep<bfloat, 96>::Blocks == 0 &&
+                  SplashSparsePartitionBlocks % SplashSparseStep<bfloat, 64>::Blocks == 0,
               "a partition unit is whole steps of either format");
 static_assert(SplashKvPageTokens % SplashSparseBlockTokens == 0,
               "a page holds whole blocks");
@@ -82,13 +83,14 @@ inline uint splash_sparse_history_blocks(uint first_position, uint active_rows) 
 // keeps its blocks' places apart (splash_sparse_attention_tile), so that the
 // other tiles' scratch is no larger.
 template <typename CacheElement, uint M, uint HeadDim> struct SplashSparseScratch {
-  static constexpr constant uint Blocks = SplashSparseStep<CacheElement>::Blocks;
-  static constexpr constant uint Tokens = SplashSparseStep<CacheElement>::Tokens;
+  static constexpr constant uint Blocks = SplashSparseStep<CacheElement, M>::Blocks;
+  static constexpr constant uint Tokens = SplashSparseStep<CacheElement, M>::Tokens;
+  static constexpr constant uint ScaleSlots = is_same<CacheElement, int8_t>::value ? Tokens : 1u;
   uint entries[Blocks];
   SplashKvPage pages[Blocks];
   alignas(16) CacheElement stage[Tokens * HeadDim];
-  alignas(16) float key_scales[Tokens];
-  alignas(16) float value_scales[Tokens];
+  alignas(16) float key_scales[ScaleSlots];
+  alignas(16) float value_scales[ScaleSlots];
   alignas(16) float scores[M * Tokens];
   alignas(16) bfloat probabilities[M * Tokens];
   float row_max[M];
@@ -250,8 +252,8 @@ inline void splash_sparse_attention_tile(
     threadgroup SplashSparseScratch<CacheElement, RowsPerTile * QueryHeadsPerKVHead, HeadDim> &scratch,
     SplashAttentionTree tree, device const uint *attended, uint thread_index) {
   constexpr ushort M = RowsPerTile * QueryHeadsPerKVHead;
-  constexpr ushort N = SplashSparseStep<CacheElement>::Tokens;
-  constexpr uint Blocks = SplashSparseStep<CacheElement>::Blocks;
+  constexpr ushort N = SplashSparseStep<CacheElement, M>::Tokens;
+  constexpr uint Blocks = SplashSparseStep<CacheElement, M>::Blocks;
   constexpr ushort D = HeadDim;
   constexpr bool Quantized = is_same<CacheElement, int8_t>::value;
   constexpr uint AllRows = (1u << RowsPerTile) - 1u;

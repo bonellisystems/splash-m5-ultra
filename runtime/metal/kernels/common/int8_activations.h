@@ -38,3 +38,32 @@ inline uint prefill_int8_position(uint slot) {
   const uint c = slot >> 3, u = slot & 7;
   return 16 * (c >> 1) + 4 * (2 * (c & 1) + ((u >> 1) & 1)) + (((u & 1) << 1) | (u >> 2));
 }
+
+// Coalesced 64-byte int8 code store via register simd_shuffle (zero threadgroup memory, zero barrier).
+// Input layout: lane l holds codes for elements (l, 32 + l).
+// Since prefill_int8_position(quant_slot(e)) == ((e << 1) | (e >> 4)) & 31, word w (0..7) packs
+// elements (2w, 16 + 2w, 2w + 1, 16 + 2w + 1) for each 32-element half.
+inline void prefill_int8_store_group_split32(device char *codes_at, int q0, int q1, ushort lane) {
+  const ushort pq = ushort(uchar(char(q0))) | (ushort(uchar(char(q1))) << 8);
+  const uint w = lane & 7u;
+  const uint sh = lane & 8u;
+  const uint b0 = (uint(simd_shuffle(pq, 2u * w)) >> sh) & 0xFFu;
+  const uint b1 = (uint(simd_shuffle(pq, 16u + 2u * w)) >> sh) & 0xFFu;
+  const uint b2 = (uint(simd_shuffle(pq, 2u * w + 1u)) >> sh) & 0xFFu;
+  const uint b3 = (uint(simd_shuffle(pq, 16u + 2u * w + 1u)) >> sh) & 0xFFu;
+  if (lane < 16u)
+    reinterpret_cast<device uint *>(codes_at)[lane] = b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+// Coalesced 64-byte int8 code store via 2 register simd_shuffles (zero threadgroup memory, zero barrier).
+// Input layout: lane l holds codes for contiguous pair (2*l, 2*l + 1).
+inline void prefill_int8_store_group_pairs(device char *codes_at, int q0, int q1, ushort lane) {
+  const ushort pq = ushort(uchar(char(q0))) | (ushort(uchar(char(q1))) << 8);
+  const uint base_l = (lane & 8u) << 1;
+  const uint w = lane & 7u;
+  const uint p_lo = uint(simd_shuffle(pq, base_l + w));
+  const uint p_hi = uint(simd_shuffle(pq, base_l + 8u + w));
+  if (lane < 16u)
+    reinterpret_cast<device uint *>(codes_at)[lane] =
+        (p_lo & 0xFFu) | ((p_hi & 0xFFu) << 8) | ((p_lo & 0xFF00u) << 8) | ((p_hi & 0xFF00u) << 16);
+}

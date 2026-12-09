@@ -428,15 +428,15 @@ void QwenTarget::addNormalizedHead(metal::CommandGraph &graph, const ops::Linear
 }
 
 ops::LinearInput QwenTarget::headInput(const ops::Linear &linear, uint32_t rows) const {
-  return rows <= ops::kMaximumDecodeTileRows ? linear.plan(vocabularyProjection(), rows).input()
-                                             : ops::LinearInput::Plain;
+  return linear.singlePassHead(vocabularyProjection(), rows) ? linear.plan(vocabularyProjection(), rows).input()
+                                                             : ops::LinearInput::Plain;
 }
 
 void QwenTarget::addHead(metal::CommandGraph &graph, const ops::Linear &linear, metal::MetalBuffer input,
                          metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch,
                          ops::PreparedInput prepared) const {
   const ops::Projection &head = vocabularyProjection();
-  if (rows <= ops::kMaximumDecodeTileRows) {
+  if (linear.singlePassHead(head, rows)) {
     linear.add(graph, {.input = std::move(input), .output = logits, .scratch = scratch, .prepared = prepared}, head,
                linear.plan(head, rows));
   } else {

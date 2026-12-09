@@ -420,6 +420,8 @@ struct MoeConfig final {
   // (MoeCalibration::narrowRows; selectMoe), at most MOE_NARROW_ROWS, the
   // rows its in-place matmul is compiled for.
   uint32_t narrowRows = MOE_NARROW_ROWS;
+  // Use barrier-free register-decoded matrix tiles on Apple10/Apple11 (moe_expert_matrix_*).
+  bool matrixTiles = false;
   bool operator==(const MoeConfig &) const = default;
 };
 

@@ -276,7 +276,7 @@ inline void hyper_norm_loaded_q8_row(device float *streams, device const float *
                                      device bfloat *normalized, device float *weights, device const bfloat *branch,
                                      device char *codes, device float2 *scales,
                                      constant HyperConnectionQ8Params &qp, uint row, uint tid, uint lane, uint sg,
-                                     threadgroup float *scratch) {
+                                     threadgroup float *scratch, threadgroup uchar *qbuf_all) {
   constant HyperConnectionParams &p = qp.hyper;
   constexpr uint kGroupsPerStream = kNormHidden / 64u;
   constexpr uint kGroupsPerSG = kGroupsPerStream / kSimdgroups;
@@ -284,6 +284,116 @@ inline void hyper_norm_loaded_q8_row(device float *streams, device const float *
   if (row >= p.rows) return;
   const uint width = kStreams * kNormHidden;
   device float *x = streams + ulong(row) * width;
+  if constexpr (kGroupsPerSG % 2u == 0u) {
+    // Dual-group float4 vectorized path: 16 lanes x float4 = one 64-element group, two groups per simdgroup in parallel.
+    // Doubles memory vector width (float4/bfloat4), halves simdgroup_barriers, and hits 100% SIMD utilization on 128B codes stores.
+    constexpr uint kPairsPerSG = kGroupsPerSG / 2u;
+    const uint half_sg = lane >> 4;
+    const uint in16 = lane & 15u;
+    const uint half32 = (in16 >> 3) * 32u;
+    const uint in32 = (in16 & 7u) * 4u;
+    const uint pos0 = half32 + prefill_int8_position(quant_slot(in32 + 0u));
+    const uint pos1 = half32 + prefill_int8_position(quant_slot(in32 + 1u));
+    const uint pos2 = half32 + prefill_int8_position(quant_slot(in32 + 2u));
+    const uint pos3 = half32 + prefill_int8_position(quant_slot(in32 + 3u));
+    float4 xs[kStreams][kPairsPerSG];
+    for (uint s = 0; s < kStreams; ++s) {
+      for (uint pr = 0; pr < kPairsPerSG; ++pr) {
+        const uint g_stream = sg * kGroupsPerSG + pr * 2u + half_sg;
+        const uint base = s * kNormHidden + g_stream * 64u + in16 * 4u;
+        xs[s][pr] = *reinterpret_cast<device const float4 *>(x + base);
+      }
+    }
+    if constexpr (kCombines) {
+      float4 b[kPairsPerSG];
+      float w[kStreams];
+      for (uint pr = 0; pr < kPairsPerSG; ++pr) {
+        const uint g_stream = sg * kGroupsPerSG + pr * 2u + half_sg;
+        const uint base = g_stream * 64u + in16 * 4u;
+        b[pr] = float4(*reinterpret_cast<device const bfloat4 *>(branch + ulong(row) * kNormHidden + base));
+      }
+      for (uint s = 0; s < kStreams; ++s) w[s] = weights[row * kStreams + s];
+      for (uint s = 0; s < kStreams; ++s) {
+        for (uint pr = 0; pr < kPairsPerSG; ++pr) {
+          const uint g_stream = sg * kGroupsPerSG + pr * 2u + half_sg;
+          const uint base = s * kNormHidden + g_stream * 64u + in16 * 4u;
+          xs[s][pr] = xs[s][pr] + b[pr] * w[s];
+          *reinterpret_cast<device float4 *>(x + base) = xs[s][pr];
+        }
+      }
+    }
+    float sums[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint s = 0; s < kStreams; ++s)
+      for (uint pr = 0; pr < kPairsPerSG; ++pr) {
+        const float4 sq = xs[s][pr] * xs[s][pr];
+        sums[s] += (sq.x + sq.y) + (sq.z + sq.w);
+      }
+    reduce_streams(sums, kStreams, scratch, lane, sg);
+    float scale[kStreams];
+    for (uint s = 0; s < kStreams; ++s) scale[s] = rsqrt(sums[s] / kNormHidden + kRmsEpsilon);
+    float dots[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f};
+    device bfloat *out = normalized + ulong(row) * width;
+    threadgroup uchar *qbuf_pair = qbuf_all + sg * 128u;
+    threadgroup uchar *qbuf_grp = qbuf_pair + half_sg * 64u;
+    for (uint s = 0; s < kStreams; ++s) {
+      for (uint pr = 0; pr < kPairsPerSG; ++pr) {
+        const uint g_pair0 = sg * kGroupsPerSG + pr * 2u;
+        const uint g_stream = g_pair0 + half_sg;
+        const uint c_base = s * kNormHidden + g_stream * 64u + in16 * 4u;
+        const float4 n4 = *reinterpret_cast<device const float4 *>(norm + c_base);
+        const float4 v4 = xs[s][pr] * scale[s] * n4;
+        const bfloat4 bf4 = bfloat4(v4);
+        *reinterpret_cast<device bfloat4 *>(out + c_base) = bf4;
+        if (p.inject) {
+          for (uint j = 0; j < kStreams; ++j) {
+            const float4 wj = *reinterpret_cast<device const float4 *>(inject + ulong(j) * width + c_base);
+            const float4 prod = wj * v4;
+            dots[j] += (prod.x + prod.y) + (prod.z + prod.w);
+          }
+        }
+        const float4 xf = float4(bf4);
+        float mval = max(max(fabs(xf.x), fabs(xf.y)), max(fabs(xf.z), fabs(xf.w)));
+        mval = max(mval, simd_shuffle_xor(mval, 1));
+        mval = max(mval, simd_shuffle_xor(mval, 2));
+        mval = max(mval, simd_shuffle_xor(mval, 4));
+        mval = max(mval, simd_shuffle_xor(mval, 8));
+        const Int8Block blk = int8_activation_block(mval);
+        const int q0 = int8_activation_code(xf.x, blk.inverse);
+        const int q1 = int8_activation_code(xf.y, blk.inverse);
+        const int q2 = int8_activation_code(xf.z, blk.inverse);
+        const int q3 = int8_activation_code(xf.w, blk.inverse);
+        qbuf_grp[pos0] = uchar(char(q0));
+        qbuf_grp[pos1] = uchar(char(q1));
+        qbuf_grp[pos2] = uchar(char(q2));
+        qbuf_grp[pos3] = uchar(char(q3));
+        simdgroup_barrier(mem_flags::mem_threadgroup);
+        const ulong at_pair = ulong(row) * width + ulong(s * kGroupsPerStream + g_pair0) * 64u;
+        reinterpret_cast<device uint *>(codes + at_pair)[lane] =
+            reinterpret_cast<threadgroup const uint *>(qbuf_pair)[lane];
+        int sum = (q0 + q1) + (q2 + q3);
+        sum += simd_shuffle_xor(sum, 1);
+        sum += simd_shuffle_xor(sum, 2);
+        sum += simd_shuffle_xor(sum, 4);
+        sum += simd_shuffle_xor(sum, 8);
+        uint fin = (!int8_activation_not_finite(bf4.x) && !int8_activation_not_finite(bf4.y) &&
+                    !int8_activation_not_finite(bf4.z) && !int8_activation_not_finite(bf4.w)) ? 1u : 0u;
+        fin &= simd_shuffle_xor(fin, 1);
+        fin &= simd_shuffle_xor(fin, 2);
+        fin &= simd_shuffle_xor(fin, 4);
+        fin &= simd_shuffle_xor(fin, 8);
+        if (in16 == 0u) {
+          const uint g_global = s * kGroupsPerStream + g_stream;
+          const bool finite = (fin != 0u);
+          ((device uint2 *)scales)[ulong(g_global) * qp.storage_rows + row] =
+              uint2(int8_activation_bits(blk.scale, finite), int8_activation_bits(blk.scale * float(sum), finite));
+        }
+      }
+    }
+    if (!p.inject) return;
+    reduce_streams(dots, kStreams, scratch, lane, sg);
+    if (tid < kStreams) weights[row * kStreams + tid] = 2.0f * splash_sigmoid(dots[tid] / kStreams);
+    return;
+  }
   const uint l2 = lane * 2u;
   const uint half32 = (lane >> 4) * 32u;
   const uint in32 = (lane & 15u) * 2u;
@@ -321,6 +431,7 @@ inline void hyper_norm_loaded_q8_row(device float *streams, device const float *
   for (uint s = 0; s < kStreams; ++s) scale[s] = rsqrt(sums[s] / kNormHidden + kRmsEpsilon);
   float dots[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f};
   device bfloat *out = normalized + ulong(row) * width;
+  threadgroup uchar *qbuf = qbuf_all + sg * 64u;
   for (uint s = 0; s < kStreams; ++s) {
     for (uint gg = 0; gg < kGroupsPerSG; ++gg) {
       const uint g_stream = sg * kGroupsPerSG + gg;
@@ -340,8 +451,13 @@ inline void hyper_norm_loaded_q8_row(device float *streams, device const float *
       const int q0 = int8_activation_code(xf.x, blk.inverse), q1 = int8_activation_code(xf.y, blk.inverse);
       const uint g_global = s * kGroupsPerStream + g_stream;
       const ulong at = ulong(row) * width + ulong(g_global) * 64u;
-      codes[at + pos0] = char(q0);
-      codes[at + pos1] = char(q1);
+      qbuf[pos0] = uchar(char(q0));
+      qbuf[pos1] = uchar(char(q1));
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      if (lane < 16u) {
+        reinterpret_cast<device uint *>(codes + at)[lane] =
+            reinterpret_cast<threadgroup const uint *>(qbuf)[lane];
+      }
       const int sum = simd_sum(q0 + q1);
       const bool finite = simd_all(!int8_activation_not_finite(bf2.x) && !int8_activation_not_finite(bf2.y));
       if (lane == 0) {
@@ -365,8 +481,9 @@ inline void hyper_norm_loaded_q8_row(device float *streams, device const float *
       uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                      \
       uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {                    \
     threadgroup float scratch[kSimdgroups * kStreams];                                                          \
+    threadgroup uchar qbuf[kSimdgroups * 128u];                                                                 \
     hyper_norm_loaded_q8_row<hidden, combines>(streams, norm, inject, normalized, weights, branch, codes,       \
-                                               scales, qp, row, tid, lane, sg, scratch);                        \
+                                               scales, qp, row, tid, lane, sg, scratch, qbuf);                  \
   }
 #define HYPER_NORM_Q8_PAIR(hidden)                                                                              \
   HYPER_NORM_Q8_KERNEL(hyper_connection_norm, hidden, false)                                                    \
@@ -386,6 +503,7 @@ kernel void hyper_connection_low_q8(device bfloat *low [[buffer(0)]], device cha
   if (row >= p.rows) return;
   const uint groups = p.rank / 64u;
   const uint pos = prefill_int8_position(quant_slot(lane));
+  threadgroup uchar qbuf[4][64];
   for (uint g = sg; g < groups; g += 4u) {
     const ulong at = ulong(row) * p.rank + ulong(g) * 64u;
     const bfloat b0 = bfloat(splash_silu(float(low[at + lane]) / p.streams));
@@ -395,8 +513,13 @@ kernel void hyper_connection_low_q8(device bfloat *low [[buffer(0)]], device cha
     const float x0 = float(b0), x1 = float(b1);
     const Int8Block blk = int8_activation_block(simd_max(max(fabs(x0), fabs(x1))));
     const int q0 = int8_activation_code(x0, blk.inverse), q1 = int8_activation_code(x1, blk.inverse);
-    codes[at + pos] = char(q0);
-    codes[at + 32u + pos] = char(q1);
+    qbuf[sg][pos] = uchar(char(q0));
+    qbuf[sg][32u + pos] = uchar(char(q1));
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane < 16u) {
+      reinterpret_cast<device uint *>(codes + at)[lane] =
+          reinterpret_cast<threadgroup const uint *>(qbuf[sg])[lane];
+    }
     const int sum = simd_sum(q0 + q1);
     const bool finite = simd_all(!int8_activation_not_finite(b0) && !int8_activation_not_finite(b1));
     if (lane == 0) {

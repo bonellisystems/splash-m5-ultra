@@ -163,26 +163,29 @@ inline void prefill_int8_tile_sg(device const char *codes, device const float2 *
         if (BITS == 5) hb[q] = *((device const ushort *)(wl1 + (g32 + off) * 4));
       }
 #pragma unroll
-      for (int t = 0; t < 4; ++t) {
+      for (int p2 = 0; p2 < 2; ++p2) {
 #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-          uint bits = (wv[q][t >> 1] >> (4 * (t & 1))) & 0x0f0f0f0fu;
-          if (BITS == 5) bits |= prefill_int8_fifth((hb[q] >> (8 * (t >> 1) + 2 * (t & 1))) & 0xFFu);
-          const char4 quad = as_type<char4>(bits);
-          const int base = (q >> 1) * 8 + (q & 1) * 4;
-          ct_b[base + 0] = quad.x; ct_b[base + 1] = quad.y; ct_b[base + 2] = quad.z; ct_b[base + 3] = quad.w;
-        }
+        for (int s = 0; s < 2; ++s) {
 #pragma unroll
-        for (int hf = 0; hf < kInt8RowFrags; ++hf) {
-#pragma unroll
-          for (int r = 0; r < 2; ++r) {
-            const int m = min(m_base + hf * kInt8FragM + r * 8, M - 1);
-            const ulong at = ulong(m) * K + g * GGUF_PREFILL_INT8_GROUP + cx * 16 + t * 4;
-            const char4 quad = as_type<char4>(*((device const uint *)(codes + at)));
-            ct_a[r * 4 + 0] = quad.x; ct_a[r * 4 + 1] = quad.y; ct_a[r * 4 + 2] = quad.z; ct_a[r * 4 + 3] = quad.w;
+          for (int q = 0; q < 4; ++q) {
+            uint bits = (wv[q][p2] >> (4 * s)) & 0x0f0f0f0fu;
+            if (BITS == 5) bits |= prefill_int8_fifth((hb[q] >> (8 * p2 + 2 * s)) & 0xFFu);
+            const char4 quad = as_type<char4>(bits);
+            const int base = (q >> 1) * 8 + (q & 1) * 4;
+            ct_b[base + 0] = quad.x; ct_b[base + 1] = quad.y; ct_b[base + 2] = quad.z; ct_b[base + 3] = quad.w;
           }
-          if (t == 0) { if (hf == 0) op_set.run(ct_a, ct_b, acc0); else op_set.run(ct_a, ct_b, acc1); }
-          else { if (hf == 0) op.run(ct_a, ct_b, acc0); else op.run(ct_a, ct_b, acc1); }
+#pragma unroll
+          for (int hf = 0; hf < kInt8RowFrags; ++hf) {
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+              const int m = min(m_base + hf * kInt8FragM + r * 8, M - 1);
+              const ulong at = ulong(m) * K + g * GGUF_PREFILL_INT8_GROUP + cx * 16 + (2 * p2 + s) * 4;
+              const char4 quad = as_type<char4>(*((device const uint *)(codes + at)));
+              ct_a[r * 4 + 0] = quad.x; ct_a[r * 4 + 1] = quad.y; ct_a[r * 4 + 2] = quad.z; ct_a[r * 4 + 3] = quad.w;
+            }
+            if (p2 == 0 && s == 0) { if (hf == 0) op_set.run(ct_a, ct_b, acc0); else op_set.run(ct_a, ct_b, acc1); }
+            else { if (hf == 0) op.run(ct_a, ct_b, acc0); else op.run(ct_a, ct_b, acc1); }
+          }
         }
       }
       affine_fold(g);
@@ -225,10 +228,10 @@ inline void prefill_int8_tile(device const char *codes, device const float2 *sca
   constexpr int BM = kInt8RowFrags * kInt8FragM, BN = GGUF_TILE_COLUMNS;
   static_assert(BN == kInt8FragN * GGUF_PREFILL_INT8_SIMDGROUPS, "the simdgroups cover the column tile");
   static_assert(BM == GGUF_PREFILL_INT8_ROWS, "a simdgroup holds the tile's rows");
-  prefill_int8_tile_sg<F>(codes, scales, w0, w1, meta, p, int(tile.y) * BM,
-                          int(tile.x) * BN + simd_group * kInt8FragN, lane, scale,
-                          [&](int, int, int m, int n, float v) __attribute__((always_inline)) {
-                            const ulong o = ulong(m) * p.out_stride + p.out_offset + uint(n);
-                            output[o] = gguf_epilogue<Ep>(v, aux, o);
-                          });
+  prefill_int8_tile_sg<F, true>(codes, scales, w0, w1, meta, p, int(tile.y) * BM,
+                                int(tile.x) * BN + simd_group * kInt8FragN, lane, scale,
+                                [&](int, int, int m, int n, float4 v4) __attribute__((always_inline)) {
+                                  const ulong o = ulong(m) * p.out_stride + p.out_offset + uint(n);
+                                  *reinterpret_cast<device bfloat4 *>(output + o) = gguf_epilogue4<Ep>(v4, aux, o);
+                                });
 }

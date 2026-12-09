@@ -714,11 +714,13 @@ void requireQuantization(NSDictionary *config) {
     if ([quantization[@"quant_method"] isEqual:@"modelopt"]) return requireModelOptimizerQuantization(quantization);
     if ([quantization[@"quant_method"] isEqual:@"compressed-tensors"])
       return requireCompressedTensorsQuantization(quantization);
+    throw std::invalid_argument("this model requires an unquantized BF16/F16 checkpoint, an MLX checkpoint (" +
+                                std::string(safetensors::kMlxAffineFormats) + ", " +
+                                std::string(safetensors::kMlxFloatFormats) +
+                                "), an NVFP4 or FP8 checkpoint of Model Optimizer or compressed-tensors, or a "
+                                "supported GGUF");
   }
-  throw std::invalid_argument("this model requires an MLX checkpoint (" + std::string(safetensors::kMlxAffineFormats) +
-                              ", " + std::string(safetensors::kMlxFloatFormats) +
-                              "), an NVFP4 or FP8 checkpoint of Model Optimizer or compressed-tensors, or a supported "
-                              "GGUF");
+  // Unquantized BF16/F16 safetensors checkpoint (e.g. official Qwen/Qwen4-35B-A3B).
 }
 
 // A DFlash2 checkpoint's config: the draft's layout. Its attention heads

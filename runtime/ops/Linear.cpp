@@ -259,18 +259,21 @@ LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) cons
   // count of rows any tile the device may run it on; the prefill tiles never
   // split (LinearGguf.cpp).
   const LinearMatrix matrix{shape.outputSize, shape.inputSize};
-  for (uint32_t count = 1; count <= std::min(rows, kMaximumStagedRows); ++count)
+  const uint32_t decodeLimit =
+      step_ == StepKind::Decode && calibration_.projection.matrixSplits ? kMaximumMatrixRows : kMaximumStagedRows;
+  for (uint32_t count = 1; count <= std::min(rows, decodeLimit); ++count)
     for (const auto epilogue : {LinearEpilogue::None, LinearEpilogue::Residual, LinearEpilogue::GateUp})
       if (epilogue != LinearEpilogue::GateUp || count <= kMaximumDecodeTileRows)
         bound.include(ggufDecodeScratchSize({matrix, count, epilogue}, unitFormats(shape), shape.planOutputs));
   // A plan stores at most its rows' tiles: the decode tiles' up to their rows
-  // (a decode step's kMaximumStagedRows, a chunk's kMaximumDecodeTileRows),
+  // (a decode step's decodeLimit, a chunk's kMaximumDecodeTileRows),
   // the staged tile's or the matrix tile's fragments, the prefill tiles'
   // whole 128-row tiles.
   static_assert(SPLASH_PREFILL_TOKEN_BUDGET % GGUF_PREFILL_ROWS == 0, "the prefill tiles cover the budget exactly");
-  const uint32_t storage = rows <= (step_ == StepKind::Decode ? kMaximumStagedRows : kMaximumDecodeTileRows)
-                               ? std::max({rows, stagedStorageRows(rows, true), matrixStorageRows(rows)})
-                               : (rows + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS * GGUF_PREFILL_ROWS;
+  const uint32_t storage =
+      rows <= (step_ == StepKind::Decode ? decodeLimit : kMaximumDecodeTileRows)
+          ? std::max({rows, rows <= kMaximumStagedRows ? stagedStorageRows(rows, true) : 0u, matrixStorageRows(rows)})
+          : (rows + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS * GGUF_PREFILL_ROWS;
   if (shape.rotated) bound.rotated = rotatedBytes(shape.inputSize, storage);
   // The most rows' plan, whose codes and scales the int8 prefill tile holds
   // where it takes the shape's formats.
@@ -281,6 +284,16 @@ LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) cons
                       .scratchSize());
   }
   return bound;
+}
+
+bool Linear::singlePassHead(const Projection &p, uint32_t rows) const noexcept {
+  if (rows <= kMaximumDecodeTileRows) return true;
+  if (step_ != StepKind::Decode || rows > kMaximumMatrixRows || !calibration_.projection.matrixSplits) return false;
+  const LinearWorkload w{{p.outputSize, p.inputSize}, rows, LinearEpilogue::None};
+  const LinearWorkload selected = selectedWorkload(w, p.planOutputs());
+  const std::array<const Projection *, 1> projections{&p};
+  return selectProjection(calibration_, int8Activations_, step_, selected, unitFormats(projections)).tile ==
+         LinearTile::GgufMatrix;
 }
 
 std::array<metal::MetalBuffer, 2> Linear::splitScratch(const LinearBuffers &buffers, uint32_t splits) {

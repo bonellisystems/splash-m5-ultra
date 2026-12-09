@@ -118,6 +118,8 @@ enum class LinearTile : uint8_t { GgufStaged, GgufPrefill, GgufRegister, GgufPre
 // plan (LinearEpilogue).
 inline constexpr uint32_t kMaximumDecodeTileRows = GGUF_ROW_GROUP_ROWS;
 inline constexpr uint32_t kMaximumStagedRows = GGUF_STAGED_ROWS;
+// The matrix tile runs up to eight 64-row groups (512 rows, covering B32 × 16 verify rows).
+inline constexpr uint32_t kMaximumMatrixRows = 8 * GGUF_ROW_GROUP_ROWS;
 // The register tile computes its rows in groups of an activation table's tile
 // (Table16, metal/abi/Gguf.h): a plan of r rows stores ⌈r / 8⌉ of them, at
 // most four (its kernels' lanes, kRegisterTableTiles), so it holds plans of
@@ -136,7 +138,8 @@ struct MatrixRowGroups final {
   uint32_t rows;   // a group's: its fragments' rows
 };
 [[nodiscard]] constexpr MatrixRowGroups matrixRowGroups(uint32_t rows) noexcept {
-  const uint32_t groups = rows > GGUF_ROW_GROUP_ROWS ? 2 : 1, each = (rows + groups - 1) / groups;
+  const uint32_t groups = (rows + GGUF_ROW_GROUP_ROWS - 1) / GGUF_ROW_GROUP_ROWS;
+  const uint32_t each = (rows + groups - 1) / groups;
   return {groups, (each + kMatrixFragmentRows - 1) / kMatrixFragmentRows * kMatrixFragmentRows};
 }
 // The rows a matrix plan of `rows` rows stores: its row groups' fragments.
@@ -434,6 +437,10 @@ public:
   // eliminating the [rows, streams * hidden] gate tensor DRAM round-trip.
   [[nodiscard]] bool canFuseHyperUpMix(const LinearPlan &plan, const Projection &projection, uint32_t hidden,
                                        uint32_t streams) const noexcept;
+  // Whether a vocabulary head of `rows` rows runs in one dispatch (either within
+  // one decode tile or across multi-row-group GgufMatrix in a decode step,
+  // avoiding re-reading the vocabulary weights per 64-row pass).
+  [[nodiscard]] bool singlePassHead(const Projection &projection, uint32_t rows) const noexcept;
   void addHyperUpMix(metal::CommandGraph &graph, const LinearBuffers &buffers, const Projection &projection,
                      const LinearPlan &plan, uint32_t hidden, uint32_t streams) const;
   // Returns what the scratch table describes after the dispatch.

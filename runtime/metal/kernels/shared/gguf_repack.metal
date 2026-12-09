@@ -197,9 +197,11 @@ static inline void gguf_repack_group(device const uchar *row, uint fmt, uint G, 
       break;
     }
     case GGUF_FMT_BF16: case GGUF_FMT_F16: case GGUF_FMT_BF1664: case GGUF_FMT_F1664: {
-      // 256 values (64 in the 64-element forms), element e of group j value 32 j + e; no scale: g = 1
-      device const ushort *values = (device const ushort *)blk + 32 * j;
-      for (uint e = 0; e < 32; ++e) ((device ushort *)out0)[quant_slot(e)] = values[e];
+      // 256 values (64 in the 64-element forms), stored in linear element order [0..31] within each group
+      // so Apple10 NAX matmul2d can consume plane0 directly from device memory without staging; no scale: g = 1
+      device const uint4 *src4 = (device const uint4 *)(blk + 64 * j);
+      device uint4 *dst4 = (device uint4 *)out0;
+      dst4[0] = src4[0]; dst4[1] = src4[1]; dst4[2] = src4[2]; dst4[3] = src4[3];
       if (j == 0) *((device float *)meta) = 1.0f;
       break;
     }

@@ -3,6 +3,7 @@
 // reached as the staged passes reach it (moe_gguf_segment), in af4g64 or af5g64 (quant_moe_int8_format).
 #include "metal/abi/MoE.h"
 #include "metal/kernels/common/gguf_prefill_int8_tile.h"
+#include "metal/kernels/common/int8_activations.h"
 #include "metal/kernels/common/moe_expert_slab.h"
 
 #include <metal_stdlib>
@@ -87,12 +88,12 @@ kernel void moe_expert_int8_m128(
   const ulong out_base = ulong(tile.first_row) * p.output_size;
   const float sc = moe_expert_scale(expert_scales, tile.expert, p.experts, Projection);
   const PrefillInt8Shape shape{p.input_size, tile.rows, p.routes, p.output_size, 0, p.input_size};
-  prefill_int8_tile_sg<F>(codes + ulong(tile.first_row) * p.input_size, scales + tile.first_row, s.w0, s.w1,
-                          s.meta, shape, int(row_base), int(group.x * GGUF_TILE_COLUMNS + col_h * kInt8FragN), lane, sc,
-                          [&](int, int, int m, int n, float v) __attribute__((always_inline)) {
-                            const ulong o = out_base + ulong(m) * p.output_size + uint(n);
-                            output[o] = gguf_epilogue<Ep>(v, output, o);
-                          });
+  prefill_int8_tile_sg<F, true>(codes + ulong(tile.first_row) * p.input_size, scales + tile.first_row, s.w0, s.w1,
+                                s.meta, shape, int(row_base), int(group.x * GGUF_TILE_COLUMNS + col_h * kInt8FragN),
+                                lane, sc, [&](int, int, int m, int n, float4 v4) __attribute__((always_inline)) {
+                                  const ulong o = out_base + ulong(m) * p.output_size + uint(n);
+                                  *reinterpret_cast<device bfloat4 *>(output + o) = gguf_epilogue4<Ep>(v4, output, o);
+                                });
 }
 
 // M64 int8 expert pass (4 SGs = 2 row-halves x 2 col-halves).
@@ -117,20 +118,97 @@ kernel void moe_expert_int8_m64(
   const ulong out_base = ulong(tile.first_row) * p.output_size;
   const float sc = moe_expert_scale(expert_scales, tile.expert, p.experts, Projection);
   const PrefillInt8Shape shape{p.input_size, tile.rows, p.routes, p.output_size, 0, p.input_size};
-  prefill_int8_tile_sg<F>(codes + ulong(tile.first_row) * p.input_size, scales + tile.first_row, s.w0, s.w1, s.meta,
-                          shape, int(row_base), int(group.x * GGUF_TILE_COLUMNS + col_h * kInt8FragN), lane, sc,
-                          [&](int, int, int m, int n, float v) __attribute__((always_inline)) {
-                            const ulong o = out_base + ulong(m) * p.output_size + uint(n);
-                            output[o] = gguf_epilogue<Ep>(v, output, o);
-                          });
+  prefill_int8_tile_sg<F, true>(codes + ulong(tile.first_row) * p.input_size, scales + tile.first_row, s.w0, s.w1, s.meta,
+                                shape, int(row_base), int(group.x * GGUF_TILE_COLUMNS + col_h * kInt8FragN), lane, sc,
+                                [&](int, int, int m, int n, float4 v4) __attribute__((always_inline)) {
+                                  const ulong o = out_base + ulong(m) * p.output_size + uint(n);
+                                  *reinterpret_cast<device bfloat4 *>(output + o) = gguf_epilogue4<Ep>(v4, output, o);
+                                });
+}
+
+// Fused gate + up + SiLU + inline int8 quantization (M64: 4 SGs, M128: 8 SGs):
+// Each 64-column tile is exactly one GGUF_PREFILL_INT8_GROUP for the down pass, so gate and up stay in
+// threadgroup memory (zero expertIntermediate BF16 DRAM round-trip, zero separate quantize dispatch, and
+// coalesced 64-byte uint writes into out_codes/out_scales).
+template <uint F, uint Shared, uint TileRows, uint SGs>
+kernel void moe_expert_int8_gate_up_q8(
+    device const char *codes [[buffer(0)]], device const float2 *scales [[buffer(1)]],
+    device const MoeTileDescriptor *tiles [[buffer(2)]], device const uint *tile_count [[buffer(3)]],
+    device uchar *gsw0 [[buffer(4)]], device uchar *gsw1 [[buffer(5)]], device uchar *gsmeta [[buffer(6)]],
+    device uchar *usw0 [[buffer(7)]], device uchar *usw1 [[buffer(8)]], device uchar *usmeta [[buffer(9)]],
+    device char *out_codes [[buffer(10)]], device float2 *out_scales [[buffer(11)]],
+    device const uint *slots [[buffer(12)]], device const float *expert_scales [[buffer(13)]],
+    constant MoeInt8ExpertParams &p [[buffer(14)]], constant ulong *chunks [[buffer(15)]],
+    uint2 group [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],
+    ushort simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup bfloat gate_tg[TileRows * GGUF_TILE_COLUMNS];
+  const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
+  if (t >= moe_end_tile(tile_count, p.tiles)) return;
+  const MoeTileDescriptor tile = tiles[t];
+  const uint row_q = simd_group >> 1u;
+  const uint col_h = simd_group & 1u;
+  const uint row_base = row_q * 32u;
+  const uint col_tile_base = group.x * GGUF_TILE_COLUMNS;
+  if (row_base < tile.rows) {
+    const MoeGgufSegment gs =
+        moe_gguf_segment<Shared>(tile.expert, p.experts, p.input_size, p.output_size, p.routed_format, p.shared_format,
+                                 slots, chunks, p.floor_slots, p.chunk_slots, 0, gsw0, gsw1, gsmeta);
+    const MoeGgufSegment us =
+        moe_gguf_segment<Shared>(tile.expert, p.experts, p.input_size, p.output_size, p.routed_format, p.shared_format,
+                                 slots, chunks, p.floor_slots, p.chunk_slots, 1, usw0, usw1, usmeta);
+    const float gsc = moe_expert_scale(expert_scales, tile.expert, p.experts, 0);
+    const float usc = moe_expert_scale(expert_scales, tile.expert, p.experts, 1);
+    const PrefillInt8Shape shape{p.input_size, tile.rows, p.routes, p.output_size, 0, p.input_size};
+    device const char *tile_codes = codes + ulong(tile.first_row) * p.input_size;
+    device const float2 *tile_scales = scales + tile.first_row;
+    const int col_sg = int(col_tile_base + col_h * kInt8FragN);
+    prefill_int8_tile_sg<F, true>(tile_codes, tile_scales, gs.w0, gs.w1, gs.meta, shape, int(row_base), col_sg, lane,
+                                  gsc, [&](int, int, int m, int n, float4 v4) __attribute__((always_inline)) {
+                                    const uint cn = uint(n) - col_tile_base;
+                                    *reinterpret_cast<threadgroup bfloat4 *>(gate_tg + uint(m) * GGUF_TILE_COLUMNS + cn) =
+                                        bfloat4(v4);
+                                  });
+    prefill_int8_tile_sg<F, true>(tile_codes, tile_scales, us.w0, us.w1, us.meta, shape, int(row_base), col_sg, lane,
+                                  usc, [&](int, int, int m, int n, float4 v4) __attribute__((always_inline)) {
+                                    const uint cn = uint(n) - col_tile_base;
+                                    threadgroup bfloat4 *gp =
+                                        reinterpret_cast<threadgroup bfloat4 *>(gate_tg + uint(m) * GGUF_TILE_COLUMNS + cn);
+                                    const float4 g4 = float4(*gp);
+                                    const float4 u4 = float4(bfloat4(v4));
+                                    *gp = bfloat4(float4(u4.x * splash_silu(g4.x), u4.y * splash_silu(g4.y),
+                                                         u4.z * splash_silu(g4.z), u4.w * splash_silu(g4.w)));
+                                  });
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint r = simd_group; r < tile.rows; r += SGs) {
+    const threadgroup bfloat *row_bf = gate_tg + r * GGUF_TILE_COLUMNS;
+    const bfloat b0 = row_bf[lane], b1 = row_bf[32u + lane];
+    const float x0 = float(b0), x1 = float(b1);
+    const Int8Block blk = int8_activation_block(simd_max(max(fabs(x0), fabs(x1))));
+    const int q0 = int8_activation_code(x0, blk.inverse), q1 = int8_activation_code(x1, blk.inverse);
+    const uint gr = tile.first_row + r;
+    const ulong at = ulong(gr) * p.output_size + col_tile_base;
+    prefill_int8_store_group_split32(out_codes + at, q0, q1, lane);
+    const int sum = simd_sum(q0 + q1);
+    const bool finite = simd_all(!int8_activation_not_finite(b0) && !int8_activation_not_finite(b1));
+    if (lane == 0u) {
+      ((device uint2 *)out_scales)[ulong(group.x) * p.routes + gr] =
+          uint2(int8_activation_bits(blk.scale, finite), int8_activation_bits(blk.scale * float(sum), finite));
+    }
+  }
 }
 
 using MoeExpertInt8Kernel = void(device const char *, device const float2 *, device const MoeTileDescriptor *,
                                  device const uint *, device uchar *, device uchar *, device uchar *, device bfloat *,
                                  device const uint *, device const float *, constant MoeInt8ExpertParams &,
                                  constant ulong *, uint2, ushort, ushort);
+using MoeExpertInt8GateUpQ8Kernel = void(device const char *, device const float2 *, device const MoeTileDescriptor *,
+                                         device const uint *, device uchar *, device uchar *, device uchar *,
+                                         device uchar *, device uchar *, device uchar *, device char *,
+                                         device float2 *, device const uint *, device const float *,
+                                         constant MoeInt8ExpertParams &, constant ulong *, uint2, ushort, ushort);
 // moe_expert_int8_<format>_<pass><slices suffix>: the gate (plain), up (times the gate's SiLU) and down passes,
-// plus M64 and M128 multi-row-block variants.
+// plus M64 and M128 multi-row-block variants and fused gate_up_q8.
 #define MOE_EXPERT_INT8(F, f, Shared, suffix)                                                                         \
   template [[host_name("moe_expert_int8_" #f "_gate" suffix)]] kernel MoeExpertInt8Kernel                            \
       moe_expert_int8<F, EpNone, Shared, 0>;                                                                         \
@@ -144,12 +222,16 @@ using MoeExpertInt8Kernel = void(device const char *, device const float2 *, dev
       moe_expert_int8_m64<F, EpUpWithGate, Shared, 1>;                                                               \
   template [[host_name("moe_expert_int8_m64_" #f "_down" suffix)]] kernel MoeExpertInt8Kernel                        \
       moe_expert_int8_m64<F, EpNone, Shared, 2>;                                                                     \
+  template [[host_name("moe_expert_int8_m64_" #f "_gate_up_q8" suffix)]] kernel MoeExpertInt8GateUpQ8Kernel          \
+      moe_expert_int8_gate_up_q8<F, Shared, 64, 4>;                                                                  \
   template [[host_name("moe_expert_int8_m128_" #f "_gate" suffix)]] kernel MoeExpertInt8Kernel                       \
       moe_expert_int8_m128<F, EpNone, Shared, 0>;                                                                    \
   template [[host_name("moe_expert_int8_m128_" #f "_up" suffix)]] kernel MoeExpertInt8Kernel                         \
       moe_expert_int8_m128<F, EpUpWithGate, Shared, 1>;                                                              \
   template [[host_name("moe_expert_int8_m128_" #f "_down" suffix)]] kernel MoeExpertInt8Kernel                       \
-      moe_expert_int8_m128<F, EpNone, Shared, 2>;
+      moe_expert_int8_m128<F, EpNone, Shared, 2>;                                                                    \
+  template [[host_name("moe_expert_int8_m128_" #f "_gate_up_q8" suffix)]] kernel MoeExpertInt8GateUpQ8Kernel         \
+      moe_expert_int8_gate_up_q8<F, Shared, 128, 8>;
 MOE_EXPERT_INT8(GGUF_FMT_AF4G64, af4g64, 1, "")
 MOE_EXPERT_INT8(GGUF_FMT_AF5G64, af5g64, 1, "")
 MOE_EXPERT_INT8(GGUF_FMT_AF8G64, af8g64, 1, "")

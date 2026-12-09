@@ -13,6 +13,29 @@ using namespace metal;
 // rms(x) = sqrt(mean(x^2) + eps) per stream. A threadgroup of kRowThreads
 // threads per row, kernels for each width of HYPER_CONNECTION_NORM_WIDTHS.
 
+// Fused multi-channel stream reduction: reduces N*kStreams scalars across the threadgroup in a single barrier pair.
+template <uint N>
+inline void reduce_streams_multi(thread float (&values)[N][kStreams], threadgroup float *scratch, uint lane, uint sg) {
+#pragma unroll
+  for (uint c = 0; c < N; ++c)
+#pragma unroll
+    for (uint s = 0; s < kStreams; ++s) {
+      const float sum = simd_sum(values[c][s]);
+      if (lane == 0) scratch[(c * kSimdgroups + sg) * kStreams + s] = sum;
+    }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+  for (uint c = 0; c < N; ++c)
+#pragma unroll
+    for (uint s = 0; s < kStreams; ++s) {
+      float total = 0.0f;
+#pragma unroll
+      for (uint g = 0; g < kSimdgroups; ++g) total += scratch[(c * kSimdgroups + g) * kStreams + s];
+      values[c][s] = total;
+    }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
 // streams = anchor + gs (n rms(anchor) / rms(n) - anchor)
 //         + gm delta rms(anchor) / rms(delta), per stream,
 // of streams the pass before's exit e, which it keeps in `exits`, and n its
@@ -24,26 +47,61 @@ inline void loop_entry_row(device float *streams, device float *exits, device co
                            threadgroup float *scratch) {
   constexpr uint kValues = Hidden / kRowThreads;
   const ulong base = ulong(row) * kStreams * Hidden;
-  float anchors[kStreams] = {}, exit_squares[kStreams] = {}, normed[kStreams] = {}, deltas[kStreams] = {};
+  float red[4][kStreams] = {};
+  if constexpr (Hidden % (kRowThreads * 4) == 0) {
+    constexpr uint kVecs = kValues / 4;
+    float4 av[kStreams][kVecs], ev[kStreams][kVecs];
+    for (uint s = 0; s < kStreams; ++s)
+      for (uint v = 0; v < kVecs; ++v) {
+        const uint c = s * Hidden + (tid + v * kRowThreads) * 4;
+        const float4 a = *reinterpret_cast<device const float4 *>(anchor + base + c);
+        const float4 e = *reinterpret_cast<device const float4 *>(streams + base + c);
+        const float4 w = *reinterpret_cast<device const float4 *>(norm + c);
+        const float4 d = *reinterpret_cast<device const float4 *>(delta + base + c);
+        av[s][v] = a;
+        ev[s][v] = e;
+        const float4 a2 = a * a, e2 = e * e, ew2 = e2 * (w * w), d2 = d * d;
+        red[0][s] += (a2.x + a2.y) + (a2.z + a2.w);
+        red[1][s] += (e2.x + e2.y) + (e2.z + e2.w);
+        red[2][s] += (ew2.x + ew2.y) + (ew2.z + ew2.w);
+        red[3][s] += (d2.x + d2.y) + (d2.z + d2.w);
+      }
+    reduce_streams_multi<4>(red, scratch, lane, sg);
+    for (uint s = 0; s < kStreams; ++s) {
+      const float rms_anchor = sqrt(red[0][s] / Hidden + kRmsEpsilon);
+      const float inverse = rsqrt(red[1][s] / Hidden + kRmsEpsilon);
+      const float state_scale = inverse * rms_anchor / sqrt(inverse * inverse * red[2][s] / Hidden + kRmsEpsilon);
+      const float delta_scale = rms_anchor / sqrt(red[3][s] / Hidden + kRmsEpsilon);
+      for (uint v = 0; v < kVecs; ++v) {
+        const uint c = s * Hidden + (tid + v * kRowThreads) * 4;
+        const float4 a = av[s][v], e = ev[s][v];
+        const float4 w = *reinterpret_cast<device const float4 *>(norm + c);
+        const float4 sgv = *reinterpret_cast<device const float4 *>(state_gate + c);
+        const float4 mgv = *reinterpret_cast<device const float4 *>(mix_gate + c);
+        const float4 d = *reinterpret_cast<device const float4 *>(delta + base + c);
+        *reinterpret_cast<device float4 *>(exits + base + c) = e;
+        *reinterpret_cast<device float4 *>(streams + base + c) =
+            a + sgv * (e * w * state_scale - a) + mgv * d * delta_scale;
+      }
+    }
+    return;
+  }
   for (uint s = 0; s < kStreams; ++s)
     for (uint i = 0; i < kValues; ++i) {
       const uint c = s * Hidden + tid + i * kRowThreads;
       const float a = anchor[base + c], e = streams[base + c], w = norm[c], d = delta[base + c];
-      anchors[s] += a * a;
-      exit_squares[s] += e * e;
-      normed[s] += e * e * w * w;
-      deltas[s] += d * d;
+      red[0][s] += a * a;
+      red[1][s] += e * e;
+      red[2][s] += e * e * w * w;
+      red[3][s] += d * d;
     }
-  reduce_streams(anchors, kStreams, scratch, lane, sg);
-  reduce_streams(exit_squares, kStreams, scratch, lane, sg);
-  reduce_streams(normed, kStreams, scratch, lane, sg);
-  reduce_streams(deltas, kStreams, scratch, lane, sg);
+  reduce_streams_multi<4>(red, scratch, lane, sg);
   for (uint s = 0; s < kStreams; ++s) {
-    const float rms_anchor = sqrt(anchors[s] / Hidden + kRmsEpsilon);
-    const float inverse = rsqrt(exit_squares[s] / Hidden + kRmsEpsilon);
+    const float rms_anchor = sqrt(red[0][s] / Hidden + kRmsEpsilon);
+    const float inverse = rsqrt(red[1][s] / Hidden + kRmsEpsilon);
     // n = e w inverse, whose RMS is inverse sqrt(mean(e^2 w^2)).
-    const float state_scale = inverse * rms_anchor / sqrt(inverse * inverse * normed[s] / Hidden + kRmsEpsilon);
-    const float delta_scale = rms_anchor / sqrt(deltas[s] / Hidden + kRmsEpsilon);
+    const float state_scale = inverse * rms_anchor / sqrt(inverse * inverse * red[2][s] / Hidden + kRmsEpsilon);
+    const float delta_scale = rms_anchor / sqrt(red[3][s] / Hidden + kRmsEpsilon);
     for (uint i = 0; i < kValues; ++i) {
       const uint c = s * Hidden + tid + i * kRowThreads;
       const float a = anchor[base + c], e = streams[base + c];
@@ -61,18 +119,43 @@ inline void loop_mixer_row(device float *streams, device const float *delta, dev
                            threadgroup float *scratch) {
   constexpr uint kValues = Hidden / kRowThreads;
   const ulong base = ulong(row) * kStreams * Hidden;
-  float squares[kStreams] = {}, deltas[kStreams] = {};
+  float red[2][kStreams] = {};
+  if constexpr (Hidden % (kRowThreads * 4) == 0) {
+    constexpr uint kVecs = kValues / 4;
+    float4 xv[kStreams][kVecs], dv[kStreams][kVecs];
+    for (uint s = 0; s < kStreams; ++s)
+      for (uint v = 0; v < kVecs; ++v) {
+        const uint c = s * Hidden + (tid + v * kRowThreads) * 4;
+        const float4 x = *reinterpret_cast<device const float4 *>(streams + base + c);
+        const float4 d = *reinterpret_cast<device const float4 *>(delta + base + c);
+        xv[s][v] = x;
+        dv[s][v] = d;
+        const float4 x2 = x * x, d2 = d * d;
+        red[0][s] += (x2.x + x2.y) + (x2.z + x2.w);
+        red[1][s] += (d2.x + d2.y) + (d2.z + d2.w);
+      }
+    reduce_streams_multi<2>(red, scratch, lane, sg);
+    for (uint s = 0; s < kStreams; ++s) {
+      const float scale = sqrt(red[0][s] / Hidden + kRmsEpsilon) / sqrt(red[1][s] / Hidden + kRmsEpsilon);
+      for (uint v = 0; v < kVecs; ++v) {
+        const uint c = s * Hidden + (tid + v * kRowThreads) * 4;
+        const float4 kv = *reinterpret_cast<device const float4 *>(kappa + c);
+        const float4 gv = *reinterpret_cast<device const float4 *>(gamma + c);
+        *reinterpret_cast<device float4 *>(streams + base + c) = kv * xv[s][v] + gv * dv[s][v] * scale;
+      }
+    }
+    return;
+  }
   for (uint s = 0; s < kStreams; ++s)
     for (uint i = 0; i < kValues; ++i) {
       const uint c = s * Hidden + tid + i * kRowThreads;
       const float x = streams[base + c], d = delta[base + c];
-      squares[s] += x * x;
-      deltas[s] += d * d;
+      red[0][s] += x * x;
+      red[1][s] += d * d;
     }
-  reduce_streams(squares, kStreams, scratch, lane, sg);
-  reduce_streams(deltas, kStreams, scratch, lane, sg);
+  reduce_streams_multi<2>(red, scratch, lane, sg);
   for (uint s = 0; s < kStreams; ++s) {
-    const float scale = sqrt(squares[s] / Hidden + kRmsEpsilon) / sqrt(deltas[s] / Hidden + kRmsEpsilon);
+    const float scale = sqrt(red[0][s] / Hidden + kRmsEpsilon) / sqrt(red[1][s] / Hidden + kRmsEpsilon);
     for (uint i = 0; i < kValues; ++i) {
       const uint c = s * Hidden + tid + i * kRowThreads;
       streams[base + c] = kappa[c] * streams[base + c] + gamma[c] * delta[base + c] * scale;
@@ -86,23 +169,66 @@ inline void loop_contrastive_row(device float *streams, device const float *ref,
                                  uint tid, uint lane, uint sg, threadgroup float *scratch) {
   constexpr uint kValues = Hidden / kRowThreads;
   const ulong base = ulong(row) * kStreams * Hidden;
-  float final_sq[kStreams] = {}, ref_sq[kStreams] = {};
+  float red[2][kStreams] = {};
+  if constexpr (Hidden % (kRowThreads * 4) == 0) {
+    constexpr uint kVecs = kValues / 4;
+    float4 xv[kStreams][kVecs], rv[kStreams][kVecs];
+    for (uint s = 0; s < kStreams; ++s)
+      for (uint v = 0; v < kVecs; ++v) {
+        const uint c = s * Hidden + (tid + v * kRowThreads) * 4;
+        const float4 x = *reinterpret_cast<device const float4 *>(streams + base + c);
+        const float4 r = *reinterpret_cast<device const float4 *>(ref + base + c);
+        xv[s][v] = x;
+        rv[s][v] = r;
+        const float4 x2 = x * x, r2 = r * r;
+        red[0][s] += (x2.x + x2.y) + (x2.z + x2.w);
+        red[1][s] += (r2.x + r2.y) + (r2.z + r2.w);
+      }
+    reduce_streams_multi<2>(red, scratch, lane, sg);
+    float rms_final[kStreams];
+    float cd_sq[kStreams] = {};
+    const float alpha = 1.0f + omega;
+    for (uint s = 0; s < kStreams; ++s) {
+      rms_final[s] = sqrt(red[0][s] / Hidden + kRmsEpsilon);
+      const float ref_scale = rms_final[s] / sqrt(red[1][s] / Hidden + kRmsEpsilon);
+      for (uint v = 0; v < kVecs; ++v) {
+        const float4 x_cd = alpha * xv[s][v] - omega * (rv[s][v] * ref_scale);
+        if (rms_match) {
+          xv[s][v] = x_cd;
+          const float4 c2 = x_cd * x_cd;
+          cd_sq[s] += (c2.x + c2.y) + (c2.z + c2.w);
+        } else {
+          const uint c = s * Hidden + (tid + v * kRowThreads) * 4;
+          *reinterpret_cast<device float4 *>(streams + base + c) = x_cd;
+        }
+      }
+    }
+    if (!rms_match) return;
+    reduce_streams(cd_sq, kStreams, scratch, lane, sg);
+    for (uint s = 0; s < kStreams; ++s) {
+      const float out_scale = rms_final[s] / sqrt(cd_sq[s] / Hidden + kRmsEpsilon);
+      for (uint v = 0; v < kVecs; ++v) {
+        const uint c = s * Hidden + (tid + v * kRowThreads) * 4;
+        *reinterpret_cast<device float4 *>(streams + base + c) = xv[s][v] * out_scale;
+      }
+    }
+    return;
+  }
   for (uint s = 0; s < kStreams; ++s)
     for (uint i = 0; i < kValues; ++i) {
       const uint c = s * Hidden + tid + i * kRowThreads;
       const float x = streams[base + c], r = ref[base + c];
-      final_sq[s] += x * x;
-      ref_sq[s] += r * r;
+      red[0][s] += x * x;
+      red[1][s] += r * r;
     }
-  reduce_streams(final_sq, kStreams, scratch, lane, sg);
-  reduce_streams(ref_sq, kStreams, scratch, lane, sg);
+  reduce_streams_multi<2>(red, scratch, lane, sg);
   float rms_final[kStreams];
   float cd_sq[kStreams] = {};
   float cd_vals[kStreams][kValues];
   const float alpha = 1.0f + omega;
   for (uint s = 0; s < kStreams; ++s) {
-    rms_final[s] = sqrt(final_sq[s] / Hidden + kRmsEpsilon);
-    const float ref_scale = rms_final[s] / sqrt(ref_sq[s] / Hidden + kRmsEpsilon);
+    rms_final[s] = sqrt(red[0][s] / Hidden + kRmsEpsilon);
+    const float ref_scale = rms_final[s] / sqrt(red[1][s] / Hidden + kRmsEpsilon);
     for (uint i = 0; i < kValues; ++i) {
       const uint c = s * Hidden + tid + i * kRowThreads;
       const float x_cd = alpha * streams[base + c] - omega * (ref[base + c] * ref_scale);
@@ -133,7 +259,7 @@ inline void loop_contrastive_row(device float *streams, device const float *ref,
       device const float *mix_gate [[buffer(6)]], constant HyperConnectionParams &p [[buffer(7)]],               \
       uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                       \
       uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {                     \
-    threadgroup float scratch[kSimdgroups * kStreams];                                                           \
+    threadgroup float scratch[4 * kSimdgroups * kStreams];                                                       \
     if (row >= p.rows) return;                                                                                   \
     loop_entry_row<hidden>(streams, exits, anchor, delta, norm, state_gate, mix_gate, row, tid, lane, sg,        \
                            scratch);                                                                             \
@@ -144,7 +270,7 @@ inline void loop_contrastive_row(device float *streams, device const float *ref,
       constant HyperConnectionParams &p [[buffer(4)]], uint row [[threadgroup_position_in_grid]],                \
       uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],                         \
       uint sg [[simdgroup_index_in_threadgroup]]) {                                                              \
-    threadgroup float scratch[kSimdgroups * kStreams];                                                           \
+    threadgroup float scratch[2 * kSimdgroups * kStreams];                                                       \
     if (row >= p.rows) return;                                                                                   \
     loop_mixer_row<hidden>(streams, delta, kappa, gamma, row, tid, lane, sg, scratch);                           \
   }                                                                                                              \
@@ -153,7 +279,7 @@ inline void loop_contrastive_row(device float *streams, device const float *ref,
       constant HyperLoopContrastiveParams &p [[buffer(2)]], uint row [[threadgroup_position_in_grid]],           \
       uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]],                         \
       uint sg [[simdgroup_index_in_threadgroup]]) {                                                              \
-    threadgroup float scratch[kSimdgroups * kStreams];                                                           \
+    threadgroup float scratch[2 * kSimdgroups * kStreams];                                                       \
     if (row >= p.hyper.rows) return;                                                                             \
     loop_contrastive_row<hidden>(streams, ref, p.omega, p.rms_match != 0, row, tid, lane, sg, scratch);          \
   }

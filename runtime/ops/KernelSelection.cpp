@@ -85,11 +85,22 @@ constexpr uint64_t matrixBytesInFlight(uint32_t bits16) noexcept {
   return uint64_t{GGUF_COLUMN_THREADS} * 4 * 8 * bits16 / (16 * 8);
 }
 
+// On M5 Ultra (64+ cores), rows > 32 split into m16/m32 row groups (avoiding m64 register spill and multiplying
+// the threadgroup grid before K-splitting), matching Linear::addGgufMatrix's row-group count.
+uint32_t matrixGridMultiplier(uint32_t cores, uint32_t rows, uint32_t n) noexcept {
+  if (cores < kApple10UltraGpuCores || rows <= 32u) return 1u;
+  const uint32_t storage = matrixStorageRows(rows);
+  if (n <= 512u && rows <= 64u) return (rows + kMatrixFragmentRows - 1u) / kMatrixFragmentRows;
+  return storage % 32u == 0u ? (rows + 31u) / 32u : (rows + kMatrixFragmentRows - 1u) / kMatrixFragmentRows;
+}
+
 // The matrix tile's split of a unit of `bits16` sixteenths of a bit per
 // weight on a device of `bytesPerSecond` (MatrixLaw); a unit of no known bits
 // as the most a format stores.
-uint32_t matrixSplits(const MatrixLaw &law, uint32_t n, uint32_t k, uint32_t bits16, uint64_t bytesPerSecond) {
-  const uint64_t grid = n / GGUF_COLUMN_COLUMNS, inFlight = matrixBytesInFlight(bits16 ? bits16 : kMostWeightBits16),
+uint32_t matrixSplits(const MatrixLaw &law, uint32_t n, uint32_t k, uint32_t bits16, uint64_t bytesPerSecond,
+                      uint32_t rowGroupMultiplier = 1u) {
+  const uint64_t grid = uint64_t{n / GGUF_COLUMN_COLUMNS} * rowGroupMultiplier,
+                 inFlight = matrixBytesInFlight(bits16 ? bits16 : kMostWeightBits16),
                  need = bytesPerSecond / 1'000'000 * law.latencyNanoseconds / 1'000;
   uint32_t splits = 1;
   while (splits < law.maximumSplits && grid * splits * inFlight < need && k / (2 * splits) >= law.partitionInputs &&
@@ -255,9 +266,13 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
   const auto [n, k] = w.matrix;
   const ProjectionCalibration &p = calibration.projection;
   const uint32_t cores = calibration.cores;
-  if (w.rows > decodeTileRows(step)) {
+  const bool matrixEligible = p.matrixSplits && k / 32 >= GGUF_COLUMN_SPLITS && !unit.decodeInt8Takes;
+  const uint32_t maxDecodeRows =
+      step == StepKind::Decode && matrixEligible ? kMaximumMatrixRows : decodeTileRows(step);
+  if (w.rows > maxDecodeRows) {
     uint32_t splits = 1;
-    if (cores >= 64 && w.epilogue == LinearEpilogue::None && w.rows >= 512 && n <= 512 && k >= 4096) {
+    if (cores >= 64 && w.epilogue == LinearEpilogue::None && w.rows >= 512 && n <= 512 && k >= 4096 &&
+        unit.weightBits16 < 256) {
       if ((k / GGUF_PREFILL_STEP) % 8 == 0) splits = 8;
       else if ((k / GGUF_PREFILL_STEP) % 4 == 0) splits = 4;
     }
@@ -279,7 +294,8 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
   // tile runs bf16 activations alone, unmeasured against them.
   if (p.matrixSplits && k / 32 >= GGUF_COLUMN_SPLITS && !unit.decodeInt8Takes)
     return {.tile = LinearTile::GgufMatrix,
-            .splits = matrixSplits(*p.matrixSplits, n, k, unit.weightBits16, calibration.memoryBytesPerSecond)};
+            .splits = matrixSplits(*p.matrixSplits, n, k, unit.weightBits16, calibration.memoryBytesPerSecond,
+                                   matrixGridMultiplier(cores, w.rows, n))};
   return stagedProjection(calibration, step, w, unit, pairTensors);
 }
 
@@ -295,8 +311,9 @@ LinearConfig bf16Projection(const KernelCalibration &calibration, StepKind step,
 // every plan of 16 rows or more (decodeInt8).
 bool int8PrefillPaths(const KernelCalibration &calibration, Int8Activations int8Activations,
                       StepKind step, uint32_t rows) noexcept {
+  const uint32_t decodeLimit = calibration.projection.matrixSplits ? kMaximumMatrixRows : kMaximumStagedRows;
   return int8Activations == Int8Activations::On && calibration.projection.prefillInt8 &&
-         (step == StepKind::Prefill || rows > kMaximumStagedRows);
+         (step == StepKind::Prefill || rows > decodeLimit);
 }
 
 // Whether a staged `config` of `w` runs the int8 decode tiles, for a unit they
@@ -409,7 +426,8 @@ std::vector<LinearConfig> decodeConfigurations(const KernelCalibration &calibrat
     configurations.front().splits = columnSplits(p.columnSplits, n, k, kLeastWeightBits16, cores);
   if (configurations.front().tile == LinearTile::GgufMatrix) {
     configurations.front().splits =
-        matrixSplits(*p.matrixSplits, n, k, kLeastWeightBits16, calibration.memoryBytesPerSecond);
+        matrixSplits(*p.matrixSplits, n, k, kLeastWeightBits16, calibration.memoryBytesPerSecond,
+                     matrixGridMultiplier(cores, w.rows, n));
     return configurations;
   }
   if (registers(p.decodeRegister, FormatClass::FourBitsOrMore, tableTiles(w.rows), n / GGUF_TILE_COLUMNS, cores))
@@ -535,6 +553,8 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
                               routes >= uint64_t{calibration.moe.wideTileRoutes} * shape.experts
                           ? MoeExpertTile::M64
                           : MoeExpertTile::M32;
+  // M8/M16/M32 benefit from barrier-free register matrix tiles on Apple10/11; M64 stays staged to avoid register pressure.
+  config.matrixTiles = calibration.projection.matrixSplits.has_value() && config.expertTile != MoeExpertTile::M64;
   // A decode step's pass on 8-row tiles splits K by its grid's threadgroups a
   // core (MoeCalibration): gate/up's of intermediate / 32 column tiles a tile,
   // down's of hidden / 64. Its tiles are the step's distinct experts,
@@ -545,16 +565,19 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
     const double tiles =
         shape.experts * (1.0 - std::pow(1.0 - double(shape.expertsPerToken) / shape.experts, rows)) +
         shape.sharedSlices * double((rows + 7) / 8);
-    const auto partitions = [&](uint32_t columns) -> uint8_t {
+    const auto partitions = [&](uint32_t columns, uint32_t kInputs) -> uint8_t {
       const double perCore = columns * tiles / calibration.cores;
+      if (config.matrixTiles && calibration.cores >= kApple10UltraGpuCores && kInputs >= 1024u &&
+          perCore < law.occupancy.saturating)
+        return 4;
       return perCore < law.occupancy.saturating ||
                      (perCore > double(law.fromWaves) * law.occupancy.resident &&
                       perCore <= double(law.waves) * law.occupancy.resident)
                  ? 2
                  : 1;
     };
-    config.gateUpPartitions = partitions(shape.expertIntermediateSize / GGUF_STAGED_COLUMNS);
-    config.downPartitions = partitions(shape.hiddenSize / GGUF_TILE_COLUMNS);
+    config.gateUpPartitions = partitions(shape.expertIntermediateSize / GGUF_STAGED_COLUMNS, shape.hiddenSize);
+    config.downPartitions = partitions(shape.hiddenSize / GGUF_TILE_COLUMNS, shape.expertIntermediateSize);
   }
   return config;
 }

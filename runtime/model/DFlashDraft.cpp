@@ -370,7 +370,7 @@ void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buff
   const ops::Linear &target = operators_.decodeLinear();
   const ops::Projection &vocabularyProjection = head(step.vocabulary);
   ops::PreparedInput afterHead{};
-  if (rows <= ops::kMaximumDecodeTileRows) {
+  if (target.singlePassHead(vocabularyProjection, rows)) {
     const ops::LinearPlan headPlan = target.plan(vocabularyProjection, rows);
     const ops::PreparedInput finalHidden = ops::Normalization::addRms(
         graph, buffers.hidden[weights_.layout.layers & 1], weights_.finalNorm,

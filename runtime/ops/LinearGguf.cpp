@@ -196,10 +196,10 @@ void LinearPlan::requireConfiguration() const {
     // The matrix tile splits K among its simdgroups and, split, its
     // partitions, each simdgroup of a partition at least one group; a gate/up
     // runs as a gate pass and an up pass.
-    if (workload_.rows > kMaximumStagedRows || !c.validSplits() || k / 32 < c.splits * GGUF_COLUMN_SPLITS ||
+    if (workload_.rows > kMaximumMatrixRows || !c.validSplits() || k / 32 < c.splits * GGUF_COLUMN_SPLITS ||
         c.oneGateUpPass)
       throw std::invalid_argument(
-          "the matrix block tile takes up to two row groups' rows, a group per simdgroup, a gate/up in two passes");
+          "the matrix block tile takes up to eight row groups' rows, a group per simdgroup, a gate/up in two passes");
     return;
   }
   if (c.tile == LinearTile::GgufRegister) {
@@ -242,8 +242,8 @@ LinearScratchSize LinearPlan::scratchSize() const noexcept {
   if (config_.tile == LinearTile::GgufMatrix)
     return config_.splits > 1
                ? LinearScratchSize{0, 0, uint64_t{config_.splits} * workload_.rows * n * sizeof(float),
-                                   uint64_t{matrixRowGroups(workload_.rows).groups} * (n / GGUF_COLUMN_COLUMNS) *
-                                       sizeof(uint32_t)}
+                                   uint64_t{(workload_.rows + kMatrixFragmentRows - 1) / kMatrixFragmentRows} *
+                                       (n / GGUF_COLUMN_COLUMNS) * sizeof(uint32_t)}
                : LinearScratchSize{};
   if (config_.tile == LinearTile::GgufColumn) {
     const uint64_t columns = config_.oneGateUpPass ? 2 * uint64_t{n} : n;
@@ -504,8 +504,25 @@ void Linear::addGgufPrefill(metal::CommandGraph &graph, const LinearBuffers &b,
         }
       } else {
         bindings.push_back(b.output);
-        graph.add(prefillKernel(group.front()->name(), epilogue), std::move(bindings), params,
-                  {rowTiles, columns / GGUF_TILE_COLUMNS, 1}, {GGUF_PREFILL_THREADS, 1, 1});
+        const bool isBf16 = format == GGUF_FMT_BF16 || format == GGUF_FMT_BF1664;
+        if (calibration_.cores >= 64 && isBf16 && w.rows >= 512) {
+          if (columns >= 4096) {
+            const uint32_t rowTiles128 = (w.rows + 127u) / 128u;
+            graph.add(std::string("gguf_prefill_m128_zs_") + group.front()->name() + "_a", std::move(bindings), params,
+                      {rowTiles128, columns / GGUF_TILE_COLUMNS, 1}, {128u, 1, 1});
+          } else {
+            const uint32_t rowTiles64 = (w.rows + 63u) / 64u;
+            graph.add(std::string("gguf_prefill_m64_zs_") + group.front()->name() + "_a", std::move(bindings), params,
+                      {rowTiles64, columns / GGUF_TILE_COLUMNS, 1}, {128u, 1, 1});
+          }
+        } else if (calibration_.cores >= 64 && w.rows >= 512 && columns >= 1024 && format == GGUF_FMT_MXFP8) {
+          const uint32_t rowTiles256 = (w.rows + 255u) / 256u;
+          graph.add(std::string("gguf_prefill_m256_") + group.front()->name() + "_a", std::move(bindings), params,
+                    {rowTiles256, columns / GGUF_TILE_COLUMNS, 1}, {256u, 1, 1});
+        } else {
+          graph.add(prefillKernel(group.front()->name(), epilogue), std::move(bindings), params,
+                    {rowTiles, columns / GGUF_TILE_COLUMNS, 1}, {GGUF_PREFILL_THREADS, 1, 1});
+        }
       }
     }
     return;
@@ -695,20 +712,39 @@ void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, c
   const LinearWorkload w = plan.workload();
   const uint32_t splits = plan.configuration().splits;
   const auto [partials, counters] = splitScratch(b, splits);
-  const MatrixRowGroups groups = matrixRowGroups(w.rows);
-  const std::string rows = "_m" + std::to_string(groups.rows);
+  const auto ultraRowGroups = [&](uint32_t r, uint32_t cols) noexcept -> MatrixRowGroups {
+    if (calibration_.cores < kApple10UltraGpuCores || r <= 32u) return matrixRowGroups(r);
+    const uint32_t storage = matrixStorageRows(r);
+    if (cols <= 512u && r <= 64u) return {(r + kMatrixFragmentRows - 1u) / kMatrixFragmentRows, kMatrixFragmentRows};
+    if (storage % 32u == 0u) return {(r + 31u) / 32u, 32u};
+    return {(r + kMatrixFragmentRows - 1u) / kMatrixFragmentRows, kMatrixFragmentRows};
+  };
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
+  const uint32_t totalCols = segments.size() == 1 ? segments.front().outputSize : segmentColumns(p);
+  const MatrixRowGroups groups = ultraRowGroups(w.rows, totalCols);
+  // Use the weight-shared wide head tile for large-N vocabulary heads (>32 rows) whose weights exceed SLC:
+  // 4-SG m64 (128 threads) for 33..64 rows, 8-SG m128 for 65..128 rows, 8-SG m256 for 129..512 rows.
+  const bool useWideHead = w.rows > 32u && totalCols >= 65536 && splits == 1 &&
+                           w.epilogue == LinearEpilogue::None && plan.destination() == FloatOutput::Float32 &&
+                           w.matrix.inputSize % GGUF_PREFILL_STEP == 0;
+  const uint32_t wideTileRows = w.rows <= 64u ? 64u : w.rows <= 128u ? 128u : 256u;
+  const uint32_t wideThreads = w.rows <= 64u ? 128u : GGUF_COLUMN_THREADS;
+  const uint32_t wideGroups = (w.rows + wideTileRows - 1) / wideTileRows;
+  const std::string rows = useWideHead ? ("_m" + std::to_string(wideTileRows)) : ("_m" + std::to_string(groups.rows));
+  const std::string prefix = useWideHead ? "gguf_wide_" : "gguf_matrix_";
+  const uint32_t rowGroups = useWideHead ? wideGroups : groups.groups;
+  const uint32_t threads = useWideHead ? wideThreads : GGUF_COLUMN_THREADS;
   const auto tensor = [&](const QuantizedSegment &s, char epilogue, const metal::MetalBuffer &output,
                           const metal::MetalBuffer &aux) {
     std::vector<metal::MetalBuffer> bindings{b.input, s.plane0, s.plane1Slot(), s.meta, output};
     if (epilogue != 'a' && epilogue != 'l') bindings.push_back(aux);
     bindings.insert(bindings.end(), {partials, counters});
-    graph.add((epilogue == 'a' ? kernelInstance("gguf_matrix_a", plan.destination())
-                               : std::string("gguf_matrix_") + epilogue) +
+    graph.add((epilogue == 'a' ? kernelInstance(prefix + "a", plan.destination())
+                               : prefix + epilogue) +
                   rows,
               std::move(bindings),
               GgufColumnParams{w.rows, w.matrix.inputSize, w.matrix.outputSize, s.columnOffset, s.formatId, splits},
-              {s.outputSize / GGUF_COLUMN_COLUMNS, splits, groups.groups}, {GGUF_COLUMN_THREADS, 1, 1});
+              {rowGroups, splits, s.outputSize / GGUF_COLUMN_COLUMNS}, {threads, 1, 1});
     specializeFormats(graph, std::array{&s});
   };
   if (segments.size() == 1) {
@@ -722,7 +758,7 @@ void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, c
         plan, heaviestFirst(segments), bindings);
     bindings.insert(bindings.end(), {b.output, partials, counters});
     graph.add("gguf_matrix_fused" + rows, std::move(bindings), params,
-              {segmentColumns(p) / GGUF_COLUMN_COLUMNS, splits, groups.groups}, {GGUF_COLUMN_THREADS, 1, 1});
+              {groups.groups, splits, segmentColumns(p) / GGUF_COLUMN_COLUMNS}, {GGUF_COLUMN_THREADS, 1, 1});
     specializeFormats(graph, heaviestFirst(segments));
     return;
   }
@@ -762,11 +798,14 @@ bool Linear::canFuseHyperUpMix(const LinearPlan &plan, const Projection &p, uint
   if (segments.front().outputSize != streams * hidden)
     return false;
   const LinearConfig c = plan.configuration();
+  if (c.tile == LinearTile::GgufMatrix && c.splits == 1 && calibration_.projection.matrixSplits &&
+      (plan.workload().rows <= 8 || plan.workload().rows > 32u))
+    return true;
   if (c.tile == LinearTile::GgufPrefillInt8)
     return quant_prefill_int8_format(segments.front().formatId) && plan.workload().rows >= 64;
   if (c.tile == LinearTile::GgufPrefill && c.splits == 1) {
     const uint32_t fmt = segments.front().formatId;
-    return fmt == GGUF_FMT_BF16 || fmt == GGUF_FMT_BF1664;
+    return fmt == GGUF_FMT_BF16 || fmt == GGUF_FMT_BF1664 || fmt == GGUF_FMT_MXFP8;
   }
   return false;
 }
@@ -777,24 +816,42 @@ void Linear::addHyperUpMix(metal::CommandGraph &graph, const LinearBuffers &b, c
   const QuantizedSegment &s = p.blocks().segments.front();
   const uint32_t k = w.matrix.inputSize;
   const uint32_t columnTiles = hidden / GGUF_TILE_COLUMNS;
+  if (plan.configuration().tile == LinearTile::GgufMatrix) {
+    const uint32_t storage = matrixStorageRows(w.rows);
+    const MatrixRowGroups groups =
+        (calibration_.cores < kApple10UltraGpuCores || w.rows <= 32u) ? matrixRowGroups(w.rows)
+        : (storage % 32u == 0u) ? MatrixRowGroups{(w.rows + 31u) / 32u, 32u}
+                                : MatrixRowGroups{(w.rows + kMatrixFragmentRows - 1u) / kMatrixFragmentRows,
+                                                  kMatrixFragmentRows};
+    const std::string rows = "_m" + std::to_string(groups.rows);
+    graph.add("gguf_matrix_hmix" + rows,
+              {b.input, s.plane0, s.plane1Slot(), s.meta, b.output, b.residual},
+              GgufColumnParams{w.rows, k, hidden, 0u, s.formatId, 1u},
+              {groups.groups, 1u, hidden / GGUF_COLUMN_COLUMNS}, {GGUF_COLUMN_THREADS, 1, 1});
+    specializeFormats(graph, std::array{&s});
+    return;
+  }
   if (plan.configuration().tile == LinearTile::GgufPrefillInt8) {
     const uint32_t storage = plan.storageRows();
     if (b.prepared.layout != LinearInput::PrefillInt8 || !b.prepared.source.sameView(b.input))
       addGgufPrefillInt8Quantize(graph, b.input, b.scratch.input, b.scratch.sums, k, w.rows, storage);
-    const uint32_t rowTiles64 = (w.rows + 63u) / 64u;
-    graph.add(std::string("gguf_prefill_int8_m64_") + s.name() + "_hmix",
+    const bool useM128 = calibration_.cores >= 64 && w.rows >= 1024;
+    const uint32_t rowTiles = useM128 ? (w.rows + 127u) / 128u : (w.rows + 63u) / 64u;
+    graph.add(std::string(useM128 ? "gguf_prefill_int8_m128_" : "gguf_prefill_int8_m64_") + s.name() + "_hmix",
               {b.scratch.input, b.scratch.sums, s.plane0, s.plane1Slot(), s.meta, b.output, b.residual},
               GgufPrefillInt8Params{k, w.rows, storage, hidden, 0u, k, columnTiles},
-              {GGUF_PREFILL_INT8_WALK, (columnTiles * rowTiles64 + GGUF_PREFILL_INT8_WALK - 1) / GGUF_PREFILL_INT8_WALK,
+              {GGUF_PREFILL_INT8_WALK, (columnTiles * rowTiles + GGUF_PREFILL_INT8_WALK - 1) / GGUF_PREFILL_INT8_WALK,
                1},
-              {128, 1, 1});
+              {useM128 ? 256u : 128u, 1, 1});
     return;
   }
   (void)streams;
-  const uint32_t rowTiles64 = (w.rows + 63u) / 64u;
+  const bool bf16Hmix = s.formatId == GGUF_FMT_BF16 || s.formatId == GGUF_FMT_BF1664;
+  const uint32_t rowTilesHmix = bf16Hmix ? (w.rows + 127u) / 128u : (w.rows + 63u) / 64u;
+  const uint32_t threadsHmix = bf16Hmix ? 256u : GGUF_PREFILL_THREADS;
   graph.add(std::string("gguf_prefill_") + s.name() + "_hmix",
             {b.input, s.plane0, s.plane1Slot(), s.meta, b.output, b.residual},
-            GgufPrefillParams{k, w.rows, hidden, 0u}, {rowTiles64, columnTiles, 1}, {GGUF_PREFILL_THREADS, 1, 1});
+            GgufPrefillParams{k, w.rows, hidden, 0u}, {rowTilesHmix, columnTiles, 1}, {threadsHmix, 1, 1});
 }
 
 FloatTile Linear::ggufFloatTile(uint32_t rows, uint32_t outputSize, uint32_t formatId) const noexcept {

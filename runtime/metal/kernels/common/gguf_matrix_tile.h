@@ -35,19 +35,20 @@ inline ushort2 matrix_coord(ushort lane) {
 // ahead took 10-39% more time; the four lanes of a column set sharing its coefficients by simd_shuffle (each decoding
 // one column's) 3% more over six formats, Q4_K 9-14%; simdgroups on contiguous K rather than interleaved 2.5% more;
 // four plane addresses a lane rather than one 8% more.
-template <class F, ushort Fragments, class Fold>
+template <class F, ushort Fragments, ushort FragRows = kMatrixFragmentRows, class Fold>
 inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w0, device uchar *w1, device uchar *meta,
                         uint column0, uint g_begin, uint g_end, uint stride, threadgroup half2 *tl, ushort lane,
                         Fold fold) {
-  constexpr auto descriptor = matmul2d_descriptor(kMatrixFragmentRows, GGUF_COLUMN_COLUMNS, kMatrixStep, false, true,
+  static_assert(FragRows == 8 || FragRows == kMatrixFragmentRows, "matrix_sums supports 8- or 16-row fragments");
+  constexpr auto descriptor = matmul2d_descriptor(FragRows, GGUF_COLUMN_COLUMNS, kMatrixStep, false, true,
                                                   false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<descriptor, execution_simdgroup> op;
-  // A step's 16 inputs of a fragment's 16 rows, a tensor of static extents at its offset (no bounds to check).
+  // A step's 16 inputs of a fragment's FragRows rows, a tensor of static extents at its offset (no bounds to check).
   device bfloat *rows = const_cast<device bfloat *>(x);
   const array<int, 2> strides{1, int(input_size)};
   const auto step = [&](uint input, ushort fi) __attribute__((always_inline)) {
-    return tensor(rows + input + ulong(fi) * kMatrixFragmentRows * input_size,
-                  extents<int, kMatrixStep, kMatrixFragmentRows>(), strides);
+    return tensor(rows + input + ulong(fi) * FragRows * input_size,
+                  extents<int, kMatrixStep, FragRows>(), strides);
   };
   auto first = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
   auto second = op.template get_right_input_cooperative_tensor<bfloat, half, float>();
@@ -102,9 +103,18 @@ inline void matrix_sums(device const bfloat *x, uint input_size, device uchar *w
   }
   each([&](ushort fi, thread auto &sums) __attribute__((always_inline)) {
     fold(fi, [&](auto write) __attribute__((always_inline)) {
+      if constexpr (FragRows == kMatrixFragmentRows) {
 #pragma unroll
-      for (ushort e = 0; e < 16; ++e)
-        write(uint(coord.y + 8 * ((e >> 2) & 1)), uint(coord.x + 16 * (e >> 3) + (e & 3)), float(sums[e]));
+        for (ushort e = 0; e < 16; ++e)
+          write(uint(coord.y + 8 * ((e >> 2) & 1)), uint(coord.x + 16 * (e >> 3) + (e & 3)), float(sums[e]));
+      } else {
+#pragma unroll
+        for (ushort e = 0; e < sums.get_capacity(); ++e) {
+          if (!sums.is_valid_element(e)) continue;
+          const auto idx = sums.get_multidimensional_index(e);
+          write(uint(idx[1]), uint(idx[0]), float(sums[e]));
+        }
+      }
     });
   });
 }

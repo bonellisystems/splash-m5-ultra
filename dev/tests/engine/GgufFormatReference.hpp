@@ -531,11 +531,11 @@ inline void groupPack(Fmt f, const uint8_t *row, uint32_t g, float vals[32], uin
       }
       packBits(lo, 8, p0); return;
     }
-    case BF16: case F16: case BF1664: case F1664: {   // value 32 j + k of the block, times g = 1
+    case BF16: case F16: case BF1664: case F1664: {   // value 32 j + k of the block in linear order, times g = 1
       for (int k = 0; k < 32; ++k) {
         uint16_t x; memcpy(&x, blk + 2 * (32 * j + k), 2);
         vals[k] = bfloat16(f) ? splash::test::bf16ToFloat(x) : h2f(x);
-        memcpy(p0 + 2 * quant_slot(k), &x, 2);
+        memcpy(p0 + 2 * k, &x, 2);
       }
       return;
     }

@@ -528,8 +528,9 @@ struct FmtMXFP8 {
   static uint2 values(Chunk q) { return q; }
   static QuantCoef coef(Meta e, ushort) { return {float2(quant_mxfp8_scale(e))}; }
 };
-// BF16, F16: plane0 the group's 16-bit values (16 bytes 16c..16c+15 = chunk c); meta the FP32 scale g of 256
-// elements, 64 in their forms of 64-element blocks (1 for a GGUF tensor). value = g * x.
+// BF16, F16: plane0 the group's 32 16-bit values in linear order [0..31] (64 bytes), enabling zero-stage
+// direct-device NAX matmul2d on Apple10; chunk c returns {elements 4c..4c+3, 16+4c..16+4c+3}; meta the FP32
+// scale g of 256 elements, 64 in their forms of 64-element blocks (1 for a GGUF/safetensors tensor). value = g * x.
 template <uint F, class V> struct FmtFloat16 {
   QUANT_FORMAT(F, QuantFloat16, 0, 32 * MetaGroups, false);
   typedef V Value;
@@ -539,8 +540,13 @@ template <uint F, class V> struct FmtFloat16 {
     return {w[0], w[1], w[2], w[3]};
   }
   static Meta loadMeta(device uchar *m) { return *((device float *)m); }
-  static Chunk chunk(Payload w, ushort c) { return c < 2 ? (c ? w.b : w.a) : (c == 2 ? w.c : w.d); }
-  static Chunk loadChunk(device uchar *p0, device uchar *, ushort c) { return *((device uint4 *)(p0 + 16 * c)); }
+  static Chunk chunk(Payload w, ushort c) {
+    return c < 2 ? (c ? uint4(w.a.zw, w.c.zw) : uint4(w.a.xy, w.c.xy))
+                 : (c == 2 ? uint4(w.b.xy, w.d.xy) : uint4(w.b.zw, w.d.zw));
+  }
+  static Chunk loadChunk(device uchar *p0, device uchar *, ushort c) {
+    return uint4(*((device const uint2 *)(p0 + 8 * c)), *((device const uint2 *)(p0 + 32 + 8 * c)));
+  }
   static uint4 values(Chunk q) { return q; }
   static QuantCoef coef(Meta g, ushort) { return {float2(g)}; }
 };

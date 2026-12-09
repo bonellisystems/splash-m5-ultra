@@ -153,6 +153,37 @@ public:
       image_.expertRepack(std::move(repack));
       return;
     }
+    if (projection == "down_proj" && checkpoint_.find(mlp + "experts.down_proj")) {
+      const std::string key = mlp + "experts.down_proj";
+      const SourceTensor &weight = require(key, {"BF16", "F16"}, {count, rows, columns});
+      const uint32_t float16Type = weight.dtype == "BF16" ? ggml::kBF16 : ggml::kF16;
+      const TensorRows source = gguf::float16Planes(
+          this->rows(key, weight, float16Type, count * rows, columns * 2), columns, true, options_);
+      requireWholeBlocks(key, gguf_format_of(source.type), columns);
+      Repack repack = image_.expertPlanes(gguf_format_of(source.type), count * rows, columns, key);
+      repack.sources.push_back(source);
+      image_.expertRepack(std::move(repack));
+      return;
+    }
+    if ((projection == "gate_proj" || projection == "up_proj") && checkpoint_.find(mlp + "experts.gate_up_proj")) {
+      const std::string key = mlp + "experts.gate_up_proj";
+      const SourceTensor &weight = require(key, {"BF16", "F16"}, {count, 2 * rows, columns});
+      const uint32_t float16Type = weight.dtype == "BF16" ? ggml::kBF16 : ggml::kF16;
+      const TensorRows all = gguf::float16Planes(
+          this->rows(key, weight, float16Type, count * 2 * rows, columns * 2), columns, true, options_);
+      requireWholeBlocks(key, gguf_format_of(all.type), columns);
+      const uint64_t halfOffset = projection == "up_proj" ? rows : 0;
+      Repack repack = image_.expertPlanes(gguf_format_of(all.type), count * rows, columns, key);
+      repack.sources.reserve(count);
+      for (uint64_t e = 0; e < count; ++e) {
+        TensorRows slice = all;
+        slice.first = e * 2 * rows + halfOffset;
+        slice.rows = rows;
+        repack.sources.push_back(std::move(slice));
+      }
+      image_.expertRepack(std::move(repack));
+      return;
+    }
     std::vector<TensorRows> sources;
     for (uint64_t e = 0; e < count; ++e) {
       sources.push_back(
@@ -272,7 +303,13 @@ public:
       const SourceTensor &codes = checkpoint_.require(module + ".weight");
       if (codes.shape.empty()) throw WeightStoreError("source tensor type or shape does not match: " + module);
       parts.push_back(codes.dtype == "F8_E4M3" ? scaledFloat8Rows(module, codes.shape.front(), columns, scale)
-                                               : requireQuantized(module, codes.shape.front(), columns));
+                      : (codes.dtype == "BF16" && !checkpoint_.find(module + ".scales"))
+                          ? this->rows(module, require(module + ".weight", {"BF16"}, {codes.shape.front(), columns}),
+                                       (columns % kQuantFormats[GGUF_FMT_BF16].block_elements == 0)
+                                           ? ggml::kBF16
+                                           : kQuantFormats[GGUF_FMT_BF1664].ggml_type,
+                                       codes.shape.front(), columns * 2)
+                          : requireQuantized(module, codes.shape.front(), columns));
       if (parts.back().type != parts.front().type)
         throw WeightStoreError(module + " is in another format than the table's first module");
     }

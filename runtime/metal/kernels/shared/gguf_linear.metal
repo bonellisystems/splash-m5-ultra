@@ -81,106 +81,11 @@ inline void gguf_store_gate_up(thread Acc &gate, thread Acc &up, uint splits, ui
 // gguf_prefill_sums hands store(row, column, sum) each sum of the simdgroups' rows, padding rows past `rows` in a
 // simdgroup that owns some among them, the row from the tile's first and the column from output_origin's tile's
 // first of the segment; gguf_prefill_tile stores them into bf16 rows through the GGUF epilogue.
-// Direct bfloat16 staging for FmtBF16 / FmtBF1664: avoids half-precision truncation and float conversion
-// when staging 16-bit bfloat weights into threadgroup memory for prefill matmul2d.
-template <class F, ushort RowsPerSG, ushort Simdgroups, ushort TileN, ushort KS, class Store>
-inline void gguf_prefill_bf16_sums_range(device bfloat *input, device uchar *w0, device uchar *meta,
-                                         uint input_size, uint output_origin, uint rows,
-                                         threadgroup half *raw_stage, uint simd_lane, uint simd_group,
-                                         uint step_begin, uint step_end, Store store) {
-  constexpr ushort GPS = KS / 32, Items = TileN * GPS, Threads = Simdgroups * 32,
-                   IPT = (Items + Threads - 1) / Threads;
-  const bool owns_rows = simd_group * RowsPerSG < rows;
-  device bfloat *rows_input = input + ulong(simd_group) * RowsPerSG * input_size;
-  threadgroup bfloat *stage = reinterpret_cast<threadgroup bfloat *>(raw_stage);
-  auto a = tensor(rows_input, dextents<int, 2>{int(input_size), RowsPerSG}, array<int, 2>{1, int(input_size)});
-  constexpr auto descriptor = matmul2d_descriptor(RowsPerSG, TileN, KS, false, true, false,
-                                                  matmul2d_descriptor::mode::multiply_accumulate);
-  matmul2d<descriptor, execution_simdgroups<1>> operation;
-  tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> bt0(stage, dextents<int, 2>{KS, TileN}, array<int, 2>{1, KS});
-  tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> bt1(stage + KS * TileN, dextents<int, 2>{KS, TileN}, array<int, 2>{1, KS});
-  auto a0 = a.template slice<KS, RowsPerSG>(0, 0);
-  auto b0 = bt0.slice<KS, TileN>(0, 0), b1 = bt1.slice<KS, TileN>(0, 0);
-  auto acc = operation.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
-  gguf_zero(acc);
-  const uint thread_index = simd_group * 32 + simd_lane;
-  const uint groups = input_size / 32, units = groups / F::MetaGroups;
-  const uint plane_tile = output_origin / QUANT_TILE_ROWS, plane_row = output_origin % QUANT_TILE_ROWS;
-  device uchar *tw0 = w0 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P0;
-  device uchar *tmeta = meta + (ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row) * F::MetaBytes;
-  typename F::Payload packed[IPT];
-  typename F::Meta hdr[IPT];
-#pragma unroll
-  for (ushort it = 0; it < IPT; ++it) {
-    const uint item = thread_index + it * Threads;
-    const bool live = item < Items;
-    const uint col = live ? item % TileN : 0, gi = live ? item / TileN : 0;
-    const ulong g = ulong(step_begin) * GPS + gi;
-    if (live && step_begin < step_end) packed[it] = F::load(tw0 + (g * QUANT_TILE_ROWS + col) * F::P0, nullptr);
-    hdr[it] = F::loadMeta(tmeta + (ulong(g / F::MetaGroups) * QUANT_TILE_ROWS + col) * F::MetaBytes);
-  }
-  const auto stage_bf16 = [](typename F::Payload w, float scale, threadgroup bfloat *dst) __attribute__((always_inline)) {
-    if (scale == 1.0f) {
-      *((threadgroup uint2 *)(dst + 0))  = w.a.xy; *((threadgroup uint2 *)(dst + 16)) = w.a.zw;
-      *((threadgroup uint2 *)(dst + 4))  = w.b.xy; *((threadgroup uint2 *)(dst + 20)) = w.b.zw;
-      *((threadgroup uint2 *)(dst + 8))  = w.c.xy; *((threadgroup uint2 *)(dst + 24)) = w.c.zw;
-      *((threadgroup uint2 *)(dst + 12)) = w.d.xy; *((threadgroup uint2 *)(dst + 28)) = w.d.zw;
-    } else {
-      const auto put = [&](uint4 v, ushort off) __attribute__((always_inline)) {
-        *((threadgroup bfloat4 *)(dst + off))      = bfloat4(float4(as_type<bfloat4>(v.xy)) * scale);
-        *((threadgroup bfloat4 *)(dst + 16 + off)) = bfloat4(float4(as_type<bfloat4>(v.zw)) * scale);
-      };
-      put(w.a, 0); put(w.b, 4); put(w.c, 8); put(w.d, 12);
-    }
-  };
-  for (uint step = step_begin; step < step_end; ++step) {
-    const uint buffer = (step - step_begin) & 1u;
-    threadgroup bfloat *buf = stage + buffer * (KS * TileN);
-#pragma unroll
-    for (ushort it = 0; it < IPT; ++it) {
-      const uint item = thread_index + it * Threads;
-      if (item >= Items) break;
-      const uint col = item % TileN, gi = item / TileN;
-      stage_bf16(packed[it], hdr[it], buf + col * KS + gi * 32);
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (step + 1 < step_end) {
-#pragma unroll
-      for (ushort it = 0; it < IPT; ++it) {
-        const uint item = thread_index + it * Threads;
-        if (item >= Items) break;
-        const uint col = item % TileN, gi = item / TileN;
-        const ulong g = ulong(step + 1) * GPS + gi;
-        packed[it] = F::load(tw0 + (g * QUANT_TILE_ROWS + col) * F::P0, nullptr);
-        const uint unit = uint(g / F::MetaGroups);
-        if (unit != (step * GPS + gi) / F::MetaGroups)
-          hdr[it] = F::loadMeta(tmeta + (ulong(unit) * QUANT_TILE_ROWS + col) * F::MetaBytes);
-      }
-    }
-    if (owns_rows) {
-      auto a_slice = a.template slice<KS, RowsPerSG>(step * KS, 0);
-      if (buffer) operation.run(a_slice, b1, acc); else operation.run(a_slice, b0, acc);
-    }
-  }
-  if (!owns_rows) return;
-#pragma unroll
-  for (ushort i = 0; i < acc.get_capacity(); ++i) {
-    if (!acc.is_valid_element(i)) continue;
-    auto index = acc.get_multidimensional_index(i);
-    store(simd_group * RowsPerSG + index[1], output_origin + index[0], acc[i]);
-  }
-}
-
 template <class F, ushort RowsPerSG, ushort Simdgroups, ushort TileN, ushort KS, class Store>
 inline void gguf_prefill_sums_range(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta,
                                     uint input_size, uint output_origin, uint rows, threadgroup half *stage,
                                     threadgroup half2 *tl, uint simd_lane, uint simd_group,
                                     uint step_begin, uint step_end, Store store) {
-  if constexpr (is_same<F, FmtBF16>::value || is_same<F, FmtBF1664>::value) {
-    gguf_prefill_bf16_sums_range<F, RowsPerSG, Simdgroups, TileN, KS>(
-        input, w0, meta, input_size, output_origin, rows, stage, simd_lane, simd_group, step_begin, step_end, store);
-    return;
-  }
   const bool owns_rows = simd_group * RowsPerSG < rows;   // uniform per simdgroup
   device bfloat *rows_input = input + ulong(simd_group) * RowsPerSG * input_size;
   auto acc = staged_accumulator<RowsPerSG, TileN, KS>(rows_input, input_size, stage);
@@ -450,12 +355,63 @@ QUANT_FORMATS(GGUF_PREFILL_FORMAT)
 #undef GGUF_PREFILL_FORMAT
 #undef GGUF_PREFILL_SPLIT
 
-// Fused BF16 hyper.up (rank -> 4 * hidden) + hyper_connection_mix (RowsPerSG=16, 4 SGs = 64 rows/TG).
+// Zero-stage direct-device bfloat x bfloat NAX fused hyper.up + hyper_connection_mix for BF16/BF1664:
+// 128x64 tile (8 SGs = 4 row-quarters x 2 col-halves, each SG 32x32x32), ZERO TGEM, ZERO barriers.
 #define GGUF_PREFILL_BF16_HMIX(F, f)                                                                               \
   kernel void gguf_prefill_##f##_hmix(GGUF_PREFILL_BUFFERS, device const bfloat *aux [[buffer(5)]],                \
                                       constant GgufPrefillParams &p [[buffer(6)]], GGUF_PREFILL_THREAD) {          \
+    (void)w1; (void)meta; (void)simd_lane;                                                                         \
+    const uint first = group.x * 128u, rows = p.rows > first ? p.rows - first : 0u;                                \
+    const uint row_q = simd_group >> 1u, col_h = simd_group & 1u;                                                  \
+    if (row_q * 32u >= rows) return;                                                                               \
+    const uint row0 = first + row_q * 32u;                                                                         \
+    const uint hidden = p.out_stride, stream_width = 4u * hidden;                                                  \
+    const uint d_origin = group.y * GGUF_TILE_COLUMNS;                                                             \
+    const uint groups = p.input_size / 32u;                                                                        \
+    auto mA = tensor(input + ulong(row0) * p.input_size, dextents<int, 2>{int(p.input_size), 32},                  \
+                     array<int, 2>{1, int(p.input_size)});                                                         \
+    constexpr auto desc = matmul2d_descriptor(32, 32, 32, false, true, false,                                      \
+                                              matmul2d_descriptor::mode::multiply_accumulate);                     \
+    matmul2d<desc, execution_simdgroup> op;                                                                        \
+    auto a0 = mA.slice<32, 32>(0, 0);                                                                              \
+    device bfloat *w_base = reinterpret_cast<device bfloat *>(w0);                                                 \
+    auto b0 = tensor(w_base, extents<int, 32, 32>(), array<int, 2>{1, 32});                                        \
+    auto acc = op.get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();                         \
+    float mix_sum[32];                                                                                             \
+    for (ushort i = 0; i < 32u; ++i) mix_sum[i] = 0.0f;                                                            \
+    for (uint s = 0u; s < 4u; ++s) {                                                                               \
+      for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;                                               \
+      const uint s_off = s * hidden;                                                                               \
+      const uint pt = (s_off + d_origin) / QUANT_TILE_ROWS;                                                        \
+      device bfloat *tw = w_base + (ulong(pt) * groups * QUANT_TILE_ROWS + col_h * 32u) * 32u;                     \
+      for (uint g = 0u; g < groups; ++g) {                                                                         \
+        auto as = mA.slice<32, 32>(int(g * 32u), 0);                                                               \
+        auto bs = tensor(tw + ulong(g) * QUANT_TILE_ROWS * 32u, extents<int, 32, 32>(), array<int, 2>{1, 32});     \
+        op.run(as, bs, acc);                                                                                       \
+      }                                                                                                            \
+      for (ushort i = 0; i < acc.get_capacity(); ++i) {                                                            \
+        if (!acc.is_valid_element(i)) continue;                                                                    \
+        const auto idx = acc.get_multidimensional_index(i);                                                        \
+        const uint m = row0 + uint(idx[1]);                                                                        \
+        if (m < p.rows) {                                                                                          \
+          const uint c = d_origin + col_h * 32u + uint(idx[0]);                                                    \
+          const float nrm = float(aux[ulong(m) * stream_width + s_off + c]);                                       \
+          const float v = mix_sum[i] + nrm * splash_sigmoid(float(bfloat(acc[i])));                                \
+          if (s == 3u) output[ulong(m) * hidden + c] = bfloat(v * 0.25f);                                          \
+          else mix_sum[i] = v;                                                                                     \
+        }                                                                                                          \
+      }                                                                                                            \
+    }                                                                                                              \
+  }
+GGUF_PREFILL_BF16_HMIX(FmtBF16, bf16)
+GGUF_PREFILL_BF16_HMIX(FmtBF1664, bf1664)
+#undef GGUF_PREFILL_BF16_HMIX
+
+// Fused hyper.up (rank -> 4 * hidden) + hyper_connection_mix (RowsPerSG=16, 4 SGs = 64 rows/TG) for MXFP8 prefill.
+#define GGUF_PREFILL_HMIX(F, f)                                                                                    \
+  kernel void gguf_prefill_##f##_hmix(GGUF_PREFILL_BUFFERS, device const bfloat *aux [[buffer(5)]],                \
+                                      constant GgufPrefillParams &p [[buffer(6)]], GGUF_PREFILL_THREAD) {          \
     GGUF_PREFILL_TABLES(F);                                                                                        \
-    (void)w1; (void)tl;                                                                                            \
     constexpr ushort kRowsSG = 16;                                                                                 \
     constexpr ushort kTileRows = kRowsSG * GGUF_PREFILL_SIMDGROUPS;                                                \
     const uint first = group.x * kTileRows, rows = p.rows > first ? p.rows - first : 0;                            \
@@ -467,9 +423,9 @@ QUANT_FORMATS(GGUF_PREFILL_FORMAT)
     for (uint s = 0; s < 4u; ++s) {                                                                                \
       uint k = 0;                                                                                                  \
       const uint s_off = s * hidden;                                                                               \
-      gguf_prefill_bf16_sums_range<F, kRowsSG, GGUF_PREFILL_SIMDGROUPS, GGUF_TILE_COLUMNS, GGUF_PREFILL_STEP>(     \
-          input + ulong(first) * p.input_size, w0, meta, p.input_size, s_off + d_origin, rows, stage, simd_lane,   \
-          simd_group, 0u, steps, [&](uint row, uint col_s, float v) __attribute__((always_inline)) {               \
+      gguf_prefill_sums_range<F, kRowsSG, GGUF_PREFILL_SIMDGROUPS, GGUF_TILE_COLUMNS, GGUF_PREFILL_STEP>(          \
+          input + ulong(first) * p.input_size, w0, w1, meta, p.input_size, s_off + d_origin, rows, stage, tl,      \
+          simd_lane, simd_group, 0u, steps, [&](uint row, uint col_s, float v) __attribute__((always_inline)) {    \
             const uint m = first + row;                                                                            \
             if (m < p.rows) {                                                                                      \
               const float nrm = float(aux[ulong(m) * stream_width + col_s]);                                       \
@@ -485,9 +441,123 @@ QUANT_FORMATS(GGUF_PREFILL_FORMAT)
       if (s < 3u) threadgroup_barrier(mem_flags::mem_threadgroup);                                                 \
     }                                                                                                              \
   }
-GGUF_PREFILL_BF16_HMIX(FmtBF16, bf16)
-GGUF_PREFILL_BF16_HMIX(FmtBF1664, bf1664)
-#undef GGUF_PREFILL_BF16_HMIX
+GGUF_PREFILL_HMIX(FmtMXFP8, mxfp8)
+#undef GGUF_PREFILL_HMIX
+
+// Zero-stage direct-device bfloat x bfloat NAX plain prefill kernels for BF16/BF1664 on Apple10 Ultra:
+// plane0 stores [N/64][G][64][32] raw bfloat in linear element order with g = 1, so NAX consumes
+// weights directly from device memory with zero threadgroup staging and zero K-loop barriers.
+// - m128_zs: 4 SGs cooperative matmul2d(128, 64, 32) (~124.7 TFLOPS on wide projections like qkv|z).
+// - m64_zs:  4 SGs independent 2x2 matmul2d(32, 32, 32) (~115 TFLOPS on out, ~98 TFLOPS on hyper.low, zero split-K).
+#define GGUF_PREFILL_BF16_ZS(f)                                                                                    \
+  kernel void gguf_prefill_m128_zs_##f##_a(device bfloat *input [[buffer(0)]], GGUF_SEGMENTS,                      \
+                                           device bfloat *output [[buffer(10)]],                                   \
+                                           constant GgufPrefillSegmentsParams &p [[buffer(11)]],                   \
+                                           GGUF_PREFILL_THREAD) {                                                  \
+    (void)simd_lane; (void)simd_group;                                                                             \
+    GGUF_SEGMENT_OF(group.y, p.cols, GGUF_TILE_COLUMNS);                                                           \
+    (void)w1; (void)meta;                                                                                          \
+    const uint first = group.x * 128u, rows = p.rows > first ? p.rows - first : 0u;                                \
+    if (rows == 0u) return;                                                                                        \
+    const uint groups = p.input_size / 32u;                                                                        \
+    auto mA = tensor(input + ulong(first) * p.input_size, dextents<int, 2>{int(p.input_size), 128},                \
+                     array<int, 2>{1, int(p.input_size)});                                                         \
+    device bfloat *tw = reinterpret_cast<device bfloat *>(w0) + ulong(local) * groups * QUANT_TILE_ROWS * 32u;     \
+    constexpr auto desc = matmul2d_descriptor(128, 64, 32, false, true, false,                                     \
+                                              matmul2d_descriptor::mode::multiply_accumulate);                     \
+    matmul2d<desc, execution_simdgroups<4>> op;                                                                    \
+    auto a0 = mA.slice<32, 128>(0, 0);                                                                             \
+    auto b0 = tensor(tw, extents<int, 32, 64>(), array<int, 2>{1, 32});                                            \
+    auto acc = op.get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();                         \
+    for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;                                                 \
+    for (uint g = 0u; g < groups; ++g) {                                                                           \
+      auto as = mA.slice<32, 128>(int(g * 32u), 0);                                                                \
+      auto bs = tensor(tw + ulong(g) * QUANT_TILE_ROWS * 32u, extents<int, 32, 64>(), array<int, 2>{1, 32});       \
+      op.run(as, bs, acc);                                                                                         \
+    }                                                                                                              \
+    const uint col0 = p.offset[s] + local * GGUF_TILE_COLUMNS;                                                     \
+    if (rows >= 128u) {                                                                                            \
+      auto mC = tensor(output + ulong(first) * p.out_stride + col0, dextents<int, 2>{64, 128},                     \
+                       array<int, 2>{1, int(p.out_stride)});                                                       \
+      auto c_bf = op.get_destination_cooperative_tensor<decltype(a0), decltype(b0), bfloat>();                     \
+      for (ushort i = 0; i < acc.get_capacity(); ++i) c_bf[i] = bfloat(acc[i]);                                    \
+      c_bf.store(mC);                                                                                              \
+    } else {                                                                                                       \
+      for (ushort i = 0; i < acc.get_capacity(); ++i) {                                                            \
+        if (!acc.is_valid_element(i)) continue;                                                                    \
+        const auto idx = acc.get_multidimensional_index(i);                                                        \
+        const uint r = uint(idx[1]);                                                                               \
+        if (r < rows) output[ulong(first + r) * p.out_stride + col0 + uint(idx[0])] = bfloat(acc[i]);              \
+      }                                                                                                            \
+    }                                                                                                              \
+  }                                                                                                                \
+  kernel void gguf_prefill_m64_zs_##f##_a(device bfloat *input [[buffer(0)]], GGUF_SEGMENTS,                       \
+                                          device bfloat *output [[buffer(10)]],                                    \
+                                          constant GgufPrefillSegmentsParams &p [[buffer(11)]],                    \
+                                          GGUF_PREFILL_THREAD) {                                                   \
+    (void)simd_lane;                                                                                               \
+    GGUF_SEGMENT_OF(group.y, p.cols, GGUF_TILE_COLUMNS);                                                           \
+    (void)w1; (void)meta;                                                                                          \
+    const uint first = group.x * 64u, rows = p.rows > first ? p.rows - first : 0u;                                 \
+    const uint row_h = simd_group >> 1u, col_h = simd_group & 1u;                                                  \
+    if (row_h * 32u >= rows) return;                                                                               \
+    const uint row0 = first + row_h * 32u;                                                                         \
+    const uint sg_rows = rows - row_h * 32u;                                                                       \
+    const uint groups = p.input_size / 32u;                                                                        \
+    auto mA = tensor(input + ulong(row0) * p.input_size, dextents<int, 2>{int(p.input_size), 32},                  \
+                     array<int, 2>{1, int(p.input_size)});                                                         \
+    device bfloat *tw = reinterpret_cast<device bfloat *>(w0) +                                                    \
+                        (ulong(local) * groups * QUANT_TILE_ROWS + col_h * 32u) * 32u;                             \
+    constexpr auto desc = matmul2d_descriptor(32, 32, 32, false, true, false,                                      \
+                                              matmul2d_descriptor::mode::multiply_accumulate);                     \
+    matmul2d<desc, execution_simdgroup> op;                                                                        \
+    auto a0 = mA.slice<32, 32>(0, 0);                                                                              \
+    auto b0 = tensor(tw, extents<int, 32, 32>(), array<int, 2>{1, 32});                                            \
+    auto acc = op.get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();                         \
+    for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;                                                 \
+    for (uint g = 0u; g < groups; ++g) {                                                                           \
+      auto as = mA.slice<32, 32>(int(g * 32u), 0);                                                                 \
+      auto bs = tensor(tw + ulong(g) * QUANT_TILE_ROWS * 32u, extents<int, 32, 32>(), array<int, 2>{1, 32});       \
+      op.run(as, bs, acc);                                                                                         \
+    }                                                                                                              \
+    const uint col0 = p.offset[s] + local * GGUF_TILE_COLUMNS + col_h * 32u;                                       \
+    if (sg_rows >= 32u) {                                                                                          \
+      auto mC = tensor(output + ulong(row0) * p.out_stride + col0, dextents<int, 2>{32, 32},                       \
+                       array<int, 2>{1, int(p.out_stride)});                                                       \
+      auto c_bf = op.get_destination_cooperative_tensor<decltype(a0), decltype(b0), bfloat>();                     \
+      for (ushort i = 0; i < acc.get_capacity(); ++i) c_bf[i] = bfloat(acc[i]);                                    \
+      c_bf.store(mC);                                                                                              \
+    } else {                                                                                                       \
+      for (ushort i = 0; i < acc.get_capacity(); ++i) {                                                            \
+        if (!acc.is_valid_element(i)) continue;                                                                    \
+        const auto idx = acc.get_multidimensional_index(i);                                                        \
+        const uint r = uint(idx[1]);                                                                               \
+        if (r < sg_rows) output[ulong(row0 + r) * p.out_stride + col0 + uint(idx[0])] = bfloat(acc[i]);            \
+      }                                                                                                            \
+    }                                                                                                              \
+  }
+GGUF_PREFILL_BF16_ZS(bf16)
+GGUF_PREFILL_BF16_ZS(bf1664)
+#undef GGUF_PREFILL_BF16_ZS
+
+// 8-simdgroup 256x64 plain prefill tile (2x weight reuse, 2x staging threads, same 16 KiB stage)
+// for wide BF16 / MXFP8 projections on M5 Ultra.
+#define GGUF_PREFILL_M256(F, f)                                                                                    \
+  kernel void gguf_prefill_m256_##f##_a(device bfloat *input [[buffer(0)]], GGUF_SEGMENTS,                         \
+                                        device bfloat *output [[buffer(10)]],                                      \
+                                        constant GgufPrefillSegmentsParams &p [[buffer(11)]],                      \
+                                        GGUF_PREFILL_THREAD) {                                                     \
+    threadgroup half2 tl[F::Kind == QuantCodebook ? kQuantPairTableEntries : 1];                                   \
+    quant_pair_table<F>(tl, simd_group * 32u + simd_lane, 256u);                                                   \
+    threadgroup half stage[kPrefillStages];                                                                        \
+    GGUF_SEGMENT_OF(group.y, p.cols, GGUF_TILE_COLUMNS);                                                           \
+    const uint first = group.x * 256u, rows = p.rows > first ? p.rows - first : 0;                                 \
+    gguf_prefill_tile<F, GGUF_PREFILL_SIMDGROUP_ROWS, 8u, GGUF_TILE_COLUMNS, GGUF_PREFILL_STEP>(                   \
+        input + ulong(first) * p.input_size, w0, w1, meta, output + ulong(first) * p.out_stride, p.input_size,     \
+        local * GGUF_TILE_COLUMNS, rows, stage, tl, simd_lane, simd_group, p.out_stride, p.offset[s]);             \
+  }
+GGUF_PREFILL_M256(FmtMXFP8, mxfp8)
+#undef GGUF_PREFILL_M256
 
 // The dense instances (ops::DenseLinear), of a vision image's quantized format, Q8_0: each sum through the dense
 // epilogue (kernels/common/dense_epilogue.h) with the output's bias, and LayerScale for the scaled residual (buffer

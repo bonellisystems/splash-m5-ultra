@@ -208,7 +208,7 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
       constant ulong *lane_ptrs [[buffer(11)]],                                \
       uint3 group [[threadgroup_position_in_grid]],                            \
       uint thread_index [[thread_index_in_threadgroup]]) {                     \
-    threadgroup uint places[SplashSparseStep<CacheElement>::Blocks];           \
+    threadgroup uint places[SplashSparseStep<CacheElement, SPLASH_ATTENTION_TILE_ROWS * Group>::Blocks];           \
     SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, true, false,        \
                       locations, location_pages, places)                       \
   }
