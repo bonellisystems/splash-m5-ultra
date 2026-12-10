@@ -556,6 +556,20 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
   // once, still cost up to 4.8% of a decode cycle (40-core M3 Max). A
   // streamed grouping puts the tiles of experts the slot table marks absent
   // last (MoeTileCount) and copies the table into expertSlots.
+  const uint64_t histScratchBytes = (uint64_t{16} * shape.routerWidth() + 1u) * sizeof(uint32_t);
+  if (!lanes && rows >= 256u && required.groupedInputBytes >= histScratchBytes) {
+    // 3-pass 16-TG parallel counting sort using groupedInput (dead between addRoutes and addGather).
+    graph.add(routingKernel("moe_group_routes_hist", shape, &CompiledMoeRouting::slicesSuffix),
+              {scratch.selectedExperts, scratch.groupedInput}, group, {16, 1, 1}, {shape.routerWidth(), 1, 1});
+    graph.add(routingKernel("moe_group_routes_scan", shape, &CompiledMoeRouting::slicesSuffix),
+              {scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount, weights.slotTable,
+               scratch.expertSlots},
+              group, {1, 1, 1}, {shape.routerWidth(), 1, 1});
+    graph.add(routingKernel("moe_group_routes_scatter", shape, &CompiledMoeRouting::slicesSuffix),
+              {scratch.selectedExperts, scratch.groupedInput, scratch.groupedRoutes, scratch.routeRows}, group,
+              {16, 1, 1}, {shape.routerWidth(), 1, 1});
+    return;
+  }
   std::vector<metal::MetalBuffer> grouping{scratch.selectedExperts, scratch.tileDescriptors, scratch.tileCount,
                                            scratch.groupedRoutes, scratch.routeRows, weights.slotTable,
                                            scratch.expertSlots};

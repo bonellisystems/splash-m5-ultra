@@ -411,6 +411,181 @@ MOE_GROUP_ROUTES_VERIFIED_ENTRY(moe_group_routes_verified_s0, SPLASH_MOE_EXPERT_
 #undef MOE_GROUP_ROUTES_ENTRY
 #undef MOE_GROUP_ROUTES_BODY
 
+// Multi-threadgroup (16-TG) parallel counting sort for unverified prefill batches
+// (rows >= 256). Uses a (16 * Slots + 1)-uint scratch slice in grouped_input, which
+// is dead between moe_route_select and moe_gather_rows:
+//   Pass 1 (hist,    16 TGs): per-TG expert histogram over routed slots only.
+//   Pass 2 (scan,     1 TG):  single-read/single-write register prefix sum + tiles + tile_count.
+//   Pass 3 (scatter, 16 TGs): parallel scatter of routed & shared routes with TG-local cursors.
+constant uint kMoeGroupParallelTGs = 16u;
+
+template <uint Slots, uint Shared>
+inline void moe_group_routes_hist_phase(
+    device const uint *selected, device uint *partial_hist,
+    constant MoeGroupParams &params, uint tg, uint thread_index,
+    threadgroup atomic_uint *counts) {
+  const uint routes_per_row = params.top_k + Shared;
+  const uint chunk_rows = (params.rows + kMoeGroupParallelTGs - 1u) / kMoeGroupParallelTGs;
+  const uint row_begin = min(tg * chunk_rows, params.rows);
+  const uint row_end = min(row_begin + chunk_rows, params.rows);
+  atomic_store_explicit(&counts[thread_index], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint chunk_routed = (row_end - row_begin) * params.top_k;
+  for (uint i = thread_index; i < chunk_routed; i += Slots) {
+    const uint row = row_begin + i / params.top_k;
+    const uint route = row * routes_per_row + (i % params.top_k);
+    atomic_fetch_add_explicit(&counts[selected[route]], 1u, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  partial_hist[tg * Slots + thread_index] =
+      atomic_load_explicit(&counts[thread_index], memory_order_relaxed);
+}
+
+template <uint Slots, uint Shared>
+inline void moe_group_routes_scan_phase(
+    device uint *partial_hist, device MoeTileDescriptor *tiles,
+    device MoeTileCount *tile_count, device const uint *slots,
+    device uint *expert_slots, constant MoeGroupParams &params,
+    uint thread_index, uint simd_lane, uint simd_group,
+    threadgroup uint4 *simd_totals) {
+  uint slot = 0;
+  if (params.streamed && thread_index < params.experts) {
+    slot = slots[thread_index];
+    expert_slots[thread_index] = slot;
+  }
+  const bool absent = (slot & MOE_SLOT_ABSENT) != 0;
+  uint off[kMoeGroupParallelTGs];
+  uint count = 0;
+#pragma unroll
+  for (uint g = 0; g < kMoeGroupParallelTGs; ++g) {
+    off[g] = count;
+    count += partial_hist[g * Slots + thread_index];
+  }
+  const uint expert_tiles = (count + params.tile_rows - 1) / params.tile_rows;
+  const uint4 own = absent ? uint4(0, expert_tiles, 0, count) : uint4(expert_tiles, 0, count, 0);
+  uint4 prefix = simd_prefix_exclusive_sum(own);
+  if (simd_lane == 31)
+    simd_totals[simd_group] = prefix + own;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint4 total = 0;
+  for (uint group = 0; group < Slots / 32; ++group) {
+    if (group < simd_group)
+      prefix += simd_totals[group];
+    total += simd_totals[group];
+  }
+  const uint shared_tiles = (params.rows + params.tile_rows - 1) / params.tile_rows;
+  const uint resident = total.x + Shared * shared_tiles;
+  const uint shared_first_row = total.z;
+  const uint tile_offset = absent ? resident + prefix.y : prefix.x;
+  const uint first_row = absent ? shared_first_row + Shared * params.rows + prefix.w : prefix.z;
+#pragma unroll
+  for (uint g = 0; g < kMoeGroupParallelTGs; ++g)
+    partial_hist[g * Slots + thread_index] = first_row + off[g];
+  for (uint tile = 0; tile < expert_tiles; ++tile) {
+    tiles[tile_offset + tile] = MoeTileDescriptor{
+        thread_index, min(params.tile_rows, count - tile * params.tile_rows),
+        first_row + tile * params.tile_rows};
+  }
+  for (uint tile = thread_index; tile < shared_tiles; tile += Slots) {
+    for (uint slice = 0; slice < Shared; ++slice) {
+      tiles[total.x + slice * shared_tiles + tile] = MoeTileDescriptor{
+          params.experts + slice,
+          min(params.tile_rows, params.rows - tile * params.tile_rows),
+          shared_first_row + slice * params.rows + tile * params.tile_rows};
+    }
+  }
+  if (thread_index == 0) {
+    const uint live = resident + total.y;
+    *tile_count = MoeTileCount{live, resident,
+                               {params.gate_up_columns, live, 1}, {params.down_columns, live, 1},
+                               {params.gate_up_columns, resident, 1}, {params.down_columns, resident, 1},
+                               {params.gate_up_columns, total.y, 1},
+                               {params.down_columns, total.y, 1}};
+    partial_hist[kMoeGroupParallelTGs * Slots] = shared_first_row;
+  }
+}
+
+template <uint Slots, uint Shared>
+inline void moe_group_routes_scatter_phase(
+    device const uint *selected, device const uint *partial_hist,
+    device uint *grouped_routes, device uint *route_rows,
+    constant MoeGroupParams &params, uint tg, uint thread_index,
+    threadgroup atomic_uint *cursors) {
+  const uint routes_per_row = params.top_k + Shared;
+  const uint chunk_rows = (params.rows + kMoeGroupParallelTGs - 1u) / kMoeGroupParallelTGs;
+  const uint row_begin = min(tg * chunk_rows, params.rows);
+  const uint row_end = min(row_begin + chunk_rows, params.rows);
+  atomic_store_explicit(&cursors[thread_index], partial_hist[tg * Slots + thread_index],
+                        memory_order_relaxed);
+  const uint shared_first_row = partial_hist[kMoeGroupParallelTGs * Slots];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint chunk_routed = (row_end - row_begin) * params.top_k;
+  for (uint i = thread_index; i < chunk_routed; i += Slots) {
+    const uint row = row_begin + i / params.top_k;
+    const uint route = row * routes_per_row + (i % params.top_k);
+    const uint expert = selected[route];
+    const uint dst = atomic_fetch_add_explicit(&cursors[expert], 1u, memory_order_relaxed);
+    grouped_routes[dst] = route;
+    route_rows[route] = dst;
+  }
+  if constexpr (Shared > 0) {
+    for (uint row = row_begin + thread_index; row < row_end; row += Slots) {
+      for (uint slice = 0; slice < Shared; ++slice) {
+        const uint route = row * routes_per_row + params.top_k + slice;
+        const uint grouped = shared_first_row + slice * params.rows + row;
+        grouped_routes[grouped] = route;
+        route_rows[route] = grouped;
+      }
+    }
+  }
+}
+
+#define MOE_GROUP_PARALLEL_ENTRIES(Suffix, Slots, Shared)                      \
+  kernel void moe_group_routes_hist##Suffix(                                   \
+      device const uint *selected [[buffer(0)]],                               \
+      device uint *partial_hist [[buffer(1)]],                                 \
+      constant MoeGroupParams &params [[buffer(2)]],                           \
+      uint tg [[threadgroup_position_in_grid]],                                \
+      uint thread_index [[thread_index_in_threadgroup]]) {                     \
+    threadgroup atomic_uint counts[Slots];                                     \
+    moe_group_routes_hist_phase<Slots, Shared>(selected, partial_hist, params, \
+                                               tg, thread_index, counts);      \
+  }                                                                            \
+  kernel void moe_group_routes_scan##Suffix(                                   \
+      device uint *partial_hist [[buffer(0)]],                                 \
+      device MoeTileDescriptor *tiles [[buffer(1)]],                           \
+      device MoeTileCount *tile_count [[buffer(2)]],                           \
+      device const uint *slots [[buffer(3)]],                                  \
+      device uint *expert_slots [[buffer(4)]],                                 \
+      constant MoeGroupParams &params [[buffer(5)]],                           \
+      uint thread_index [[thread_index_in_threadgroup]],                       \
+      uint simd_lane [[thread_index_in_simdgroup]],                            \
+      uint simd_group [[simdgroup_index_in_threadgroup]]) {                    \
+    threadgroup uint4 simd_totals[Slots / 32];                                 \
+    moe_group_routes_scan_phase<Slots, Shared>(                                \
+        partial_hist, tiles, tile_count, slots, expert_slots, params,          \
+        thread_index, simd_lane, simd_group, simd_totals);                     \
+  }                                                                            \
+  kernel void moe_group_routes_scatter##Suffix(                                \
+      device const uint *selected [[buffer(0)]],                               \
+      device const uint *partial_hist [[buffer(1)]],                           \
+      device uint *grouped_routes [[buffer(2)]],                               \
+      device uint *route_rows [[buffer(3)]],                                   \
+      constant MoeGroupParams &params [[buffer(4)]],                           \
+      uint tg [[threadgroup_position_in_grid]],                                \
+      uint thread_index [[thread_index_in_threadgroup]]) {                     \
+    threadgroup atomic_uint cursors[Slots];                                    \
+    moe_group_routes_scatter_phase<Slots, Shared>(                             \
+        selected, partial_hist, grouped_routes, route_rows, params, tg,        \
+        thread_index, cursors);                                                \
+  }
+
+MOE_GROUP_PARALLEL_ENTRIES(, SPLASH_MOE_EXPERT_SLOTS, 1)
+MOE_GROUP_PARALLEL_ENTRIES(_e512, SPLASH_MOE_WIDE_EXPERT_SLOTS, 1)
+MOE_GROUP_PARALLEL_ENTRIES(_s2, SPLASH_MOE_EXPERT_SLOTS, 2)
+MOE_GROUP_PARALLEL_ENTRIES(_s0, SPLASH_MOE_EXPERT_SLOTS, 0)
+#undef MOE_GROUP_PARALLEL_ENTRIES
+
 // Copies each grouped row's input so every expert tile is a dense matrix of
 // its live rows. Threadgroup (tile, part) copies the part's 256 columns of
 // the tile's rows, eight rows at once, each thread eight columns (16 bytes,

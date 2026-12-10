@@ -137,14 +137,15 @@ inline uint gdn_decode_path(device const SplashTreeRow *tree, uint row) {
 // threadgroup memory for the recurrence. A simdgroup's rows past the block's
 // write none of theirs, but the pending rows and the state's carried rows.
 template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim,
-          uint PackedWidth, uint Rows>
+          uint PackedWidth, uint Rows, bool WriteSideEffects = true>
 inline void gdn_decode_prologue(
     device const bfloat *packed, device const bfloat *conv_weights,
     GdnConvHistory history, uint pending_path, device bfloat *conv_state_out,
     GdnTape pending_tape, GdnTape step_tape, device const SplashTreeRow *tree,
     uint rows, device const float *a_scale, device const bfloat *dt_bias,
     threadgroup GdnDecodeShared<HeadDim, Rows> &shared, uint value_head, uint lane,
-    uint simd_group) {
+    uint simd_group, bool write_side_effects = true) {
+  const bool emit_side_effects = WriteSideEffects && write_side_effects;
   constexpr uint Taps = SPLASH_GDN_CONVOLUTION_TAPS;
   constexpr uint HeadsPerKey = ValueHeads / KeyHeads;
   constexpr uint KeyWidth = KeyHeads * HeadDim;
@@ -157,8 +158,8 @@ inline void gdn_decode_prologue(
   const uint key_head = value_head / HeadsPerKey;
   // The key head's q/k rows and conv carry are shared by HeadsPerKey value
   // heads; the first of them writes the shared copies.
-  const bool shared_writer = value_head % HeadsPerKey == 0;
-  const bool carrier = simd_group < Taps - 1;
+  const bool shared_writer = emit_side_effects && (value_head % HeadsPerKey == 0);
+  const bool carrier = emit_side_effects && (simd_group < Taps - 1);
   const uint q_channel = key_head * HeadDim + lane;
   const uint k_channel = KeyWidth + q_channel;
   const uint v_channel = 2 * KeyWidth + value_head * HeadDim + lane;
@@ -231,9 +232,11 @@ inline void gdn_decode_prologue(
         shared.queries[token * HeadDim + dim] = query;
         shared.keys[token * HeadDim + dim] = key;
         shared.values[dim * Rows + token] = v[g];
-        step_tape.inputs[token * ConvDim + v_channel + 32 * g] =
-            inputs[v_channel + 32 * g];
-        step_tape.kv[token * KvWidth + v_column + 32 * g] = v[g];
+        if (emit_side_effects) {
+          step_tape.inputs[token * ConvDim + v_channel + 32 * g] =
+              inputs[v_channel + 32 * g];
+          step_tape.kv[token * KvWidth + v_column + 32 * g] = v[g];
+        }
         if (shared_writer) {
           step_tape.inputs[token * ConvDim + q_channel + 32 * g] =
               inputs[q_channel + 32 * g];
@@ -244,9 +247,11 @@ inline void gdn_decode_prologue(
       }
     }
     if (lane == 0 && writes) {
-      const uint gate_index = token * ValueHeads + value_head;
-      step_tape.beta[gate_index] = gates.beta;
-      step_tape.decay[gate_index] = gates.decay;
+      if (emit_side_effects) {
+        const uint gate_index = token * ValueHeads + value_head;
+        step_tape.beta[gate_index] = gates.beta;
+        step_tape.decay[gate_index] = gates.decay;
+      }
       shared.beta[token] = gates.beta;
       shared.decay[token] = gates.decay;
       shared.paths[token] = path;
@@ -309,16 +314,23 @@ inline void gdn_fold_rows(thread float (&state)[RowsInFlight][4],
 // is loaded before these rows' state is stored. State is the stored element:
 // float, or bfloat, widened as it is loaded and rounded to nearest even as
 // it is stored; the arithmetic is fp32 with either.
-template <uint HeadDim, uint Rows, uint RowsInFlight, bool Tree, class State>
+template <uint HeadDim, uint Rows, uint RowsInFlight, bool Tree, class State, uint Slices = 1,
+          uint ValueHeads = 1>
 inline void gdn_decode_scan(device const State *state_in,
                             device State *state_out,
                             threadgroup GdnDecodeShared<HeadDim, Rows> &shared,
                             uint pending, uint rows, uint value_head,
-                            uint lane, uint simd_group) {
-  constexpr uint Batches = HeadDim / kDecodeSimdgroups;
-  static_assert(Batches % RowsInFlight == 0, "rows in flight tile the head");
+                            uint lane, uint simd_group,
+                            uint slice = 0, device bfloat *direct_hidden = nullptr,
+                            uint out_head = 0) {
+  constexpr uint RowsPerSlice = HeadDim / Slices;
+  constexpr uint Batches = RowsPerSlice / kDecodeSimdgroups;
+  static_assert(HeadDim % Slices == 0 && RowsPerSlice % kDecodeSimdgroups == 0 &&
+                    Batches % RowsInFlight == 0,
+                "rows in flight tile the slice");
+  const uint dv_base = Slices > 1 ? slice * RowsPerSlice : 0u;
   const auto base = [&](uint batch, uint r) {
-    const uint value_dim = (batch + r) * kDecodeSimdgroups + simd_group;
+    const uint value_dim = dv_base + (batch + r) * kDecodeSimdgroups + simd_group;
     return (ulong(value_head) * HeadDim + value_dim) * HeadDim + lane * 4;
   };
   threadgroup const float *transformed =
@@ -331,7 +343,7 @@ inline void gdn_decode_scan(device const State *state_in,
   for (uint batch = 0; batch < Batches; batch += RowsInFlight) {
     uint value_dim[RowsInFlight];
     for (uint r = 0; r < RowsInFlight; ++r)
-      value_dim[r] = (batch + r) * kDecodeSimdgroups + simd_group;
+      value_dim[r] = dv_base + (batch + r) * kDecodeSimdgroups + simd_group;
     gdn_fold_rows<HeadDim, Rows, RowsInFlight>(state, shared.pending, pending, value_dim, lane);
     float upcoming[RowsInFlight][4] = {};
     if (batch + RowsInFlight < Batches) {
@@ -410,8 +422,14 @@ inline void gdn_decode_scan(device const State *state_in,
         }
       }
       if (lane == 0) {
-        for (uint r = 0; r < RowsInFlight; ++r)
-          shared.rows[token * HeadDim + value_dim[r]] = bfloat(result[r]);
+        if constexpr (Slices > 1) {
+          const ulong row_base = (ulong(token) * ValueHeads + out_head) * HeadDim;
+          for (uint r = 0; r < RowsInFlight; ++r)
+            direct_hidden[row_base + value_dim[r]] = bfloat(result[r]);
+        } else {
+          for (uint r = 0; r < RowsInFlight; ++r)
+            shared.rows[token * HeadDim + value_dim[r]] = bfloat(result[r]);
+        }
       }
     }
     for (uint r = 0; r < RowsInFlight; ++r)
@@ -618,6 +636,131 @@ inline void gdn_decode_batch_phase(
   }
 }
 
+// Value-row split decode Pass 1 (Slices TGs per value head, filling 80+ GPU
+// cores at low lane counts) + Pass 2 (1 TG per value head gated RMSNorm +
+// optional Table16). Bit-identical to gdn_decode_batch_phase with zero extra
+// scratch buffers (Pass 1 writes unnormalized bfloat outputs into gdn_hidden;
+// Pass 2 normalizes & gates in-place).
+template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim,
+          uint PackedWidth, uint Rows, uint RowsInFlight, uint Slices, class State>
+inline void gdn_decode_split_batch_phase(
+    device const bfloat *packed, device const bfloat *conv_weights,
+    constant ulong *lane_ptrs, device uchar *tape, device const float *a_scale,
+    device const bfloat *dt_bias, device bfloat *gdn_hidden,
+    device const SplashTreeRow *tree, device const SplashLaneRows *lane_rows,
+    constant GDNDecodeBatchParams &params, uint2 group, uint lane,
+    uint simd_group, threadgroup GdnDecodeShared<HeadDim, Rows> &shared) {
+  constexpr uint ValueWidth = ValueHeads * HeadDim;
+  const uint value_head = group.x % ValueHeads;
+  const uint slice = group.x / ValueHeads;
+  const uint batch = group.y;
+  device const uchar *current = splash_lane_ptr<const uchar>(lane_ptrs, 0, batch);
+  device uchar *next = splash_lane_ptr<uchar>(lane_ptrs, 1, batch);
+  const uint first_row = lane_rows[batch].first;
+  const uint rows = lane_rows[batch].rows;
+  packed += ulong(first_row) * PackedWidth;
+  tree += first_row;
+  device const bfloat *conv_state_in =
+      reinterpret_cast<device const bfloat *>(
+          current + ulong(params.layer) * params.conv_layer_bytes);
+  device bfloat *conv_state_out = reinterpret_cast<device bfloat *>(
+      next + ulong(params.layer) * params.conv_layer_bytes);
+  device const State *state_in = reinterpret_cast<device const State *>(
+      current + params.convolution_state_bytes +
+      ulong(params.layer) * params.recurrent_layer_bytes);
+  device State *state_out = reinterpret_cast<device State *>(
+      next + params.convolution_state_bytes +
+      ulong(params.layer) * params.recurrent_layer_bytes);
+
+  const uint pending_path = params.pending_path[batch];
+  const uint pending = popcount(pending_path);
+  const GdnTape pending_tape =
+      gdn_tape<KeyHeads, ValueHeads, HeadDim, ConvDim>(tape, params.pending_tape[batch]);
+  const GdnTape step_tape =
+      gdn_tape<KeyHeads, ValueHeads, HeadDim, ConvDim>(tape, params.step_tape[batch]);
+  const GdnConvHistory history =
+      gdn_conv_history(conv_state_in, pending_tape.inputs, ConvDim, ConvDim, pending, pending_path);
+
+  device bfloat *lane_hidden = gdn_hidden + ulong(first_row) * ValueWidth;
+  const uint out_head =
+      gdn_output_head<KeyHeads, ValueHeads>(value_head, (params.flags & GDN_TILED_HEADS) != 0);
+  gdn_decode_prologue<KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows>(
+      packed, conv_weights, history, pending_path, conv_state_out, pending_tape, step_tape, tree,
+      rows, a_scale, dt_bias, shared, value_head, lane, simd_group, slice == 0u);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (gdn_decode_chain(shared, rows, lane)) {
+    gdn_decode_scan<HeadDim, Rows, RowsInFlight, false, State, Slices, ValueHeads>(
+        state_in, state_out, shared, pending, rows, value_head, lane, simd_group, slice,
+        lane_hidden, out_head);
+  } else {
+    gdn_decode_transform<HeadDim, Rows>(shared, rows, lane, simd_group);
+    gdn_decode_scan<HeadDim, Rows, RowsInFlight, true, State, Slices, ValueHeads>(
+        state_in, state_out, shared, pending, rows, value_head, lane, simd_group, slice,
+        lane_hidden, out_head);
+  }
+}
+
+template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim,
+          uint PackedWidth, class Table, class W>
+inline void gdn_decode_gate_batch_phase(
+    device const bfloat *packed, device const W *norm_weight,
+    device bfloat *gdn_hidden, device const SplashLaneRows *lane_rows,
+    constant GDNDecodeBatchParams &params, uint2 group, uint lane,
+    uint simd_group, threadgroup bfloat *row_buf,
+    device bfloat *table, device float *sums) {
+#pragma clang fp reassociate(off)
+  constexpr uint Groups = HeadDim / 32;
+  constexpr uint ValueWidth = ValueHeads * HeadDim;
+  constexpr uint ZOffset = ConvDim;
+  const uint value_head = group.x;
+  const uint batch = group.y;
+  const uint first_row = lane_rows[batch].first;
+  const uint rows = lane_rows[batch].rows;
+  const bool tiled = (params.flags & GDN_TILED_HEADS) != 0;
+  const bool sigmoid_gate = (params.flags & GDN_SIGMOID_GATE) != 0;
+  const uint out_head = gdn_output_head<KeyHeads, ValueHeads>(value_head, tiled);
+  packed += ulong(first_row) * PackedWidth;
+  device bfloat *lane_hidden = gdn_hidden + ulong(first_row) * ValueWidth;
+  for (uint token = simd_group; token < rows; token += kDecodeSimdgroups) {
+    const ulong hidden_base = (ulong(token) * ValueHeads + out_head) * HeadDim;
+    bfloat gate[Groups];
+    W weight[Groups];
+    float value[Groups];
+    for (uint g = 0; g < Groups; ++g) {
+      const uint dim = 32 * g + lane;
+      gate[g] = packed[token * PackedWidth + ZOffset + value_head * HeadDim + dim];
+      weight[g] = norm_weight[dim];
+      value[g] = float(lane_hidden[hidden_base + dim]);
+    }
+    float total = 0.0f;
+    for (uint g = 0; g < Groups; ++g)
+      total += simd_sum(value[g] * value[g]);
+    const float inverse = rsqrt(total / HeadDim + kRmsEpsilon);
+    for (uint g = 0; g < Groups; ++g) {
+      const uint dim = 32 * g + lane;
+      const bfloat normalized = bfloat((value[g] * inverse) * float(weight[g]));
+      const float z = float(gate[g]);
+      const bfloat gated = bfloat((float(normalized) * (sigmoid_gate ? 1.0f : z)) /
+                                  (1.0f + fast::exp2(-1.44269504089f * z)));
+      lane_hidden[hidden_base + dim] = gated;
+      if (table)
+        row_buf[simd_group * HeadDim + dim] = gated;
+    }
+    if (table) {
+      simdgroup_barrier(mem_flags::mem_threadgroup);
+      const uint row = first_row + token;
+      const uint tile = row / gguf_sg::kRows;
+      for (uint g = 0; g < HeadDim / 64; ++g) {
+        const uint column = out_head * HeadDim + g * 64 + 2 * lane;
+        const uint local = simd_group * HeadDim + g * 64 + 2 * lane;
+        Table::write(table + ulong(tile) * ValueWidth * gguf_sg::kRows,
+                     sums + ulong(tile) * Table::sums_per_tile(ValueWidth), ValueWidth,
+                     column / 64, row % gguf_sg::kRows, lane, row_buf[local], row_buf[local + 1]);
+      }
+    }
+  }
+}
+
 // A lane's state after the first `rows` rows of the path it accepted of its
 // step (`retained_rows`, the row mask its acceptance wrote, metal/abi/
 // VerifyTree.h), the one its next step folds when the lane retained exactly
@@ -774,6 +917,55 @@ GDN_DECODE_TABLE_ENTRY(verify_gdn_fused_table16_vh64_f32, 16, 64, 128, 12288, 20
 // GGUFs and its MLX images (model/SafetensorsImage.hpp float32Norms).
 GDN_DECODE_ENTRY(verify_gdn_fused_p16512_f32, 16, 48, 128, 10240, 16512, float)
 GDN_DECODE_TABLE_ENTRY(verify_gdn_fused_table16_p16512_f32, 16, 48, 128, 10240, 16512, gguf_sg::Table16, float)
+
+// Value-row 4-way split decode + gated norm entries for 32-head GDN (Qwen4-35B-A3B).
+#define GDN_SPLIT4_KERNEL(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, State) \
+  kernel void Name( \
+      device const bfloat *packed [[buffer(0)]], \
+      device const bfloat *conv_weights [[buffer(1)]], \
+      device uchar *tape [[buffer(2)]], device const float *a_scale [[buffer(3)]], \
+      device const bfloat *dt_bias [[buffer(4)]], device bfloat *gdn_hidden [[buffer(5)]], \
+      device const SplashTreeRow *tree [[buffer(6)]], \
+      device const SplashLaneRows *lane_rows [[buffer(7)]], \
+      constant GDNDecodeBatchParams &params [[buffer(8)]], \
+      constant ulong *lane_ptrs [[buffer(9)]], GDN_DECODE_THREADS) { \
+    threadgroup GdnDecodeShared<HeadDim, Rows> shared; \
+    gdn_decode_split_batch_phase<KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Rows, 4, 4, State>( \
+        packed, conv_weights, lane_ptrs, tape, a_scale, dt_bias, gdn_hidden, tree, lane_rows, \
+        params, group, lane, simd_group, shared); \
+  }
+GDN_SPLIT4_KERNEL(verify_gdn_split4_vh32, 16, 32, 128, 8192, 12544, SPLASH_GDN_NARROW_ROWS, float)
+GDN_SPLIT4_KERNEL(verify_gdn_split4_vh32_bf16_state, 16, 32, 128, 8192, 12544, SPLASH_GDN_NARROW_ROWS, bfloat)
+GDN_SPLIT4_KERNEL(verify_gdn_split4_vh32_r16, 16, 32, 128, 8192, 12544, SPLASH_TARGET_VERIFY_ROWS, float)
+GDN_SPLIT4_KERNEL(verify_gdn_split4_vh32_bf16_state_r16, 16, 32, 128, 8192, 12544, SPLASH_TARGET_VERIFY_ROWS, bfloat)
+#undef GDN_SPLIT4_KERNEL
+
+#define GDN_GATE_KERNEL(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, W) \
+  kernel void Name( \
+      device const bfloat *packed [[buffer(0)]], device const W *gdn_norm_weight [[buffer(1)]], \
+      device bfloat *gdn_hidden [[buffer(2)]], device const SplashLaneRows *lane_rows [[buffer(3)]], \
+      constant GDNDecodeBatchParams &params [[buffer(4)]], GDN_DECODE_THREADS) { \
+    gdn_decode_gate_batch_phase<KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, gguf_sg::Table16, W>( \
+        packed, gdn_norm_weight, gdn_hidden, lane_rows, params, group, lane, simd_group, \
+        nullptr, nullptr, nullptr); \
+  }
+#define GDN_GATE_TABLE_KERNEL(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Layout, W) \
+  kernel void Name( \
+      device const bfloat *packed [[buffer(0)]], device const W *gdn_norm_weight [[buffer(1)]], \
+      device bfloat *gdn_hidden [[buffer(2)]], device const SplashLaneRows *lane_rows [[buffer(3)]], \
+      device bfloat *table [[buffer(4)]], device float *sums [[buffer(5)]], \
+      constant GDNDecodeBatchParams &params [[buffer(6)]], GDN_DECODE_THREADS) { \
+    threadgroup bfloat row_buf[kDecodeSimdgroups * HeadDim]; \
+    gdn_decode_gate_batch_phase<KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, Layout, W>( \
+        packed, gdn_norm_weight, gdn_hidden, lane_rows, params, group, lane, simd_group, \
+        row_buf, table, sums); \
+  }
+GDN_GATE_KERNEL(verify_gdn_gate_vh32, 16, 32, 128, 8192, 12544, bfloat)
+GDN_GATE_KERNEL(verify_gdn_gate_vh32_f32, 16, 32, 128, 8192, 12544, float)
+GDN_GATE_TABLE_KERNEL(verify_gdn_gate_table16_vh32, 16, 32, 128, 8192, 12544, gguf_sg::Table16, bfloat)
+GDN_GATE_TABLE_KERNEL(verify_gdn_gate_table16_vh32_f32, 16, 32, 128, 8192, 12544, gguf_sg::Table16, float)
+#undef GDN_GATE_TABLE_KERNEL
+#undef GDN_GATE_KERNEL
 
 // The fold of a step's rows alone (GDN::addFold), over an fp32 state and, as
 // Name_bf16_state, a bf16 one. It reads no packed rows, so shapes of one head

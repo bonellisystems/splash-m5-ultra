@@ -446,31 +446,27 @@ inline void gdn_fla_stage3_gated_phase(
 
     const uint out_head = gdn_output_head<KeyHeads, ValueHeads>(vh, tiled);
     threadgroup bfloat *O_bf = M_h;
-    for (uint half_c = 0; half_c < 2u; ++half_c) {
-      const uint t_lo = half_c * 32u;
-      threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 #pragma unroll
-      for (ushort i = 0; i < acc_o.get_capacity(); ++i) {
-        if (!acc_o.is_valid_element(i)) continue;
-        auto idx = acc_o.get_multidimensional_index(i);
-        const uint t = idx[1], d = idx[0];
-        if (t >= t_lo && t < t_lo + 32u) O_bf[(t - t_lo) * D + d] = bfloat(acc_o[i]);
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      for (uint rt = sg; rt < 32u; rt += 4u) {
-        const uint token = start + t_lo + rt;
-        const float4 val = float4(*reinterpret_cast<threadgroup const bfloat4 *>(O_bf + rt * D + d4));
-        const float ss = simd_sum(val.x * val.x + val.y * val.y + val.z * val.z + val.w * val.w);
-        const float inv = rsqrt(ss / float(D) + kRmsEpsilon);
-        const bfloat4 norm_bf = bfloat4(val * inv * nw);
-        const float4 z = float4(*reinterpret_cast<device const bfloat4 *>(
-            packed + ulong(token) * PackedWidth + ConvDim + vh * D + d4));
-        const float4 g = sigmoid_gate
-                             ? float4(splash_sigmoid(z.x), splash_sigmoid(z.y), splash_sigmoid(z.z), splash_sigmoid(z.w))
-                             : float4(splash_silu(z.x), splash_silu(z.y), splash_silu(z.z), splash_silu(z.w));
-        const ulong hbase = (ulong(token) * ValueHeads + out_head) * D + d4;
-        *reinterpret_cast<device bfloat4 *>(hidden + hbase) = bfloat4(float4(norm_bf) * g);
-      }
+    for (ushort i = 0; i < acc_o.get_capacity(); ++i) {
+      if (!acc_o.is_valid_element(i)) continue;
+      auto idx = acc_o.get_multidimensional_index(i);
+      O_bf[idx[1] * D + idx[0]] = bfloat(acc_o[i]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint rt = sg; rt < C; rt += 4u) {
+      const uint token = start + rt;
+      const float4 val = float4(*reinterpret_cast<threadgroup const bfloat4 *>(O_bf + rt * D + d4));
+      const float ss = simd_sum(val.x * val.x + val.y * val.y + val.z * val.z + val.w * val.w);
+      const float inv = rsqrt(ss / float(D) + kRmsEpsilon);
+      const bfloat4 norm_bf = bfloat4(val * inv * nw);
+      const float4 z = float4(*reinterpret_cast<device const bfloat4 *>(
+          packed + ulong(token) * PackedWidth + ConvDim + vh * D + d4));
+      const float4 g = sigmoid_gate
+                           ? float4(splash_sigmoid(z.x), splash_sigmoid(z.y), splash_sigmoid(z.z), splash_sigmoid(z.w))
+                           : float4(splash_silu(z.x), splash_silu(z.y), splash_silu(z.z), splash_silu(z.w));
+      const ulong hbase = (ulong(token) * ValueHeads + out_head) * D + d4;
+      *reinterpret_cast<device bfloat4 *>(hidden + hbase) = bfloat4(float4(norm_bf) * g);
     }
   }
 }
@@ -739,9 +735,12 @@ GDN_FLA_STAGE2_ENTRY(prefill_gdn_fla_stage2_vh64, 16, 64, 128)
       uint tid [[thread_index_in_threadgroup]],                                \
       uint lane [[thread_index_in_simdgroup]],                                 \
       uint sg [[simdgroup_index_in_threadgroup]]) {                            \
-    threadgroup bfloat M_h[SPLASH_GDN_FLA_CHUNK * SPLASH_GDN_FLA_CHUNK];       \
-    threadgroup float D_raw[SPLASH_GDN_FLA_CHUNK],                             \
-        Gamma[SPLASH_GDN_FLA_CHUNK];                                           \
+    threadgroup uint scratch_u[SPLASH_GDN_FLA_CHUNK * HeadDim / 2u];           \
+    threadgroup bfloat *M_h = reinterpret_cast<threadgroup bfloat *>(scratch_u);\
+    threadgroup float *D_raw =                                                 \
+        reinterpret_cast<threadgroup float *>(scratch_u + 2048u);              \
+    threadgroup float *Gamma =                                                 \
+        reinterpret_cast<threadgroup float *>(scratch_u + 2112u);              \
     gdn_fla_stage3_gated_phase<KeyHeads, ValueHeads, HeadDim, ConvDim,         \
                                PackedWidth, W>(                                \
         q, k, U_tilde, S_chunks, decay, Gamma_in, packed, norm_weight, hidden, \

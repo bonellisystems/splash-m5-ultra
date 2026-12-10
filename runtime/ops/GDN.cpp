@@ -367,11 +367,30 @@ PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffer
         throw std::invalid_argument("invalid GDN decode tape");
     requireBytes(buffers.tape, std::max(params.pending_tape[lane], params.step_tape[lane]) + tapeBytes, "GDN tape");
   }
-  metal::BufferList bindings{buffers.packed, buffers.convolutionWeights};
   const bool prepare = input != LinearInput::Plain;
   if (prepare)
     requireTableScratch(buffers.linearScratch, input, shape.valueHeads * shape.headDimension, rows);
   requireStates(shape, state, layer, lanes, buffers.currentStates, buffers.nextStates);
+  if (kernel.suffix == "_vh32" && lanes <= 2u) {
+    // 4-way value-row split (128-256 TGs across 80 cores) + bit-identical gated norm pass.
+    const std::string splitName = stateKernel("verify_gdn_split4_vh32", state.format) +
+                                  (most > SPLASH_GDN_NARROW_ROWS ? "_r16" : "");
+    graph.add(splitName,
+              {buffers.packed, buffers.convolutionWeights, buffers.tape, buffers.decayWeights, buffers.timeBias,
+               buffers.hidden, buffers.tree, buffers.laneRows},
+              params, {uint64_t{shape.valueHeads} * 4u, lanes, 1});
+    graph.addresses(laneTable(buffers.currentStates, buffers.nextStates), true);
+    metal::BufferList gateBindings{buffers.packed, buffers.mixerNorm.buffer, buffers.hidden, buffers.laneRows};
+    if (prepare)
+      gateBindings.insert(gateBindings.end(), {buffers.linearScratch.input, buffers.linearScratch.sums});
+    const std::string gateName =
+        normKernel(std::string("verify_gdn_gate") + tableSuffix(input) + "_vh32", buffers.mixerNorm,
+                   shape.headDimension);
+    graph.add(gateName, std::move(gateBindings), params, {shape.valueHeads, lanes, 1});
+    if (!prepare) return {};
+    return {buffers.hidden, input};
+  }
+  metal::BufferList bindings{buffers.packed, buffers.convolutionWeights};
   bindings.insert(bindings.end(), {buffers.tape, buffers.decayWeights, buffers.timeBias, buffers.mixerNorm.buffer,
                                    buffers.hidden, buffers.tree, buffers.laneRows});
   if (prepare)
