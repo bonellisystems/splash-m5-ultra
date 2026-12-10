@@ -211,7 +211,7 @@ inline void wide_run(device const bfloat *input, Planes planes, device const bfl
       for (ushort e = 0; e < s1.get_capacity(); ++e) s1[e] = 0.0f;
     }
     const bool run1 = (RowsPerSG == 32) && (sg_row0 + kMatrixFragmentRows < live);
-    for (uint g = 0u; g < groups; ++g) {
+    const auto run_group = [&](uint g) __attribute__((always_inline)) {
       auto b = tensor(tw + ulong(g) * QUANT_TILE_ROWS * 32u, extents<int, 32, GGUF_COLUMN_COLUMNS>(),
                       array<int, 2>{1, 32});
       auto as0 = a_step32(g * 32u, 0);
@@ -222,7 +222,13 @@ inline void wide_run(device const bfloat *input, Planes planes, device const bfl
           op32.run(as1, b, s1);
         }
       }
+    };
+    uint g = 0u;
+    for (; g + 1u < groups; g += 2u) {
+      run_group(g);
+      run_group(g + 1u);
     }
+    if (g < groups) run_group(g);
     const auto store_bf = [&](ushort fi, thread auto &sums) __attribute__((always_inline)) {
       const uint base_r = sg_row0 + uint(fi) * kMatrixFragmentRows;
       if (base_r >= live) return;
@@ -301,22 +307,33 @@ inline void wide_run(device const bfloat *input, Planes planes, device const bfl
     }
   };
   if constexpr (NumSGs == 4) {
+    typename F::Chunk q0{}, q1{};
+    typename F::Meta m0{}, m1{};
+    if (steps > 0u) {
+      q0 = F::loadChunk(c0, c1, chunk);
+      m0 = F::loadMeta(cm);
+      q1 = F::loadChunk(c0 + ulong(QUANT_TILE_ROWS) * F::P0, c1 + ulong(QUANT_TILE_ROWS) * F::P1, chunk);
+      if constexpr (F::MetaGroups > 1u) m1 = m0;
+      else m1 = F::loadMeta(cm + ulong(QUANT_TILE_ROWS) * F::MetaBytes);
+    }
     for (uint st = 0u; st < steps; ++st) {
       const uint buf = st & 1u;
       threadgroup WType *dst_base = stage_ptr + buf * kStageElems + col * GGUF_PREFILL_STEP;
-      const uint g0 = st * 2u;
-      typename F::Meta m0 = F::loadMeta(cm + ulong(g0 / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes);
-      typename F::Chunk q0 =
-          F::loadChunk(c0 + ulong(g0) * QUANT_TILE_ROWS * F::P0, c1 + ulong(g0) * QUANT_TILE_ROWS * F::P1, chunk);
+      const uint g0 = st * 2u, g1 = g0 + 1u;
       stage_chunk(dst_base, g0, q0, m0);
-      const uint g1 = g0 + 1u;
-      typename F::Meta m1 = (g1 / F::MetaGroups == g0 / F::MetaGroups)
-                                ? m0
-                                : F::loadMeta(cm + ulong(g1 / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes);
-      typename F::Chunk q1 =
-          F::loadChunk(c0 + ulong(g1) * QUANT_TILE_ROWS * F::P0, c1 + ulong(g1) * QUANT_TILE_ROWS * F::P1, chunk);
       stage_chunk(dst_base + 32u, g1, q1, m1);
       threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (st + 1u < steps) {
+        const uint ng0 = (st + 1u) * 2u, ng1 = ng0 + 1u;
+        q0 = F::loadChunk(c0 + ulong(ng0) * QUANT_TILE_ROWS * F::P0, c1 + ulong(ng0) * QUANT_TILE_ROWS * F::P1, chunk);
+        if (ng0 / F::MetaGroups != g1 / F::MetaGroups)
+          m0 = F::loadMeta(cm + ulong(ng0 / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes);
+        else
+          m0 = m1;
+        q1 = F::loadChunk(c0 + ulong(ng1) * QUANT_TILE_ROWS * F::P0, c1 + ulong(ng1) * QUANT_TILE_ROWS * F::P1, chunk);
+        if constexpr (F::MetaGroups > 1u) m1 = m0;
+        else m1 = F::loadMeta(cm + ulong(ng1) * QUANT_TILE_ROWS * F::MetaBytes);
+      }
       if (run0) {
         auto a_slice = a_step(st * GGUF_PREFILL_STEP, 0);
         if (buf) op.run(a_slice, b1, s0);

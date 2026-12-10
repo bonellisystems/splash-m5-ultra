@@ -37,6 +37,37 @@ inline void column_dot_rows(RowAt row_at, uint rows, uint input_size, device uch
   typename F::Payload w =
       F::load(tw0 + ulong(g_begin) * QUANT_TILE_ROWS * F::P0, tw1 + ulong(g_begin) * QUANT_TILE_ROWS * F::P1);
   typename F::Meta m = F::loadMeta(tmeta + ulong(g_begin / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes);
+  if (rows == 1u) {
+    device const bfloat *row0 = row_at(0);
+    for (uint g = g_begin; g < g_end; ++g) {
+      device const uint4 *xr = reinterpret_cast<device const uint4 *>(row0 + g * 32);
+      const uint4 x0 = xr[0], x1 = xr[1], x2 = xr[2], x3 = xr[3];
+      half4 v[8];   // v[i]: elements 4i..4i+3 of the group
+      dequant32_chunks<F>(w, m, ushort(g % F::MetaGroups), tl,
+                          [&](ushort c, half4 lo, half4 hi) __attribute__((always_inline)) {
+                            v[c] = lo;
+                            v[4 + c] = hi;
+                          });
+      if (g + 1 < g_end) {
+        w = F::load(tw0 + ulong(g + 1) * QUANT_TILE_ROWS * F::P0, tw1 + ulong(g + 1) * QUANT_TILE_ROWS * F::P1);
+        if ((g + 1) / F::MetaGroups != g / F::MetaGroups)
+          m = F::loadMeta(tmeta + ulong((g + 1) / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes);
+      }
+      float sum = 0.0f;
+      const uint4 xs[4] = {x0, x1, x2, x3};
+#pragma unroll
+      for (ushort i = 0; i < 8; ++i) {
+        const uint4 q = xs[i / 2];
+        const float4 xv = float4(as_type<bfloat4>(i % 2 ? q.zw : q.xy)), wv = float4(v[i]);
+        sum = sum + wv.x * xv.x;
+        sum = sum + wv.y * xv.y;
+        sum = sum + wv.z * xv.z;
+        sum = sum + wv.w * xv.w;
+      }
+      sums[0] += sum;
+    }
+    return;
+  }
   for (uint g = g_begin; g < g_end; ++g) {
     half4 v[8];   // v[i]: elements 4i..4i+3 of the group
     dequant32_chunks<F>(w, m, ushort(g % F::MetaGroups), tl,

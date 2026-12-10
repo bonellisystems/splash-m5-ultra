@@ -1356,6 +1356,211 @@ int int8Experts(MetalBackend &backend) {
   return failures;
 }
 
+// Mixed-format int8 MoE regression (R2 Hybrid BF16-dense + AF8G64-MoE and mixed INT8+INT8):
+// - routed=AF8G64 + shared=BF1664 across boundary row counts (65, 32, 31, 23, 17, 16, 1) exercising
+//   moe_expert_int8_m128_af8g64_gate_up_q8_s0 / _h64_af8g64_down_s0 + moe_shared_bf16_{gate_up,down}_nax
+//   across all row branches (>= 32, 16..31, < 16).
+// - routed={AF8G64, AF4G64, AF8G64} + shared=Q80 (!fuseGateUpQ8) on M128 and M64 verifying
+//   that routed quantization does not clobber shared gate/up inputs.
+int mixedInt8Experts(MetalBackend &backend) {
+  if (!kShape.compiledRouting()->activationSuffix.empty() || !kSharedSlices) {
+    printf("mixed int8 passes: not applicable to this routing\n");
+    return 0;
+  }
+  const bool runs =
+      splash::ops::Linear(backend.capabilities(), splash::ops::Int8Activations::On, splash::ops::StepKind::Prefill)
+          .calibration()
+          .projection.prefillInt8;
+  if (!runs) {
+    printf("mixed int8 passes: skipped (device family does not run int8 prefill tile)\n");
+    return 0;
+  }
+  int failures = 0;
+  Buffers b;
+  b.input = activations(uint64_t{kMaximumRows} * kHidden);
+  b.residual = activations(uint64_t{kMaximumRows} * kHidden);
+  for (float &v : b.residual) v = bf16(0.1f * v);
+  b.moe.input = bfloatBuffer(backend, b.input, "moe-input");
+  b.moe.residual = bfloatBuffer(backend, b.residual, "moe-residual");
+  b.moe.output = zeros(backend, uint64_t{kMaximumRows} * kHidden * 2, "moe-output");
+
+  const auto verifyMixed = [&](const Model &m, const MoePlan &plan, const std::string &label, bool bf16Shared,
+                               std::map<std::pair<uint32_t, uint32_t>, GateUp> &products) {
+    const uint32_t rows = plan.rows();
+    allocate(backend, b, plan);
+    std::memset(b.moe.output.contents(), 0, b.moe.output.sizeBytes());
+    CommandGraph graph;
+    splash::test::addMoeStep(graph, b.moe, m.weights, plan);
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+
+    const auto hasKernel = [&](std::string_view needle) {
+      return std::ranges::any_of(graph.dispatches(), [&](const ComputeDispatch &d) {
+        return d.pipelineName.find(needle) != std::string_view::npos;
+      });
+    };
+    if (!hasKernel("moe_expert_int8_")) {
+      printf("  %s: missing moe_expert_int8_ dispatch FAIL\n", label.c_str());
+      ++failures;
+    }
+    if (bf16Shared && (!hasKernel("moe_shared_bf16_gate_up_nax") || !hasKernel("moe_shared_bf16_down_nax"))) {
+      printf("  %s: missing moe_shared_bf16_*_nax dispatch FAIL\n", label.c_str());
+      ++failures;
+    }
+    if (!bf16Shared && !hasKernel("_shared")) {
+      printf("  %s: missing _shared int8 dispatch FAIL\n", label.c_str());
+      ++failures;
+    }
+
+    const auto *selected = static_cast<const uint32_t *>(b.moe.scratch.selectedExperts.contents());
+    const auto *routing = static_cast<const float *>(b.moe.scratch.routingWeights.contents());
+    const auto *routeRows = static_cast<const uint32_t *>(b.moe.scratch.routeRows.contents());
+    const auto *intermediate = static_cast<const __bf16 *>(b.moe.scratch.expertIntermediate.contents());
+    const auto *down = static_cast<const __bf16 *>(b.moe.scratch.expertOutput.contents());
+    const auto *output = static_cast<const __bf16 *>(b.moe.output.contents());
+
+    for (uint32_t r = 0; r < rows; ++r) {
+      const float *x = b.input.data() + uint64_t{r} * kHidden;
+      std::vector<double> expected(kHidden), magnitude(kHidden);
+      for (uint32_t c = 0; c < kHidden; ++c) expected[c] = b.residual[uint64_t{r} * kHidden + c];
+      for (uint32_t slot = 0; slot < kRoutes; ++slot) {
+        const uint32_t route = r * kRoutes + slot, expert = selected[route], grouped = routeRows[route];
+        const bool isShared = expert >= kExperts;
+        const uint64_t place = isShared ? expert - kExperts : expert;
+        GateUp &gu = products[{r, expert}];
+        if (gu.gate.empty())
+          for (uint32_t n = 0; n < kIntermediate; ++n) {
+            const uint64_t row = place * kIntermediate + n;
+            gu.gate.push_back(dot(x, (isShared ? m.shared[0] : m.routed[0]).row(row), kHidden));
+            gu.up.push_back(dot(x, (isShared ? m.shared[1] : m.routed[1]).row(row), kHidden));
+          }
+        const bool routeInt8 = !isShared || !bf16Shared;
+        std::vector<float> h(kIntermediate);
+        for (uint32_t n = 0; n < kIntermediate; ++n) {
+          const Dot g = scaled(gu.gate[n], m.scale(0, expert)), u = scaled(gu.up[n], m.scale(1, expert));
+          const uint64_t weightRow = place * kIntermediate + n;
+          const double eg = routeInt8 ? projectionBound(g, false) +
+                                            m.scale(0, expert) *
+                                                int8ActivationError(x, (isShared ? m.shared[0] : m.routed[0]).row(weightRow),
+                                                                    kHidden)
+                                      : projectionBound(g, true);
+          const double eu = routeInt8 ? projectionBound(u, false) +
+                                            m.scale(1, expert) *
+                                                int8ActivationError(x, (isShared ? m.shared[1] : m.routed[1]).row(weightRow),
+                                                                    kHidden)
+                                      : projectionBound(u, true);
+          const double g0 = bf16(g.value - eg), g1 = bf16(g.value + eg);
+          double s0 = std::min(gateFactor(g0), gateFactor(g1)), s1 = std::max(gateFactor(g0), gateFactor(g1));
+          if (g0 < kGateArgmin && g1 > kGateArgmin) s0 = gateFactor(kGateArgmin);
+          double lo = 1e300, hi = -1e300;
+          for (const double sc : {s0, s1})
+            for (const double uc : {upFactor(bf16(u.value - eu)), upFactor(bf16(u.value + eu))}) {
+              lo = std::min(lo, uc * sc);
+              hi = std::max(hi, uc * sc);
+            }
+          const double slack = std::ldexp(std::max(std::fabs(lo), std::fabs(hi)), -8) + 1e-7;
+          const double exact = upFactor(bf16(u.value)) * gateFactor(bf16(g.value));
+          if (isShared && bf16Shared) {
+            const float got = float(intermediate[uint64_t{grouped} * kIntermediate + n]);
+            h[n] = got;
+            if (!(got >= bf16(lo - slack) && got <= bf16(hi + slack))) {
+              printf("  %s: shared intermediate row %u col %u got %g outside [%g, %g] FAIL\n", label.c_str(), r, n,
+                     got, lo, hi);
+              ++failures;
+              break;
+            }
+          } else {
+            h[n] = bf16(exact);
+          }
+        }
+        for (uint32_t n = 0; n < kHidden; ++n) {
+          const uint64_t row = place * kHidden + n;
+          const float *w = (isShared ? m.shared[2] : m.routed[2]).row(row);
+          const Dot y = scaled(dot(h.data(), w, kIntermediate), m.scale(2, expert));
+          // When routed intermediate was quantized inline (gate_up_q8), h[n] used exact bf16; add slack for its
+          // gate/up error propagated through down plus down's own int8 activation error.
+          const double e = routeInt8
+                               ? projectionBound(y, false) +
+                                     m.scale(2, expert) * int8ActivationError(h.data(), w, kIntermediate) +
+                                     std::ldexp(y.magnitude, -7) + 1e-5
+                               : projectionBound(y, true);
+          const float got = float(down[uint64_t{grouped} * kHidden + n]);
+          if (!inside(got, y.value, e)) {
+            printf("  %s: down row %u expert %u col %u got %g outside fp64 %g +- %g FAIL\n", label.c_str(), r, expert,
+                   n, got, y.value, e);
+            ++failures;
+            break;
+          }
+          const double weight = routing[route];
+          expected[n] += weight * got;
+          magnitude[n] += std::fabs(weight * got);
+        }
+      }
+      for (uint32_t c = 0; c < kHidden; ++c) {
+        const double e = std::ldexp(magnitude[c] + std::fabs(b.residual[uint64_t{r} * kHidden + c]), -21);
+        const float got = float(output[uint64_t{r} * kHidden + c]);
+        if (!inside(got, expected[c], e)) {
+          printf("  %s: output row %u col %u got %g outside %g +- %g FAIL\n", label.c_str(), r, c, got, expected[c], e);
+          ++failures;
+          break;
+        }
+      }
+    }
+    const std::vector<uint16_t> first(reinterpret_cast<const uint16_t *>(output),
+                                      reinterpret_cast<const uint16_t *>(output) + uint64_t{rows} * kHidden);
+    std::memset(b.moe.output.contents(), 0, b.moe.output.sizeBytes());
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    if (std::memcmp(first.data(), output, first.size() * 2)) {
+      printf("  %s: repeat output differs FAIL\n", label.c_str());
+      ++failures;
+    }
+  };
+
+  // 1. R2 Hybrid: routed=AF8G64 + shared=BF1664 across 65, 32, 31, 23, 17, 16, 1 rows.
+  const Fmt af8 = fmtNamed("af8g64");
+  const Fmt bf16Fmt = fmtNamed("bf1664");
+  const Model r2 = makeModel(backend, kShape, {af8, af8, af8, bf16Fmt, bf16Fmt, bf16Fmt});
+  const splash::ops::BlockMoeWeights *r2Ptr = &r2.weights;
+  if (!splash::ops::moeInt8Experts(kShape, {&r2Ptr, 1})) {
+    printf("  af8g64+bf1664: moeInt8Experts refused R2 mixed block FAIL\n");
+    ++failures;
+  }
+  std::map<std::pair<uint32_t, uint32_t>, GateUp> r2Products;
+  for (const uint32_t rows : {65u, 32u, 31u, 23u, 17u, 16u, 1u}) {
+    MoeConfig cfg{MoeExpertTile::M128};
+    cfg.int8Passes = true;
+    verifyMixed(r2, MoE::plan(kShape, rows, cfg), "r2_af8g64_bf1664 rows=" + std::to_string(rows), true, r2Products);
+  }
+  printf("mixed int8 (af8g64+bf1664 R2) rows 65/32/31/23/17/16/1: %s\n", failures ? "FAIL" : "ok");
+
+  // 2. Mixed INT8+INT8 with !fuseGateUpQ8 (gate=AF8G64, up=AF4G64, down=AF8G64, shared=Q80):
+  //    moeInt8Experts rejects mismatched non-BF16 shared experts, while MoE::addInt8 (!fuseGateUpQ8) still
+  //    preserves grouped input codes/scales across routed & shared passes on M128 and M64.
+  const int beforeInt8 = failures;
+  const Fmt af4 = fmtNamed("af4g64");
+  const Fmt q80 = fmtNamed("q80");
+  const Model mixedInt8 = makeModel(backend, kShape, {af8, af4, af8, q80, q80, q80});
+  const splash::ops::BlockMoeWeights *mixedPtr = &mixedInt8.weights;
+  if (splash::ops::moeInt8Experts(kShape, {&mixedPtr, 1})) {
+    printf("  af8g64/af4g64+q80: moeInt8Experts unexpectedly took non-BF16 mismatched shared expert FAIL\n");
+    ++failures;
+  }
+  const Model unfusedR2 = makeModel(backend, kShape, {af8, af4, af8, bf16Fmt, bf16Fmt, bf16Fmt});
+  const splash::ops::BlockMoeWeights *unfusedR2Ptr = &unfusedR2.weights;
+  if (!splash::ops::moeInt8Experts(kShape, {&unfusedR2Ptr, 1})) {
+    printf("  af8g64/af4g64+bf1664: moeInt8Experts refused mixed routed + BF1664 shared FAIL\n");
+    ++failures;
+  }
+  std::map<std::pair<uint32_t, uint32_t>, GateUp> mixedProducts;
+  for (const auto &[tile, rows] : {std::pair{MoeExpertTile::M128, 33u}, std::pair{MoeExpertTile::M64, 17u}}) {
+    MoeConfig cfg{tile};
+    cfg.int8Passes = true;
+    verifyMixed(mixedInt8, MoE::plan(kShape, rows, cfg),
+                "mixed_int8_unfused rows=" + std::to_string(rows), false, mixedProducts);
+  }
+  printf("mixed int8 (!fuseGateUpQ8 af8g64/af4g64+q80) M128/M64: %s\n", failures > beforeInt8 ? "FAIL" : "ok");
+  return failures;
+}
+
 int moe(MetalBackend &backend) {
   int failures = 0;
   if (!kWideTiles) printf("64-row tiles: not compiled for the routing's two shared slices\n");
@@ -2061,7 +2266,8 @@ int main(int argc, const char *argv[]) {
                                          {{0, 8}, {8, 5}, {13, 2}, {15, 1}, {16, 7}, {23, 3}, {26, 8}, {34, 1}}) +
                            laneRowsRoute(backend, "rows of no lane around lanes of 6/2/3/1/4/5/1/7", 60,
                                          {{2, 6}, {10, 2}, {18, 3}, {21, 1}, {26, 4}, {33, 5}, {40, 1}, {50, 7}}) +
-                           chunkedSlots(backend) + int8Experts(backend) + stagedTiles(backend, argv[1]);
+                           chunkedSlots(backend) + int8Experts(backend) + mixedInt8Experts(backend) +
+                           stagedTiles(backend, argv[1]);
       if (failures) {
         std::cerr << "gguf_moe_test: " << failures << " failures\n";
         return 1;

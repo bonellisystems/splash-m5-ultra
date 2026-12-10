@@ -461,7 +461,9 @@ struct Runtime::Impl {
   struct LaneProposals final {
     uint32_t chain = 0;
     bool forced = false;
-    std::vector<float> chances;
+    uint32_t chanceCount = 0;
+    std::array<float, kDecodeRows - 1> chances{};
+    [[nodiscard]] std::span<const float> chanceSpan() const noexcept { return {chances.data(), chanceCount}; }
   };
 
   struct DecodeLaneResult final {
@@ -614,6 +616,7 @@ struct Runtime::Impl {
   // The readers of spilled K/V, when the target's K/V spills.
   KvBlockCache *blockCache;
   KvHistoryStream *historyStream;
+  std::shared_ptr<SpilledKvReads> nullReads = std::make_shared<SpilledKvReads>();
   // The resident requests the history's staging was reserved for
   // (reserveSpilledReads) since it was last given back, whose prefill
   // commands stream into it. A command in passes reserves it once, before
@@ -1372,7 +1375,7 @@ struct Runtime::Impl {
   // pages hold only their index.
   [[nodiscard]] std::shared_ptr<SpilledKvReads> decodeReads(std::span<const ModelBatchItem> items) const {
     if (std::ranges::none_of(items, readsSpilledKv))
-      return std::make_shared<SpilledKvReads>();
+      return nullReads;
     std::vector<std::shared_ptr<const KvPageSources>> lanes;
     for (const ModelBatchItem &item : items)
       lanes.push_back(item.pageSources);
@@ -1388,7 +1391,7 @@ struct Runtime::Impl {
                                                              QwenPrefillLayers layers) {
     const auto streamed = std::ranges::find_if(items, readsSpilledKv);
     if (streamed == items.end())
-      return std::make_shared<SpilledKvReads>();
+      return nullReads;
     const uint64_t end = streamed->logicalPosition + streamed->tokenCount;
     return std::make_shared<SpilledKvReads>(
         spilledReader(historyStream), static_cast<uint32_t>(streamed - items.begin()), streamed->pageSources,
@@ -2803,12 +2806,13 @@ struct Runtime::Impl {
   // end at the lane's first row is its proposals, a chain the verify selects
   // whatever its logits. Its host chain is otherwise the tokens its grammar
   // forces after its anchor, where it forces any, or its lookup chain.
-  LaneProposals proposeChain(Request &entry, uint32_t lane, const ops::SamplingPolicy &policy, uint32_t depth) {
+  LaneProposals proposeChain(Request &entry, uint32_t lane, const ops::SamplingPolicy &policy, uint32_t depth,
+                             bool needChances = true) {
     entry.lookupChain.clear();
     if (const uint32_t forced = policy.thinkingCutoff ? policy.thinkingCutoff->replacedProposals() : 0)
-      return proposeForcedChain(lane, policy.thinkingCutoff->end.first(forced), depth);
-    return entry.grammarChain.empty() ? proposeLookup(entry, lane, depth)
-                                      : proposeForcedChain(lane, entry.grammarChain, depth);
+      return proposeForcedChain(lane, policy.thinkingCutoff->end.first(forced), depth, needChances);
+    return entry.grammarChain.empty() ? proposeLookup(entry, lane, depth, needChances)
+                                      : proposeForcedChain(lane, entry.grammarChain, depth, needChances);
   }
 
   // A host chain whose every token the target selects once the path before
@@ -2818,13 +2822,19 @@ struct Runtime::Impl {
   // of 15 traced structured outputs of Qwen3.8-27B). Beside its tokens the
   // draft's rows are dead, so its lane grows no tree and its chances are its
   // tokens' alone (laneCurve).
-  LaneProposals proposeForcedChain(uint32_t lane, std::span<const uint32_t> tokens, uint32_t depth) {
+  LaneProposals proposeForcedChain(uint32_t lane, std::span<const uint32_t> tokens, uint32_t depth,
+                                   bool needChances = true) {
     const auto chain = static_cast<uint32_t>(std::min<size_t>({tokens.size(), depth, SPLASH_TREE_CHAIN_TOKENS}));
     std::copy_n(tokens.begin(), chain,
                 contents<uint32_t>(decodeArena->get(lane, DecodeTensor::ChainTokens), "chain tokens"));
     std::fill_n(contents<float>(decodeArena->get(lane, DecodeTensor::ChainRates), "chain rates"),
                 chain * SPLASH_TREE_AGREEMENTS, 1.0F);
-    return {chain, true, std::vector<float>(chain, 1.0F)};
+    LaneProposals proposals{chain, true, 0, {}};
+    if (needChances) {
+      proposals.chanceCount = chain;
+      std::fill_n(proposals.chances.begin(), chain, 1.0F);
+    }
+    return proposals;
   }
 
   // The tokens its grammar forced after mask row `row`'s path, which a
@@ -2843,7 +2853,7 @@ struct Runtime::Impl {
   // agreement with the draft, by its policy's counts (LookupAcceptance), of
   // which the selector takes its own; its chances the host's, which knows no
   // agreement.
-  LaneProposals proposeLookup(Request &entry, uint32_t lane, uint32_t depth) {
+  LaneProposals proposeLookup(Request &entry, uint32_t lane, uint32_t depth, bool needChances = true) {
     const LookupIndex &index = entry.lookup;
     if (index.tokens().size() != entry.tokens.size() + 1 || index.tokens().back() != *entry.pendingToken)
       throw std::logic_error("a lookup index does not hold its request's tokens");
@@ -2854,15 +2864,17 @@ struct Runtime::Impl {
     const bool samples = samplingEnabled(entry);
     auto *tokens = contents<uint32_t>(decodeArena->get(lane, DecodeTensor::ChainTokens), "chain tokens");
     auto *rates = contents<float>(decodeArena->get(lane, DecodeTensor::ChainRates), "chain rates");
-    LaneProposals proposals{static_cast<uint32_t>(chain.size()), false, {}};
+    LaneProposals proposals{static_cast<uint32_t>(chain.size()), false, 0, {}};
     float chance = 1.0F;
     for (uint32_t at = 0; at < chain.size(); ++at) {
       tokens[at] = chain[at];
       for (uint32_t agreement = 0; agreement < SPLASH_TREE_AGREEMENTS; ++agreement)
         rates[at * SPLASH_TREE_AGREEMENTS + agreement] =
             lookupAcceptance.rate(samples, length, at, static_cast<LookupAgreement>(agreement));
-      chance *= lookupAcceptance.rate(samples, length, at, LookupAgreement::Unknown);
-      proposals.chances.push_back(chance);
+      if (needChances) {
+        chance *= lookupAcceptance.rate(samples, length, at, LookupAgreement::Unknown);
+        proposals.chances[proposals.chanceCount++] = chance;
+      }
     }
     entry.lookupLength = length;
     // A copy: its index grows when the cycle's selections commit.
@@ -2920,15 +2932,28 @@ struct Runtime::Impl {
   // its last tree (keepChances), before its first every row's 1 of a draft's
   // block, and its host chain's, or where it proposes none, those of its last
   // chain's path that draft steps joined, which its draft proposes again.
-  std::vector<float> laneCurve(const Request &entry, const LaneProposals &proposals, uint32_t depth) const {
-    static const std::vector<float> unknown(kDraftRows - 1, 1.0F);
-    std::span<const float> draft, chain = proposals.chances;
+  std::span<const float> laneCurve(const Request &entry, const LaneProposals &proposals, uint32_t depth,
+                                   std::array<float, kDecodeRows - 1> &storage) const {
+    static const std::array<float, kDraftRows - 1> unknown = [] {
+      std::array<float, kDraftRows - 1> values{};
+      values.fill(1.0F);
+      return values;
+    }();
+    std::span<const float> draft, chain = proposals.chanceSpan();
     if (!proposals.forced) {
       draft = entry.chances ? std::span<const float>(entry.chances->draft) : std::span<const float>(unknown);
       if (!proposals.chain && entry.chances)
         chain = entry.chances->joined;
     }
-    return VerifyBudget::laneChances(draft, chain, depth);
+    const size_t limit = std::min<size_t>({draft.size() + chain.size(), depth, kDecodeRows - 1});
+    size_t i = 0, j = 0, out = 0;
+    while (out < limit && i < draft.size() && j < chain.size())
+      storage[out++] = draft[i] > chain[j] ? draft[i++] : chain[j++];
+    while (out < limit && i < draft.size())
+      storage[out++] = draft[i++];
+    while (out < limit && j < chain.size())
+      storage[out++] = chain[j++];
+    return {storage.data(), out};
   }
 
   // A cycle's step over curves.size() lanes, each holding at most `holds`
@@ -2943,19 +2968,16 @@ struct Runtime::Impl {
   // floor by its cost line, constrained cycles' apart (CostLine::choose), cut
   // to mostStepRows. Every step --verify-rows auto chooses stays within
   // mostStepRows.
-  StepCosts::Choice chooseStep(std::span<const std::vector<float>> curves, std::span<const uint32_t> holds,
+  StepCosts::Choice chooseStep(std::span<const std::span<const float>> curves, std::span<const uint32_t> holds,
                                std::span<const uint64_t> contexts, bool constrained) const {
-    const auto lanes = static_cast<uint32_t>(curves.size());
+    const auto lanes = static_cast<uint32_t>(holds.size());
     if (forcedStep)
       return {.step = StepCosts::forced(lanes, forcedStep->rows, forcedStep->laneCap), .floor = forcedStep->floor};
     if (!stepCosts && !costLine)
       return {.step = StepCosts::block(holds)};
-    std::array<std::span<const float>, kLaneCount> chances{};
-    for (uint32_t lane = 0; lane < lanes; ++lane)
-      chances[lane] = curves[lane];
     if (!costLine)
-      return stepCosts->choose(std::span(chances).first(lanes), contexts);
-    StepCosts::Choice choice = costLine->choose(std::span(chances).first(lanes), holds, constrained);
+      return stepCosts->choose(curves, contexts);
+    StepCosts::Choice choice = costLine->choose(curves, holds, constrained);
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
     if (blockPlans)
       choice.step = StepCosts::block(holds);
@@ -3397,7 +3419,8 @@ struct Runtime::Impl {
                        targetTokens[laneResult.retained - 1]);
       entry.maskWords.clear();
       entry.verifyMaskRows = 0;
-      keepChances(entry, lane, laneResult.forcedChain);
+      if (verifyBudget || stepCosts || costLine)
+        keepChances(entry, lane, laneResult.forcedChain);
       // The end replaced the first proposals, which acceptance keeps as far
       // as the lane retains them; the draft proposed the others, and the
       // speculation counts the ones the lane verified that it could retain,
@@ -4192,7 +4215,9 @@ Runtime::decodeAsync(const BatchPlan &plan,
   std::array<uint64_t, kLaneCount> logicalPositions{};
   std::array<uint32_t, kLaneCount> maximumRetained{}, depths{}, holds{};
   std::array<Impl::LaneProposals, kLaneCount> proposals{};
-  std::vector<std::vector<float>> curves(width);
+  const bool needCurves = (impl_->stepCosts || impl_->costLine) && !impl_->forcedStep;
+  std::array<std::array<float, kDecodeRows - 1>, kLaneCount> curveStorage{};
+  std::array<std::span<const float>, kLaneCount> curves{};
   // A cycle with a constrained lane waits for the host's masks between its
   // commands (ConstrainedDecodeTicket).
   bool constrained = false;
@@ -4235,8 +4260,9 @@ Runtime::decodeAsync(const BatchPlan &plan,
     const std::optional<ops::ThinkingCutoff> &cutoff = policy.thinkingCutoff;
     const uint32_t left = impl_->verifyBudget ? remaining : kDecodeRows;
     depths[lane] = std::min({left, kDecodeRows, cutoff && cutoff->row ? cutoff->row + 1 : kDecodeRows}) - 1;
-    proposals[lane] = impl_->proposeChain(entry, lane, policy, depths[lane]);
-    curves[lane] = impl_->laneCurve(entry, proposals[lane], depths[lane]);
+    proposals[lane] = impl_->proposeChain(entry, lane, policy, depths[lane], needCurves);
+    if (needCurves)
+      curves[lane] = impl_->laneCurve(entry, proposals[lane], depths[lane], curveStorage[lane]);
     // The rows the lane holds: its anchor and its tree to its depth, or, for
     // a forced chain, which grows no tree beside it, the chain.
     holds[lane] = 1 + (proposals[lane].forced ? std::min(proposals[lane].chain, depths[lane]) : depths[lane]);
@@ -4244,13 +4270,13 @@ Runtime::decodeAsync(const BatchPlan &plan,
     logicalPositions[lane] = item.logicalPosition;
   }
   // The cycle's rows, which every one of its commands lays out alike.
-  const StepCosts::Choice choice = impl_->chooseStep(curves, std::span(holds).first(width),
+  const StepCosts::Choice choice = impl_->chooseStep(std::span(curves).first(width), std::span(holds).first(width),
                                                      std::span(logicalPositions).first(width), constrained);
   const ops::StepRows step = choice.step;
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
   if ((impl_->stepCosts || impl_->costLine) && !impl_->forcedStep) {
     uint32_t chances = 0;
-    for (const std::vector<float> &curve : curves)
+    for (const std::span<const float> curve : std::span(curves).first(width))
       chances += static_cast<uint32_t>(curve.size());
     impl_->stepChoices.push_back({.lanes = width,
                                   .rows = step.rows,
@@ -4333,15 +4359,13 @@ Runtime::decodeAsync(const BatchPlan &plan,
   // be built the draft's part has run alone, which wrote the cycle's own
   // rows of the decode arena and nothing a lane keeps.
   CommandGraph target = impl_->newGraph(Impl::GraphSite::DecodeTarget);
-  const auto targetPart = [&] {
-    impl_->encodeBatchVerifyInput(target, step, Impl::anchorPositions(entries, items));
-    impl_->encodeBatchEmbedding(target, DecodeTensor::InputTokens,
-                                impl_->decodeArena->lanesRows(TargetTensor::Hidden0, width), width, step.rows);
-    impl_->encodeTargetDecodeForward(target, entries, items, step, *reads);
-    impl_->encodeVerifyCommit(target, entries, items, {maximumRetained.data(), width}, step);
-    impl_->recordGraph(Impl::GraphSite::DecodeTarget, target);
-    return target.command();
-  };
+  impl_->encodeBatchVerifyInput(target, step, Impl::anchorPositions(entries, items));
+  impl_->encodeBatchEmbedding(target, DecodeTensor::InputTokens,
+                              impl_->decodeArena->lanesRows(TargetTensor::Hidden0, width), width, step.rows);
+  impl_->encodeTargetDecodeForward(target, entries, items, step, *reads);
+  impl_->encodeVerifyCommit(target, entries, items, {maximumRetained.data(), width}, step);
+  impl_->recordGraph(Impl::GraphSite::DecodeTarget, target);
+  const auto targetPart = [&] { return target.command(); };
 
   std::vector<ModelBatchItem> copiedItems(items.begin(), items.end());
   Impl *impl = impl_.get();

@@ -18,11 +18,13 @@ namespace {
 // largest chances, expected[T - lanes]; and the most rows a lane of it
 // holds, its anchor and its chances among them, widest[T - lanes].
 struct Pool final {
-  std::vector<double> expected;
-  std::vector<uint32_t> widest;
+  static constexpr size_t kMaxEntries = StepCosts::kLanes * StepCosts::kWideCap + 1;
+  std::array<double, kMaxEntries> expected{};
+  std::array<uint32_t, kMaxEntries> widest{};
   // Its passes over history, the sum over lanes of a lane's history in
   // thousands of tokens times the passes its rows take (`contexts` given).
-  std::vector<double> passes;
+  std::array<double, kMaxEntries> passes{};
+  uint32_t size = 0;
 };
 
 // The passes a lane of `rows` rows takes, a pass a draft's block of rows.
@@ -33,8 +35,13 @@ Pool poolOf(std::span<const std::span<const float>> chances, uint32_t cap, std::
   double anchors = 0.0;
   for (size_t lane = 0; lane < chances.size(); ++lane)
     anchors += history(lane);
-  Pool pool{{double(chances.size())}, {1}, {anchors}};
-  std::vector<uint32_t> held(chances.size(), 1);
+  Pool pool;
+  pool.expected[0] = double(chances.size());
+  pool.widest[0] = 1;
+  pool.passes[0] = anchors;
+  pool.size = 1;
+  std::array<uint32_t, StepCosts::kLanes> held{};
+  std::fill_n(held.begin(), chances.size(), 1U);
   const auto next = [&](size_t lane) { return chances[lane][held[lane] - 1]; };
   for (;;) {
     // The lane whose next chance is the largest; among equal ones, the lane
@@ -47,11 +54,13 @@ Pool poolOf(std::span<const std::span<const float>> chances, uint32_t cap, std::
         taker = lane;
     if (!taker)
       return pool;
-    pool.expected.push_back(pool.expected.back() + std::clamp(double(next(*taker)), 0.0, 1.0));
+    const uint32_t prevSize = pool.size;
+    pool.expected[prevSize] = pool.expected[prevSize - 1] + std::clamp(double(next(*taker)), 0.0, 1.0);
     ++held[*taker];
-    pool.widest.push_back(std::max(pool.widest.back(), held[*taker]));
-    pool.passes.push_back(pool.passes.back() +
-                          (passesOf(held[*taker]) - passesOf(held[*taker] - 1)) * history(*taker));
+    pool.widest[prevSize] = std::max(pool.widest[prevSize - 1], held[*taker]);
+    pool.passes[prevSize] = pool.passes[prevSize - 1] +
+                            (passesOf(held[*taker]) - passesOf(held[*taker] - 1)) * history(*taker);
+    ++pool.size;
   }
 }
 
@@ -302,22 +311,42 @@ StepCosts::Choice StepCosts::choose(std::span<const std::span<const float>> chan
     // A draft's block a lane at the narrow cap, --verify-rows all's step, as
     // far as the lanes' chances fill it.
     const Pool block = poolOf(chances, kNarrowCap);
-    const uint32_t rows = std::min(lanes - 1 + uint32_t(block.expected.size()), points.back().last);
+    const uint32_t rows = std::min(lanes - 1 + block.size, points.back().last);
     return {.step = {lanes, rows, kNarrowCap}, .expected = block.expected[rows - lanes]};
   }
   const Pool pool = poolOf(chances, kWideCap, contexts);
   // The most rows the lanes' chances fill.
-  const auto bound = static_cast<uint32_t>(lanes - 1 + pool.expected.size());
+  const uint32_t bound = lanes - 1 + pool.size;
+  // Precompute the wide-cap surcharge once for this lane count instead of
+  // rescanning `points` on every candidate row count.
+  const uint32_t narrow = std::min(lanes * kNarrowCap, points.back().last);
+  const auto atNarrow = [&](uint32_t c) {
+    return std::ranges::find_if(points, [&](const Point &p) { return p.last == narrow && p.cap == c; });
+  };
+  const double wider = atNarrow(kWideCap) == points.end()
+                           ? 0.0
+                           : std::max(atNarrow(kWideCap)->milliseconds - atNarrow(kNarrowCap)->milliseconds, 0.0);
   // A step of `rows` rows takes the wide cap where a lane of it holds more
   // than a draft's block.
   const auto capOf = [&](uint32_t rows) { return pool.widest[rows - lanes] > kNarrowCap ? kWideCap : kNarrowCap; };
   // Every step the chances fill, at its price and its passes over history.
   Choice best{.step = {lanes, lanes, kNarrowCap},
               .expected = double(lanes),
-              .milliseconds = price(lanes, lanes, kNarrowCap) + perPass_ * pool.passes[0]};
-  for (uint32_t rows = lanes + 1; rows <= std::min(bound, points.back().last); ++rows) {
+              .milliseconds = points.front().milliseconds + perPass_ * pool.passes[0]};
+  size_t pointIndex = 0;
+  const uint32_t maxRows = std::min(bound, points.back().last);
+  for (uint32_t rows = lanes + 1; rows <= maxRows; ++rows) {
+    while (points[pointIndex].last < rows)
+      ++pointIndex;
+    const Point &point = points[pointIndex];
+    const double atRows = point.rises && pointIndex > 0
+                              ? points[pointIndex - 1].milliseconds +
+                                    (point.milliseconds - points[pointIndex - 1].milliseconds) *
+                                        (double(rows) - points[pointIndex - 1].last) /
+                                        (point.last - points[pointIndex - 1].last)
+                              : point.milliseconds;
     const uint32_t cap = capOf(rows);
-    const double milliseconds = price(lanes, rows, cap) + perPass_ * pool.passes[rows - lanes];
+    const double milliseconds = atRows + (cap > point.cap ? wider : 0.0) + perPass_ * pool.passes[rows - lanes];
     if (pool.expected[rows - lanes] / milliseconds > best.expected / best.milliseconds)
       best = {.step = {lanes, rows, cap}, .expected = pool.expected[rows - lanes], .milliseconds = milliseconds};
   }

@@ -13,8 +13,9 @@ using namespace metal;
 // rms(x) = sqrt(mean(x^2) + eps) per stream. A threadgroup of kRowThreads
 // threads per row, kernels for each width of HYPER_CONNECTION_NORM_WIDTHS.
 
-// Fused multi-channel stream reduction: reduces N*kStreams scalars across the threadgroup in a single barrier pair.
-template <uint N>
+// Fused multi-channel stream reduction: reduces N*kStreams scalars across the threadgroup.
+// Set kBarrierAfter when scratch will be reused by a subsequent reduction in the same kernel.
+template <uint N, bool kBarrierAfter = false>
 inline void reduce_streams_multi(thread float (&values)[N][kStreams], threadgroup float *scratch, uint lane, uint sg) {
 #pragma unroll
   for (uint c = 0; c < N; ++c)
@@ -33,7 +34,7 @@ inline void reduce_streams_multi(thread float (&values)[N][kStreams], threadgrou
       for (uint g = 0; g < kSimdgroups; ++g) total += scratch[(c * kSimdgroups + g) * kStreams + s];
       values[c][s] = total;
     }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if constexpr (kBarrierAfter) threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
 // streams = anchor + gs (n rms(anchor) / rms(n) - anchor)
@@ -60,6 +61,7 @@ inline void loop_entry_row(device float *streams, device float *exits, device co
         const float4 d = *reinterpret_cast<device const float4 *>(delta + base + c);
         av[s][v] = a;
         ev[s][v] = e;
+        *reinterpret_cast<device float4 *>(exits + base + c) = e;
         const float4 a2 = a * a, e2 = e * e, ew2 = e2 * (w * w), d2 = d * d;
         red[0][s] += (a2.x + a2.y) + (a2.z + a2.w);
         red[1][s] += (e2.x + e2.y) + (e2.z + e2.w);
@@ -79,8 +81,44 @@ inline void loop_entry_row(device float *streams, device float *exits, device co
         const float4 sgv = *reinterpret_cast<device const float4 *>(state_gate + c);
         const float4 mgv = *reinterpret_cast<device const float4 *>(mix_gate + c);
         const float4 d = *reinterpret_cast<device const float4 *>(delta + base + c);
-        *reinterpret_cast<device float4 *>(exits + base + c) = e;
         *reinterpret_cast<device float4 *>(streams + base + c) =
+            a + sgv * (e * w * state_scale - a) + mgv * d * delta_scale;
+      }
+    }
+    return;
+  } else if constexpr (Hidden % (kRowThreads * 2) == 0) {
+    constexpr uint kVecs = kValues / 2;
+    float2 av[kStreams][kVecs], ev[kStreams][kVecs];
+    for (uint s = 0; s < kStreams; ++s)
+      for (uint v = 0; v < kVecs; ++v) {
+        const uint c = s * Hidden + (tid + v * kRowThreads) * 2;
+        const float2 a = *reinterpret_cast<device const float2 *>(anchor + base + c);
+        const float2 e = *reinterpret_cast<device const float2 *>(streams + base + c);
+        const float2 w = *reinterpret_cast<device const float2 *>(norm + c);
+        const float2 d = *reinterpret_cast<device const float2 *>(delta + base + c);
+        av[s][v] = a;
+        ev[s][v] = e;
+        *reinterpret_cast<device float2 *>(exits + base + c) = e;
+        const float2 a2 = a * a, e2 = e * e, ew2 = e2 * (w * w), d2 = d * d;
+        red[0][s] += a2.x + a2.y;
+        red[1][s] += e2.x + e2.y;
+        red[2][s] += ew2.x + ew2.y;
+        red[3][s] += d2.x + d2.y;
+      }
+    reduce_streams_multi<4>(red, scratch, lane, sg);
+    for (uint s = 0; s < kStreams; ++s) {
+      const float rms_anchor = sqrt(red[0][s] / Hidden + kRmsEpsilon);
+      const float inverse = rsqrt(red[1][s] / Hidden + kRmsEpsilon);
+      const float state_scale = inverse * rms_anchor / sqrt(inverse * inverse * red[2][s] / Hidden + kRmsEpsilon);
+      const float delta_scale = rms_anchor / sqrt(red[3][s] / Hidden + kRmsEpsilon);
+      for (uint v = 0; v < kVecs; ++v) {
+        const uint c = s * Hidden + (tid + v * kRowThreads) * 2;
+        const float2 a = av[s][v], e = ev[s][v];
+        const float2 w = *reinterpret_cast<device const float2 *>(norm + c);
+        const float2 sgv = *reinterpret_cast<device const float2 *>(state_gate + c);
+        const float2 mgv = *reinterpret_cast<device const float2 *>(mix_gate + c);
+        const float2 d = *reinterpret_cast<device const float2 *>(delta + base + c);
+        *reinterpret_cast<device float2 *>(streams + base + c) =
             a + sgv * (e * w * state_scale - a) + mgv * d * delta_scale;
       }
     }
@@ -145,6 +183,31 @@ inline void loop_mixer_row(device float *streams, device const float *delta, dev
       }
     }
     return;
+  } else if constexpr (Hidden % (kRowThreads * 2) == 0) {
+    constexpr uint kVecs = kValues / 2;
+    float2 xv[kStreams][kVecs], dv[kStreams][kVecs];
+    for (uint s = 0; s < kStreams; ++s)
+      for (uint v = 0; v < kVecs; ++v) {
+        const uint c = s * Hidden + (tid + v * kRowThreads) * 2;
+        const float2 x = *reinterpret_cast<device const float2 *>(streams + base + c);
+        const float2 d = *reinterpret_cast<device const float2 *>(delta + base + c);
+        xv[s][v] = x;
+        dv[s][v] = d;
+        const float2 x2 = x * x, d2 = d * d;
+        red[0][s] += x2.x + x2.y;
+        red[1][s] += d2.x + d2.y;
+      }
+    reduce_streams_multi<2>(red, scratch, lane, sg);
+    for (uint s = 0; s < kStreams; ++s) {
+      const float scale = sqrt(red[0][s] / Hidden + kRmsEpsilon) / sqrt(red[1][s] / Hidden + kRmsEpsilon);
+      for (uint v = 0; v < kVecs; ++v) {
+        const uint c = s * Hidden + (tid + v * kRowThreads) * 2;
+        const float2 kv = *reinterpret_cast<device const float2 *>(kappa + c);
+        const float2 gv = *reinterpret_cast<device const float2 *>(gamma + c);
+        *reinterpret_cast<device float2 *>(streams + base + c) = kv * xv[s][v] + gv * dv[s][v] * scale;
+      }
+    }
+    return;
   }
   for (uint s = 0; s < kStreams; ++s)
     for (uint i = 0; i < kValues; ++i) {
@@ -184,7 +247,7 @@ inline void loop_contrastive_row(device float *streams, device const float *ref,
         red[0][s] += (x2.x + x2.y) + (x2.z + x2.w);
         red[1][s] += (r2.x + r2.y) + (r2.z + r2.w);
       }
-    reduce_streams_multi<2>(red, scratch, lane, sg);
+    reduce_streams_multi<2, true>(red, scratch, lane, sg);
     float rms_final[kStreams];
     float cd_sq[kStreams] = {};
     const float alpha = 1.0f + omega;
@@ -213,6 +276,49 @@ inline void loop_contrastive_row(device float *streams, device const float *ref,
       }
     }
     return;
+  } else if constexpr (Hidden % (kRowThreads * 2) == 0) {
+    constexpr uint kVecs = kValues / 2;
+    float2 xv[kStreams][kVecs], rv[kStreams][kVecs];
+    for (uint s = 0; s < kStreams; ++s)
+      for (uint v = 0; v < kVecs; ++v) {
+        const uint c = s * Hidden + (tid + v * kRowThreads) * 2;
+        const float2 x = *reinterpret_cast<device const float2 *>(streams + base + c);
+        const float2 r = *reinterpret_cast<device const float2 *>(ref + base + c);
+        xv[s][v] = x;
+        rv[s][v] = r;
+        const float2 x2 = x * x, r2 = r * r;
+        red[0][s] += x2.x + x2.y;
+        red[1][s] += r2.x + r2.y;
+      }
+    reduce_streams_multi<2, true>(red, scratch, lane, sg);
+    float rms_final[kStreams];
+    float cd_sq[kStreams] = {};
+    const float alpha = 1.0f + omega;
+    for (uint s = 0; s < kStreams; ++s) {
+      rms_final[s] = sqrt(red[0][s] / Hidden + kRmsEpsilon);
+      const float ref_scale = rms_final[s] / sqrt(red[1][s] / Hidden + kRmsEpsilon);
+      for (uint v = 0; v < kVecs; ++v) {
+        const float2 x_cd = alpha * xv[s][v] - omega * (rv[s][v] * ref_scale);
+        if (rms_match) {
+          xv[s][v] = x_cd;
+          const float2 c2 = x_cd * x_cd;
+          cd_sq[s] += c2.x + c2.y;
+        } else {
+          const uint c = s * Hidden + (tid + v * kRowThreads) * 2;
+          *reinterpret_cast<device float2 *>(streams + base + c) = x_cd;
+        }
+      }
+    }
+    if (!rms_match) return;
+    reduce_streams(cd_sq, kStreams, scratch, lane, sg);
+    for (uint s = 0; s < kStreams; ++s) {
+      const float out_scale = rms_final[s] / sqrt(cd_sq[s] / Hidden + kRmsEpsilon);
+      for (uint v = 0; v < kVecs; ++v) {
+        const uint c = s * Hidden + (tid + v * kRowThreads) * 2;
+        *reinterpret_cast<device float2 *>(streams + base + c) = xv[s][v] * out_scale;
+      }
+    }
+    return;
   }
   for (uint s = 0; s < kStreams; ++s)
     for (uint i = 0; i < kValues; ++i) {
@@ -221,7 +327,7 @@ inline void loop_contrastive_row(device float *streams, device const float *ref,
       red[0][s] += x * x;
       red[1][s] += r * r;
     }
-  reduce_streams_multi<2>(red, scratch, lane, sg);
+  reduce_streams_multi<2, true>(red, scratch, lane, sg);
   float rms_final[kStreams];
   float cd_sq[kStreams] = {};
   float cd_vals[kStreams][kValues];

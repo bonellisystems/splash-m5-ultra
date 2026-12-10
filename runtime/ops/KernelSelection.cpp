@@ -472,7 +472,9 @@ bool moeInt8Experts(const MoeShape &shape, std::span<const BlockMoeWeights *cons
   if (!routing || (routing->sharedSlices != 1 && routing->sharedSlices != 2) || !routing->activationSuffix.empty())
     return false;
   const auto takes = [](const BlockExpertProjection &p) {
-    return p.routed.formatId == p.shared.formatId && quant_moe_int8_format(p.routed.formatId);
+    return quant_moe_int8_format(p.routed.formatId) &&
+           (p.routed.formatId == p.shared.formatId ||
+            p.shared.formatId == GGUF_FMT_BF16 || p.shared.formatId == GGUF_FMT_BF1664);
   };
   return !blocks.empty() && std::ranges::all_of(blocks, [&](const BlockMoeWeights *block) {
     return takes(block->gate) && takes(block->up) && takes(block->down);

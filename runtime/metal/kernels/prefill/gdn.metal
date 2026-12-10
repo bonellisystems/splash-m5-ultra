@@ -60,7 +60,7 @@ inline void gdn_fla_stage1_phase(
 
   for (uint sub = 0; sub < HPK; ++sub) {
     const uint vh = kh * HPK + sub;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sub > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid < C) {
       const uint gi = (start + tid) * ValueHeads + vh;
       D_raw[tid] = decay[gi];
@@ -404,7 +404,7 @@ inline void gdn_fla_stage3_gated_phase(
     const ulong s_base = (ulong(c) * ValueHeads + vh) * D * D;
     const ulong g_base = (ulong(c) * ValueHeads + vh) * C;
 
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sub > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg < 2u) {
       const float d0 = decay[(start + tid) * ValueHeads + vh];
       Gamma[tid] = Gamma_in[g_base + tid];

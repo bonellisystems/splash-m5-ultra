@@ -217,13 +217,20 @@ constant constexpr uint kPlane = kColumns * kStep;
 // bf16-scaled formats (fma(code_u8, s_bf16, z_bf16)), and three for general F32 / quantized formats.
 template <typename W> struct AffineNative {
   static constexpr constant bool value = false;
+  static constexpr constant bool group64 = false;
 };
 template <uint Bits, uint Group> struct AffineNative<Native<GgufEmbedAffine<Bits, Group>>> {
   static constexpr constant bool value = true;
+  static constexpr constant bool group64 = (Group % 64u == 0u);
 };
 template <typename W>
 constant constexpr ushort kParts = is_same_v<W, bfloat> ? 1 : (AffineNative<W>::value ? 2 : 3);
-template <typename W> constant constexpr uint kBuffer = kParts<W> * kPlane;
+// For two-part affine formats whose group size is a multiple of 64 (e.g. AF8G64), stage two 32-input
+// halves (64 inputs) per barrier while running the exact same kStep=32 matmul2d sequence, preserving
+// bit-for-bit F32 parity while halving barriers and scale loads.
+template <typename W>
+constant constexpr ushort kStageHalves = (kParts<W> == 2 && AffineNative<W>::group64) ? 2 : 1;
+template <typename W> constant constexpr uint kBuffer = kParts<W> * kStageHalves<W> * kPlane;
 using gguf_float::Eight;
 static_assert(kPerThread == 8, "a thread stages one run of 8 weights of a step");
 
@@ -246,8 +253,9 @@ template <typename W, typename T>
 inline void project(device bfloat *input, FloatProjection<T> projection, constant GgufFloatParams &p, uint y,
                     ushort sg, ushort lane, threadgroup bfloat *stage) {
   constexpr ushort Parts = kParts<W>;
+  constexpr ushort Halves = kStageHalves<W>;
   constexpr uint Buffer = kBuffer<W>;
-  const uint K = p.input_size, steps = K / kStep;
+  const uint K = p.input_size, steps = K / (kStep * Halves);
   const uint row0 = y * kRows + sg * kRowsPerSimdgroup, first_row = min(row0, p.rows - kRowsPerSimdgroup);
   const uint col0 = projection.tile * kColumns;
   const bool owns_rows = row0 < p.rows;   // uniform per simdgroup
@@ -292,62 +300,104 @@ inline void project(device bfloat *input, FloatProjection<T> projection, constan
   constexpr auto descriptor = matmul2d_descriptor(kRowsPerSimdgroup, kColumns, kStep, false, true, false,
                                                   matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<descriptor, execution_simdgroups<1>> operation;
-  const auto plane = [&](uint buffer, uint part) {
+  const auto plane = [&](uint buffer, uint half_idx, uint part) {
     tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> b(
-        stage + buffer * Buffer + part * kPlane, dextents<int, 2>{kStep, kColumns}, array<int, 2>{1, kStep});
+        stage + buffer * Buffer + (half_idx * Parts + part) * kPlane, dextents<int, 2>{kStep, kColumns},
+        array<int, 2>{1, kStep});
     return b.template slice<kStep, kColumns>(0, 0);
   };
-  // A weight of one part has no mid and lo planes; two-part affine weights use hi + mid (16 sig bits).
-  constexpr uint mid = Parts >= 2 ? 1 : 0, lo = Parts == 3 ? 2 : 0;
-  auto h0 = plane(0, 0), m0 = plane(0, mid), l0 = plane(0, lo), h1 = plane(1, 0), m1 = plane(1, mid), l1 = plane(1, lo);
+  auto h0_a = plane(0, 0, 0);
   auto a0 = a.template slice<kStep, kRowsPerSimdgroup>(0, 0);
-  auto high = operation.template get_destination_cooperative_tensor<decltype(a0), decltype(h0), float>();
-  auto low = operation.template get_destination_cooperative_tensor<decltype(a0), decltype(h0), float>();
+  auto high = operation.template get_destination_cooperative_tensor<decltype(a0), decltype(h0_a), float>();
+  auto low = operation.template get_destination_cooperative_tensor<decltype(a0), decltype(h0_a), float>();
 #pragma unroll
   for (ushort i = 0; i < high.get_capacity(); ++i) high[i] = low[i] = 0.0f;
-  Eight<W> next = Eight<W>::load(w, first, live_column);
+  Eight<W> next[Halves];
+#pragma unroll
+  for (ushort h = 0; h < Halves; ++h)
+    next[h] = Eight<W>::load(w, h * kStep + first, live_column);
   for (uint step = 0; step < steps; ++step) {
-    threadgroup ushort *parts =
-        reinterpret_cast<threadgroup ushort *>(stage + (step & 1) * Buffer) + column * kStep + first;
-    if constexpr (Parts == 1) {
-      *reinterpret_cast<threadgroup uint2 *>(parts) = next.pairs.xy;
-      *reinterpret_cast<threadgroup uint2 *>(parts + 4) = next.pairs.zw;
-    } else if constexpr (Parts == 2) {
 #pragma unroll
-      for (ushort j = 0; j < kPerThread / 4; ++j) {
-        const auto s2 = [](float w) -> ushort2 {
-          const uint hi = as_type<uint>(w) & 0xFFFF0000u;
-          const float r = w - as_type<float>(hi);
-          return ushort2(ushort(hi >> 16), ushort(as_type<uint>(r) >> 16));
-        };
-        const ushort2 x = s2(next[4 * j]), y = s2(next[4 * j + 1]), z = s2(next[4 * j + 2]),
-                      v = s2(next[4 * j + 3]);
-        *reinterpret_cast<threadgroup ushort4 *>(parts + 4 * j) = ushort4(x[0], y[0], z[0], v[0]);
-        *reinterpret_cast<threadgroup ushort4 *>(parts + kPlane + 4 * j) = ushort4(x[1], y[1], z[1], v[1]);
-      }
-    } else {
+    for (ushort h = 0; h < Halves; ++h) {
+      threadgroup ushort *parts = reinterpret_cast<threadgroup ushort *>(
+          stage + (step & 1) * Buffer + h * Parts * kPlane) + column * kStep + first;
+      if constexpr (Parts == 1) {
+        *reinterpret_cast<threadgroup uint2 *>(parts) = next[h].pairs.xy;
+        *reinterpret_cast<threadgroup uint2 *>(parts + 4) = next[h].pairs.zw;
+      } else if constexpr (Parts == 2) {
 #pragma unroll
-      for (ushort j = 0; j < kPerThread / 4; ++j) {
-        const ushort3 x = split(next[4 * j]), y = split(next[4 * j + 1]), z = split(next[4 * j + 2]),
-                      v = split(next[4 * j + 3]);
+        for (ushort j = 0; j < kPerThread / 4; ++j) {
+          const auto s2 = [](float val) -> ushort2 {
+            const uint hi = as_type<uint>(val) & 0xFFFF0000u;
+            const float r = val - as_type<float>(hi);
+            return ushort2(ushort(hi >> 16), ushort(as_type<uint>(r) >> 16));
+          };
+          const ushort2 x = s2(next[h][4 * j]), y = s2(next[h][4 * j + 1]), z = s2(next[h][4 * j + 2]),
+                        v = s2(next[h][4 * j + 3]);
+          *reinterpret_cast<threadgroup ushort4 *>(parts + 4 * j) = ushort4(x[0], y[0], z[0], v[0]);
+          *reinterpret_cast<threadgroup ushort4 *>(parts + kPlane + 4 * j) = ushort4(x[1], y[1], z[1], v[1]);
+        }
+      } else {
 #pragma unroll
-        for (ushort part = 0; part < Parts; ++part)
-          *reinterpret_cast<threadgroup ushort4 *>(parts + part * kPlane + 4 * j) =
-              ushort4(x[part], y[part], z[part], v[part]);
+        for (ushort j = 0; j < kPerThread / 4; ++j) {
+          const ushort3 x = split(next[h][4 * j]), y = split(next[h][4 * j + 1]), z = split(next[h][4 * j + 2]),
+                        v = split(next[h][4 * j + 3]);
+#pragma unroll
+          for (ushort part = 0; part < Parts; ++part)
+            *reinterpret_cast<threadgroup ushort4 *>(parts + part * kPlane + 4 * j) =
+                ushort4(x[part], y[part], z[part], v[part]);
+        }
       }
     }
-    if (step + 1 < steps && live_column) next = Eight<W>::load(w, (step + 1) * kStep + first, true);
+    if (step + 1 < steps && live_column) {
+#pragma unroll
+      for (ushort h = 0; h < Halves; ++h)
+        next[h] = Eight<W>::load(w, (step + 1) * (kStep * Halves) + h * kStep + first, true);
+    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (owns_rows) {
-      auto slice = a.template slice<kStep, kRowsPerSimdgroup>(step * kStep, 0);
-      if (step & 1) {
-        operation.run(slice, h1, high);
-        if constexpr (Parts >= 2) operation.run(slice, m1, low);
-        if constexpr (Parts == 3) operation.run(slice, l1, low);
+      if constexpr (Halves == 2) {
+        auto slice_a = a.template slice<kStep, kRowsPerSimdgroup>(step * (2 * kStep), 0);
+        auto slice_b = a.template slice<kStep, kRowsPerSimdgroup>(step * (2 * kStep) + kStep, 0);
+        if (step & 1) {
+          auto h1_a = plane(1, 0, 0), m1_a = plane(1, 0, 1);
+          auto h1_b = plane(1, 1, 0), m1_b = plane(1, 1, 1);
+          operation.run(slice_a, h1_a, high);
+          operation.run(slice_a, m1_a, low);
+          operation.run(slice_b, h1_b, high);
+          operation.run(slice_b, m1_b, low);
+        } else {
+          auto m0_a = plane(0, 0, 1);
+          auto h0_b = plane(0, 1, 0), m0_b = plane(0, 1, 1);
+          operation.run(slice_a, h0_a, high);
+          operation.run(slice_a, m0_a, low);
+          operation.run(slice_b, h0_b, high);
+          operation.run(slice_b, m0_b, low);
+        }
       } else {
-        operation.run(slice, h0, high);
-        if constexpr (Parts >= 2) operation.run(slice, m0, low);
-        if constexpr (Parts == 3) operation.run(slice, l0, low);
+        auto slice = a.template slice<kStep, kRowsPerSimdgroup>(step * kStep, 0);
+        if (step & 1) {
+          auto h1_a = plane(1, 0, 0);
+          operation.run(slice, h1_a, high);
+          if constexpr (Parts >= 2) {
+            auto m1_a = plane(1, 0, 1);
+            operation.run(slice, m1_a, low);
+          }
+          if constexpr (Parts == 3) {
+            auto l1_a = plane(1, 0, 2);
+            operation.run(slice, l1_a, low);
+          }
+        } else {
+          operation.run(slice, h0_a, high);
+          if constexpr (Parts >= 2) {
+            auto m0_a = plane(0, 0, 1);
+            operation.run(slice, m0_a, low);
+          }
+          if constexpr (Parts == 3) {
+            auto l0_a = plane(0, 0, 2);
+            operation.run(slice, l0_a, low);
+          }
+        }
       }
     }
   }

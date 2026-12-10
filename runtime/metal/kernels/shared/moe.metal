@@ -3,6 +3,8 @@
 #include "metal/kernels/common/lane_bindings.h"
 #include "metal/kernels/common/moe_expert_slab.h"
 #include "metal/kernels/common/short_convolution_row.h"
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace mpp::tensor_ops;
 
 // Routes group rows by expert so each tile streams its weights once. Each row
 // carries top_k routed experts plus the Shared slices of the shared expert
@@ -495,6 +497,356 @@ kernel void moe_combine_vec4(
     value += w * eo;
   }
   *reinterpret_cast<device bfloat4 *>(output + ulong(row) * params.hidden_size + dimension) = bfloat4(value);
+}
+
+kernel void moe_combine_vec8(
+    device const bfloat *expert_output [[buffer(0)]],
+    device const uint *route_rows [[buffer(1)]],
+    device const float *routing_weights [[buffer(2)]],
+    device const bfloat *residual [[buffer(3)]],
+    device bfloat *output [[buffer(4)]],
+    constant MoeCombineParams &params [[buffer(5)]],
+    uint2 group [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]]) {
+  const uint row = group.x;
+  const uint dim0 = (group.y * 256u + thread_index) * 8u;
+  if (row >= params.rows || dim0 >= params.hidden_size)
+    return;
+  threadgroup uint tg_grouped[32];
+  threadgroup float tg_weights[32];
+  const uint4 res_u = *reinterpret_cast<device const uint4 *>(residual + ulong(row) * params.hidden_size + dim0);
+  float4 val_lo = float4(as_type<bfloat4>(res_u.xy));
+  float4 val_hi = float4(as_type<bfloat4>(res_u.zw));
+  const ulong route = ulong(row) * params.routes_per_row;
+  for (uint base = 0u; base < params.routes_per_row; base += 32u) {
+    const uint chunk = min(32u, params.routes_per_row - base);
+    if (thread_index < chunk) {
+      tg_grouped[thread_index] = route_rows[route + base + thread_index];
+      tg_weights[thread_index] = routing_weights[route + base + thread_index];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = 0u; i < chunk; i += 4u) {
+      const uint g0 = tg_grouped[i + 0u];
+      const uint g1 = (i + 1u < chunk) ? tg_grouped[i + 1u] : ~0u;
+      const uint g2 = (i + 2u < chunk) ? tg_grouped[i + 2u] : ~0u;
+      const uint g3 = (i + 3u < chunk) ? tg_grouped[i + 3u] : ~0u;
+      const uint4 eo0 = (g0 != ~0u)
+                            ? *reinterpret_cast<device const uint4 *>(expert_output + ulong(g0) * params.hidden_size + dim0)
+                            : uint4(0u);
+      const uint4 eo1 = (g1 != ~0u)
+                            ? *reinterpret_cast<device const uint4 *>(expert_output + ulong(g1) * params.hidden_size + dim0)
+                            : uint4(0u);
+      const uint4 eo2 = (g2 != ~0u)
+                            ? *reinterpret_cast<device const uint4 *>(expert_output + ulong(g2) * params.hidden_size + dim0)
+                            : uint4(0u);
+      const uint4 eo3 = (g3 != ~0u)
+                            ? *reinterpret_cast<device const uint4 *>(expert_output + ulong(g3) * params.hidden_size + dim0)
+                            : uint4(0u);
+      if (g0 != ~0u) {
+        const float w = tg_weights[i + 0u];
+        val_lo += w * float4(as_type<bfloat4>(eo0.xy));
+        val_hi += w * float4(as_type<bfloat4>(eo0.zw));
+      }
+      if (g1 != ~0u) {
+        const float w = tg_weights[i + 1u];
+        val_lo += w * float4(as_type<bfloat4>(eo1.xy));
+        val_hi += w * float4(as_type<bfloat4>(eo1.zw));
+      }
+      if (g2 != ~0u) {
+        const float w = tg_weights[i + 2u];
+        val_lo += w * float4(as_type<bfloat4>(eo2.xy));
+        val_hi += w * float4(as_type<bfloat4>(eo2.zw));
+      }
+      if (g3 != ~0u) {
+        const float w = tg_weights[i + 3u];
+        val_lo += w * float4(as_type<bfloat4>(eo3.xy));
+        val_hi += w * float4(as_type<bfloat4>(eo3.zw));
+      }
+    }
+    if (base + 32u < params.routes_per_row)
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  *reinterpret_cast<device uint4 *>(output + ulong(row) * params.hidden_size + dim0) =
+      uint4(as_type<uint2>(bfloat4(val_lo)), as_type<uint2>(bfloat4(val_hi)));
+}
+
+// Pure BF16 zero-stage direct-device NAX shared-expert gate/up + SiLU (used when routed experts run INT8
+// and shared_expert weights are BF16/BF1664, e.g., R2 Hybrid BF16-dense + AF8G64-MoE).
+// Reads `input` in-place (no gather), writes BF16 intermediate starting at `shared_first_row`.
+// Keeps up results in NAX accumulator registers and writes output directly (8 KB TGEM -> 4 TGs/core occupancy).
+// Grid: (intermediate / 64, ceil(rows / 64), shared_slices), 256 threads (8 SGs: 4 gate + 4 up).
+kernel void moe_shared_bf16_gate_up_nax(
+    device bfloat *input [[buffer(0)]],
+    device const MoeTileDescriptor *tiles [[buffer(1)]],
+    device const uint *tile_count [[buffer(2)]],
+    device uchar *gw0 [[buffer(3)]],
+    device uchar *uw0 [[buffer(4)]],
+    device bfloat *output [[buffer(5)]],
+    constant MoeInt8ExpertParams &p [[buffer(6)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup bfloat gate_tg[64u * GGUF_TILE_COLUMNS];
+  const uint rows = p.floor_slots;
+  const uint shared_slices = p.chunk_slots;
+  const uint tile_rows = p.tiles;
+  const uint tile_row0 = group.y * 64u;
+  if (tile_row0 >= rows) return;
+  const uint shared_tiles = (rows + tile_rows - 1u) / tile_rows;
+  const uint shared_first_row = tiles[tile_count[1] - shared_slices * shared_tiles].first_row;
+  const uint slice = group.z;
+  const bool up = (simd_group & 1u) != 0u;
+  const uint row_h = (simd_group >> 1u) & 1u;
+  const uint col_h = simd_group >> 2u;
+  const uint K = p.input_size, N = p.output_size, groups = K / 32u;
+  const uint col_tile_stride = N / QUANT_TILE_ROWS;
+  device uchar *w0_base = up ? uw0 : gw0;
+  device bfloat *tw =
+      reinterpret_cast<device bfloat *>(w0_base) +
+      ((ulong(slice) * col_tile_stride + group.x) * groups * QUANT_TILE_ROWS + col_h * 32u) * 32u;
+  device bfloat *out = output + ulong(shared_first_row + slice * rows + tile_row0) * N + group.x * GGUF_TILE_COLUMNS;
+  if (rows >= 32u) {
+    const uint sg_row0 = tile_row0 + row_h * 32u;
+    const uint first_row = min(sg_row0, rows - 32u);
+    auto mA = tensor(input + ulong(first_row) * K, dextents<int, 2>{int(K), 32}, array<int, 2>{1, int(K)});
+    constexpr auto desc = matmul2d_descriptor(32, 32, 32, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto a0 = mA.slice<32, 32>(0, 0);
+    auto b0 = tensor(tw, extents<int, 32, 32>(), array<int, 2>{1, 32});
+    auto acc = op.get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+    if (sg_row0 < rows) {
+      for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+      for (uint g = 0u; g < groups; ++g) {
+        auto as = mA.slice<32, 32>(int(g * 32u), 0);
+        auto bs = tensor(tw + ulong(g) * QUANT_TILE_ROWS * 32u, extents<int, 32, 32>(), array<int, 2>{1, 32});
+        op.run(as, bs, acc);
+      }
+      if (!up) {
+        for (ushort i = 0; i < acc.get_capacity(); ++i) {
+          if (!acc.is_valid_element(i)) continue;
+          const auto idx = acc.get_multidimensional_index(i);
+          const uint gr = first_row + uint(idx[1]);
+          if (gr >= sg_row0 && gr < rows)
+            gate_tg[(gr - tile_row0) * GGUF_TILE_COLUMNS + col_h * 32u + uint(idx[0])] = bfloat(acc[i]);
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (up && sg_row0 < rows) {
+      for (ushort i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        const auto idx = acc.get_multidimensional_index(i);
+        const uint gr = first_row + uint(idx[1]);
+        if (gr >= sg_row0 && gr < rows) {
+          const uint lc = col_h * 32u + uint(idx[0]);
+          const bfloat gv = gate_tg[(gr - tile_row0) * GGUF_TILE_COLUMNS + lc];
+          out[ulong(gr - tile_row0) * N + lc] = bfloat(float(bfloat(acc[i])) * splash_silu(float(gv)));
+        }
+      }
+    }
+  } else if (rows >= 16u) {
+    const uint sg_row0 = row_h * 16u;
+    const uint first_row = min(sg_row0, rows - 16u);
+    auto mA = tensor(input + ulong(first_row) * K, dextents<int, 2>{int(K), 16}, array<int, 2>{1, int(K)});
+    constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto a0 = mA.slice<32, 16>(0, 0);
+    auto b0 = tensor(tw, extents<int, 32, 32>(), array<int, 2>{1, 32});
+    auto acc = op.get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+    if (sg_row0 < rows) {
+      for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+      for (uint g = 0u; g < groups; ++g) {
+        auto as = mA.slice<32, 16>(int(g * 32u), 0);
+        auto bs = tensor(tw + ulong(g) * QUANT_TILE_ROWS * 32u, extents<int, 32, 32>(), array<int, 2>{1, 32});
+        op.run(as, bs, acc);
+      }
+      if (!up) {
+        for (ushort i = 0; i < acc.get_capacity(); ++i) {
+          if (!acc.is_valid_element(i)) continue;
+          const auto idx = acc.get_multidimensional_index(i);
+          const uint gr = first_row + uint(idx[1]);
+          if (gr >= sg_row0 && gr < rows) gate_tg[gr * GGUF_TILE_COLUMNS + col_h * 32u + uint(idx[0])] = bfloat(acc[i]);
+        }
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (up && sg_row0 < rows) {
+      for (ushort i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        const auto idx = acc.get_multidimensional_index(i);
+        const uint gr = first_row + uint(idx[1]);
+        if (gr >= sg_row0 && gr < rows) {
+          const uint lc = col_h * 32u + uint(idx[0]);
+          const bfloat gv = gate_tg[gr * GGUF_TILE_COLUMNS + lc];
+          out[ulong(gr) * N + lc] = bfloat(float(bfloat(acc[i])) * splash_silu(float(gv)));
+        }
+      }
+    }
+  } else {
+    const uint tid = simd_group * 32u + simd_lane;
+    tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> tA(gate_tg, dextents<int, 2>{32, 16},
+                                                                   array<int, 2>{1, 32});
+    constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto a0 = tA.slice<32, 16>(0, 0);
+    auto b0 = tensor(tw, extents<int, 32, 32>(), array<int, 2>{1, 32});
+    auto acc = op.get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+    for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+    for (uint g = 0u; g < groups; ++g) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint idx = tid; idx < 16u * 32u; idx += 256u) {
+        const uint r = idx / 32u, k = idx % 32u;
+        gate_tg[idx] = r < rows ? input[ulong(r) * K + g * 32u + k] : bfloat(0.0f);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (row_h == 0u) {
+        auto bs = tensor(tw + ulong(g) * QUANT_TILE_ROWS * 32u, extents<int, 32, 32>(), array<int, 2>{1, 32});
+        op.run(a0, bs, acc);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!up && row_h == 0u) {
+      for (ushort i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        const auto idx = acc.get_multidimensional_index(i);
+        const uint r = uint(idx[1]);
+        if (r < rows) gate_tg[r * GGUF_TILE_COLUMNS + col_h * 32u + uint(idx[0])] = bfloat(acc[i]);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (up && row_h == 0u) {
+      for (ushort i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        const auto idx = acc.get_multidimensional_index(i);
+        const uint r = uint(idx[1]);
+        if (r < rows) {
+          const uint lc = col_h * 32u + uint(idx[0]);
+          const bfloat gv = gate_tg[r * GGUF_TILE_COLUMNS + lc];
+          out[ulong(r) * N + lc] = bfloat(float(bfloat(acc[i])) * splash_silu(float(gv)));
+        }
+      }
+    }
+  }
+}
+
+// Pure BF16 zero-stage direct-device NAX shared-expert down pass.
+// Grid: (hidden / 64, ceil(rows / 64), shared_slices), 128 threads (4 SGs: 2 row-halves x 2 col-halves).
+kernel void moe_shared_bf16_down_nax(
+    device bfloat *intermediate [[buffer(0)]],
+    device const MoeTileDescriptor *tiles [[buffer(1)]],
+    device const uint *tile_count [[buffer(2)]],
+    device uchar *sw0 [[buffer(3)]],
+    device bfloat *output [[buffer(4)]],
+    constant MoeInt8ExpertParams &p [[buffer(5)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint simd_lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  threadgroup bfloat a_stage[16u * 32u];
+  const uint rows = p.floor_slots;
+  const uint shared_slices = p.chunk_slots;
+  const uint tile_rows = p.tiles;
+  const uint tile_row0 = group.y * 64u;
+  if (tile_row0 >= rows) return;
+  const uint shared_tiles = (rows + tile_rows - 1u) / tile_rows;
+  const uint shared_first_row = tiles[tile_count[1] - shared_slices * shared_tiles].first_row;
+  const uint slice = group.z;
+  const uint K = p.input_size, N = p.output_size, groups = K / 32u;
+  const uint row_h = simd_group >> 1u, col_h = simd_group & 1u;
+  const uint col0 = group.x * GGUF_TILE_COLUMNS + col_h * 32u;
+  const uint col_tile_stride = N / QUANT_TILE_ROWS;
+  device bfloat *tw =
+      reinterpret_cast<device bfloat *>(sw0) +
+      ((ulong(slice) * col_tile_stride + group.x) * groups * QUANT_TILE_ROWS + col_h * 32u) * 32u;
+  device bfloat *in_slice = intermediate + ulong(shared_first_row + slice * rows) * K;
+  device bfloat *out_slice = output + ulong(shared_first_row + slice * rows) * N;
+  if (rows >= 32u) {
+    const uint sg_row0 = tile_row0 + row_h * 32u;
+    if (sg_row0 >= rows) return;
+    const uint first_row = min(sg_row0, rows - 32u);
+    auto mA = tensor(in_slice + ulong(first_row) * K, dextents<int, 2>{int(K), 32}, array<int, 2>{1, int(K)});
+    constexpr auto desc = matmul2d_descriptor(32, 32, 32, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto a0 = mA.slice<32, 32>(0, 0);
+    auto b0 = tensor(tw, extents<int, 32, 32>(), array<int, 2>{1, 32});
+    auto acc = op.get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+    for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+    for (uint g = 0u; g < groups; ++g) {
+      auto as = mA.slice<32, 32>(int(g * 32u), 0);
+      auto bs = tensor(tw + ulong(g) * QUANT_TILE_ROWS * 32u, extents<int, 32, 32>(), array<int, 2>{1, 32});
+      op.run(as, bs, acc);
+    }
+    if (sg_row0 + 32u <= rows) {
+      auto mC = tensor(out_slice + ulong(sg_row0) * N + col0, dextents<int, 2>{32, 32}, array<int, 2>{1, int(N)});
+      auto c_bf = op.get_destination_cooperative_tensor<decltype(a0), decltype(b0), bfloat>();
+      for (ushort i = 0; i < acc.get_capacity(); ++i) c_bf[i] = bfloat(acc[i]);
+      c_bf.store(mC);
+    } else {
+      for (ushort i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        const auto idx = acc.get_multidimensional_index(i);
+        const uint gr = first_row + uint(idx[1]);
+        if (gr >= sg_row0 && gr < rows) out_slice[ulong(gr) * N + col0 + uint(idx[0])] = bfloat(acc[i]);
+      }
+    }
+  } else if (rows >= 16u) {
+    const uint sg_row0 = row_h * 16u;
+    if (sg_row0 >= rows) return;
+    const uint first_row = min(sg_row0, rows - 16u);
+    auto mA = tensor(in_slice + ulong(first_row) * K, dextents<int, 2>{int(K), 16}, array<int, 2>{1, int(K)});
+    constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto a0 = mA.slice<32, 16>(0, 0);
+    auto b0 = tensor(tw, extents<int, 32, 32>(), array<int, 2>{1, 32});
+    auto acc = op.get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+    for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+    for (uint g = 0u; g < groups; ++g) {
+      auto as = mA.slice<32, 16>(int(g * 32u), 0);
+      auto bs = tensor(tw + ulong(g) * QUANT_TILE_ROWS * 32u, extents<int, 32, 32>(), array<int, 2>{1, 32});
+      op.run(as, bs, acc);
+    }
+    for (ushort i = 0; i < acc.get_capacity(); ++i) {
+      if (!acc.is_valid_element(i)) continue;
+      const auto idx = acc.get_multidimensional_index(i);
+      const uint gr = first_row + uint(idx[1]);
+      if (gr >= sg_row0 && gr < rows) out_slice[ulong(gr) * N + col0 + uint(idx[0])] = bfloat(acc[i]);
+    }
+  } else {
+    const uint tid = simd_group * 32u + simd_lane;
+    tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> tA(a_stage, dextents<int, 2>{32, 16},
+                                                                   array<int, 2>{1, 32});
+    constexpr auto desc = matmul2d_descriptor(16, 32, 32, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroup> op;
+    auto a0 = tA.slice<32, 16>(0, 0);
+    auto b0 = tensor(tw, extents<int, 32, 32>(), array<int, 2>{1, 32});
+    auto acc = op.get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+    for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+    for (uint g = 0u; g < groups; ++g) {
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint idx = tid; idx < 16u * 32u; idx += 128u) {
+        const uint r = idx / 32u, k = idx % 32u;
+        a_stage[idx] = r < rows ? in_slice[ulong(r) * K + g * 32u + k] : bfloat(0.0f);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (row_h == 0u) {
+        auto bs = tensor(tw + ulong(g) * QUANT_TILE_ROWS * 32u, extents<int, 32, 32>(), array<int, 2>{1, 32});
+        op.run(a0, bs, acc);
+      }
+    }
+    if (row_h == 0u) {
+      for (ushort i = 0; i < acc.get_capacity(); ++i) {
+        if (!acc.is_valid_element(i)) continue;
+        const auto idx = acc.get_multidimensional_index(i);
+        const uint r = uint(idx[1]);
+        if (r < rows) out_slice[ulong(r) * N + col0 + uint(idx[0])] = bfloat(acc[i]);
+      }
+    }
+  }
 }
 
 // A verify step's combine and the short convolution of its rows
