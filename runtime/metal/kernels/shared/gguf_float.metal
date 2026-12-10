@@ -250,6 +250,41 @@ inline void project(device bfloat *input, FloatProjection<T> projection, constan
   const uint K = p.input_size, steps = K / kStep;
   const uint row0 = y * kRows + sg * kRowsPerSimdgroup, first_row = min(row0, p.rows - kRowsPerSimdgroup);
   const uint col0 = projection.tile * kColumns;
+  const bool owns_rows = row0 < p.rows;   // uniform per simdgroup
+  if constexpr (Parts == 1) {
+    if (col0 + kColumns <= projection.output_size) {
+      // Zero-stage direct-device bfloat x bfloat NAX on contiguous [N][K] weights:
+      // eliminates TGEM weight staging and all K-loop barriers (100% bit-identical).
+      if (!owns_rows) return;
+      auto a = tensor(input + ulong(first_row) * K, dextents<int, 2>{int(K), kRowsPerSimdgroup},
+                      array<int, 2>{1, int(K)});
+      auto b = tensor(const_cast<device bfloat *>(
+                          reinterpret_cast<device const bfloat *>(float_row<bfloat>(projection.weights, col0, K))),
+                      dextents<int, 2>{int(K), kColumns}, array<int, 2>{1, int(K)});
+      constexpr auto descriptor = matmul2d_descriptor(kRowsPerSimdgroup, kColumns, kStep, false, true, false,
+                                                      matmul2d_descriptor::mode::multiply_accumulate);
+      matmul2d<descriptor, execution_simdgroups<1>> operation;
+      auto a0 = a.template slice<kStep, kRowsPerSimdgroup>(0, 0);
+      auto b0 = b.template slice<kStep, kColumns>(0, 0);
+      auto high = operation.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+#pragma unroll
+      for (ushort i = 0; i < high.get_capacity(); ++i) high[i] = 0.0f;
+      for (uint step = 0; step < steps; ++step) {
+        auto a_slice = a.template slice<kStep, kRowsPerSimdgroup>(step * kStep, 0);
+        auto b_slice = b.template slice<kStep, kColumns>(step * kStep, 0);
+        operation.run(a_slice, b_slice, high);
+      }
+#pragma unroll
+      for (ushort i = 0; i < high.get_capacity(); ++i) {
+        if (!high.is_valid_element(i)) continue;
+        const auto index = high.get_multidimensional_index(i);
+        const uint row = first_row + index[1], column_out = col0 + index[0];
+        if (row >= row0)
+          projection.output[ulong(row) * projection.out_stride + projection.out_offset + column_out] = T(high[i]);
+      }
+      return;
+    }
+  }
   const ushort t = sg * 32 + lane, column = t / (kStep / kPerThread), first = t % (kStep / kPerThread) * kPerThread;
   const bool live_column = col0 + column < projection.output_size;
   device const uchar *w = float_row<W>(projection.weights, live_column ? col0 + column : 0, K);
@@ -271,7 +306,6 @@ inline void project(device bfloat *input, FloatProjection<T> projection, constan
 #pragma unroll
   for (ushort i = 0; i < high.get_capacity(); ++i) high[i] = low[i] = 0.0f;
   Eight<W> next = Eight<W>::load(w, first, live_column);
-  const bool owns_rows = row0 < p.rows;   // uniform per simdgroup
   for (uint step = 0; step < steps; ++step) {
     threadgroup ushort *parts =
         reinterpret_cast<threadgroup ushort *>(stage + (step & 1) * Buffer) + column * kStep + first;

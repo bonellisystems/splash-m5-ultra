@@ -141,11 +141,16 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
     constexpr uint Rows = SPLASH_ATTENTION_TILE_ROWS;                          \
     threadgroup SplashSparseScratch<CacheElement, Rows * Group, HeadDim>       \
         scratch;                                                               \
-    const uint s = splash_attention_sequence_of_tile(params, group.y);         \
+    if (group.y >= params.tiles)                                               \
+      return;                                                                  \
+    const uint tile_gy = is_same<CacheElement, int8_t>::value                  \
+                             ? group.y                                         \
+                             : (params.tiles - 1u) - group.y;                  \
+    const uint s = splash_attention_sequence_of_tile(params, tile_gy);         \
     constant SplashAttentionSequence &sequence = params.sequence[s];           \
     const SplashAttentionRows rows = splash_attention_rows(layout, params, s); \
     const uint kv_head = group.x % Heads, split = group.x / Heads;             \
-    const uint tile_index = group.y - sequence.first_tile;                     \
+    const uint tile_index = tile_gy - sequence.first_tile;                     \
     const SplashAttentionTile tile =                                           \
         splash_attention_tile<Heads, Group, HeadDim>(params, sequence, rows,   \
                                                      kv_head, tile_index);     \

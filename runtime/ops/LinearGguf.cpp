@@ -713,6 +713,7 @@ void Linear::addGgufMatrix(metal::CommandGraph &graph, const LinearBuffers &b, c
   const uint32_t splits = plan.configuration().splits;
   const auto [partials, counters] = splitScratch(b, splits);
   const auto ultraRowGroups = [&](uint32_t r, uint32_t cols) noexcept -> MatrixRowGroups {
+    if (r <= 8u) return {1u, 8u};
     if (calibration_.cores < kApple10UltraGpuCores || r <= 32u) return matrixRowGroups(r);
     const uint32_t storage = matrixStorageRows(r);
     if (cols <= 512u && r <= 64u) return {(r + kMatrixFragmentRows - 1u) / kMatrixFragmentRows, kMatrixFragmentRows};
@@ -819,7 +820,8 @@ void Linear::addHyperUpMix(metal::CommandGraph &graph, const LinearBuffers &b, c
   if (plan.configuration().tile == LinearTile::GgufMatrix) {
     const uint32_t storage = matrixStorageRows(w.rows);
     const MatrixRowGroups groups =
-        (calibration_.cores < kApple10UltraGpuCores || w.rows <= 32u) ? matrixRowGroups(w.rows)
+        w.rows <= 8u ? MatrixRowGroups{1u, 8u}
+        : (calibration_.cores < kApple10UltraGpuCores || w.rows <= 32u) ? matrixRowGroups(w.rows)
         : (storage % 32u == 0u) ? MatrixRowGroups{(w.rows + 31u) / 32u, 32u}
                                 : MatrixRowGroups{(w.rows + kMatrixFragmentRows - 1u) / kMatrixFragmentRows,
                                                   kMatrixFragmentRows};
@@ -864,9 +866,10 @@ void addGgufPrefillInt8Quantize(metal::CommandGraph &graph, const metal::MetalBu
                                 const metal::MetalBuffer &codes, const metal::MetalBuffer &scales, uint32_t inputSize,
                                 uint32_t rows, uint32_t scaleStride) {
   const uint32_t groups = inputSize / GGUF_PREFILL_INT8_GROUP;
+  constexpr uint32_t groupsPerTg = 2u * GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS;
   graph.add("gguf_prefill_int8_quantize", {input, codes, scales},
             GgufPrefillInt8QuantizeParams{inputSize, rows, scaleStride},
-            {(groups + GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS - 1) / GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS, rows, 1},
+            {(groups + groupsPerTg - 1u) / groupsPerTg, rows, 1},
             {GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS * 32, 1, 1});
 }
 

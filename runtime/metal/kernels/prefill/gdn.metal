@@ -25,8 +25,8 @@ inline void gdn_fla_stage1_phase(
     device const bfloat *k, device const bfloat *v, device const float *decay, device const bfloat *beta,
     device half *W_out, device half *U_out, device float *Gamma_out, device float *TailD_out,
     constant GDNFlaParams &p, threadgroup half *KV_stage, threadgroup half *T_h, threadgroup float *D_raw,
-    threadgroup float *B_raw, threadgroup float *Gamma, threadgroup float *TailD, threadgroup float *cross,
-    uint2 gid, uint tid, uint sg) {
+    threadgroup float *B_raw, threadgroup float *Gamma, threadgroup float *TailD, threadgroup float *LogG,
+    threadgroup float *cross, uint2 gid, uint tid, uint sg) {
   constexpr uint C = SPLASH_GDN_FLA_CHUNK; // 64
   constexpr uint D = HeadDim;              // 128
   constexpr uint HPK = ValueHeads / KeyHeads;
@@ -66,25 +66,27 @@ inline void gdn_fla_stage1_phase(
       D_raw[tid] = decay[gi];
       B_raw[tid] = float(beta[gi]);
     }
-#pragma unroll
-    for (ushort i = 0; i < acc_kk.get_capacity(); ++i) {
-      if (!acc_kk.is_valid_element(i)) continue;
-      auto idx = acc_kk.get_multidimensional_index(i);
-      A_h[idx[1] * C + idx[0]] = half(acc_kk[i]);
-    }
+    for (uint idx = tid * 4u; idx < C * C; idx += Threads * 4u)
+      reinterpret_cast<threadgroup half4 *>(T_h + idx)[0] = half4(0.0h);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     const uint lane = tid & 31u;
-    // Parallel warp prefix/suffix product for Gamma and TailD across all 4 simdgroups (5 shuffle steps).
+    // Parallel warp prefix/suffix product for Gamma, LogG (for O(1) fused A_h write), and TailD across all 4 SGs.
     if (sg < 2u) {
-      float x = D_raw[tid];
+      const float d0 = D_raw[tid];
+      float x = d0;
 #pragma unroll
       for (uint d = 1u; d < 32u; d <<= 1u) {
         const float s = simd_shuffle_up(x, d);
         if (lane >= d) x *= s;
       }
       Gamma[tid] = x;
-      if (tid == 31u) cross[0] = x;
+      const float lg = simd_prefix_inclusive_sum(log(max(d0, 1e-30f)));
+      LogG[tid] = lg;
+      if (tid == 31u) {
+        cross[0] = x;
+        cross[2] = lg;
+      }
     } else {
       const uint half_rev = (sg == 2u) ? (63u - lane) : (31u - lane);
       float x = (lane == 0u) ? 1.0f : D_raw[half_rev + 1u];
@@ -96,24 +98,9 @@ inline void gdn_fla_stage1_phase(
       TailD[half_rev] = x;
       if (sg == 2u && lane == 31u) cross[1] = x * D_raw[32u];
     }
-    // Split lower/upper triangle of A_h and T_h zeroing across all 128 threads.
-    if (tid < C) {
-      const uint i = tid;
-      const float bi = B_raw[i];
-      float prod = 1.0f;
-      for (int j = int(i); j >= 0; --j) {
-        const float val = (uint(j) < i) ? (bi * prod * float(A_h[i * C + j])) : 0.0f;
-        A_h[i * C + j] = half(val);
-        prod *= D_raw[j];
-      }
-    } else {
-      const uint i = tid - C;
-      for (uint j = i + 1u; j < C; ++j) A_h[i * C + j] = half(0.0h);
-    }
-    for (uint idx = tid * 4u; idx < C * C; idx += Threads * 4u)
-      reinterpret_cast<threadgroup half4 *>(T_h + idx)[0] = half4(0.0h);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    // Finalize full 64-element Gamma/TailD and write A_h directly from acc_kk registers (zero 64-step serial loop!).
     if (tid < C) {
       const float g_val = (tid >= 32u) ? (Gamma[tid] * cross[0]) : Gamma[tid];
       const float td_val = (tid < 32u) ? (TailD[tid] * cross[1]) : TailD[tid];
@@ -121,6 +108,24 @@ inline void gdn_fla_stage1_phase(
       TailD[tid] = td_val;
       Gamma_out[(ulong(c) * ValueHeads + vh) * C + tid] = g_val;
       TailD_out[(ulong(c) * ValueHeads + vh) * C + tid] = td_val;
+    }
+    const float cross_lg = cross[2];
+#pragma unroll
+    for (ushort i = 0; i < acc_kk.get_capacity(); ++i) {
+      if (!acc_kk.is_valid_element(i)) continue;
+      const auto idx = acc_kk.get_multidimensional_index(i);
+      const uint r = idx[1], col = idx[0];
+      float val = 0.0f;
+      if (col < r) {
+        const float lg_r = (r >= 32u) ? (LogG[r] + cross_lg) : LogG[r];
+        const float lg_c = (col >= 32u) ? (LogG[col] + cross_lg) : LogG[col];
+        val = B_raw[r] * fast::exp(lg_r - lg_c) * acc_kk[i];
+      }
+      A_h[r * C + col] = half(val);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < C) {
       const uint blk = tid >> 4, col = tid & 15u, base = blk * 16u;
       float t16[16];
       t16[col] = 1.0f;
@@ -400,28 +405,28 @@ inline void gdn_fla_stage3_gated_phase(
     const ulong g_base = (ulong(c) * ValueHeads + vh) * C;
 
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (tid < C) {
-      D_raw[tid] = decay[(start + tid) * ValueHeads + vh];
+    if (sg < 2u) {
+      const float d0 = decay[(start + tid) * ValueHeads + vh];
       Gamma[tid] = Gamma_in[g_base + tid];
-    }
-#pragma unroll
-    for (ushort i = 0; i < acc_qk.get_capacity(); ++i) {
-      if (!acc_qk.is_valid_element(i)) continue;
-      auto idx = acc_qk.get_multidimensional_index(i);
-      M_h[idx[1] * C + idx[0]] = bfloat(acc_qk[i]);
+      const float lg = simd_prefix_inclusive_sum(log(max(d0, 1e-30f)));
+      D_raw[tid] = lg;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (tid < C) {
-      const uint i = tid;
-      float prod = 1.0f;
-      for (int j = int(i); j >= 0; --j) {
-        M_h[i * C + j] = bfloat(prod * float(M_h[i * C + j]));
-        prod *= D_raw[j];
+    // Write causal decay-masked M_h directly from acc_qk registers in O(1) parallel (zero 64-step serial loop!).
+    const float cross_lg = D_raw[31u];
+#pragma unroll
+    for (ushort i = 0; i < acc_qk.get_capacity(); ++i) {
+      if (!acc_qk.is_valid_element(i)) continue;
+      const auto idx = acc_qk.get_multidimensional_index(i);
+      const uint r = idx[1], col = idx[0];
+      float val = 0.0f;
+      if (col <= r) {
+        const float lg_r = (r >= 32u) ? (D_raw[r] + cross_lg) : D_raw[r];
+        const float lg_c = (col >= 32u) ? (D_raw[col] + cross_lg) : D_raw[col];
+        val = fast::exp(lg_r - lg_c) * acc_qk[i];
       }
-    } else {
-      const uint i = tid - C;
-      for (uint j = i + 1u; j < C; ++j) M_h[i * C + j] = bfloat(0.0f);
+      M_h[r * C + col] = bfloat(val);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -679,10 +684,10 @@ GDN_SCAN_PREFILL_ENTRY(prefill_gdn_scan_vh64, 16, 64, 128)
     threadgroup half T_h[SPLASH_GDN_FLA_CHUNK * SPLASH_GDN_FLA_CHUNK];         \
     threadgroup float D_raw[SPLASH_GDN_FLA_CHUNK],                             \
         B_raw[SPLASH_GDN_FLA_CHUNK], Gamma[SPLASH_GDN_FLA_CHUNK],              \
-        TailD[SPLASH_GDN_FLA_CHUNK], cross[2];                                 \
+        TailD[SPLASH_GDN_FLA_CHUNK], LogG[SPLASH_GDN_FLA_CHUNK], cross[3];     \
     gdn_fla_stage1_phase<KeyHeads, ValueHeads, HeadDim>(                       \
         k, v, decay, beta, W_out, U_out, Gamma_out, TailD_out, p, KV_stage,    \
-        T_h, D_raw, B_raw, Gamma, TailD, cross, gid, tid, sg);                 \
+        T_h, D_raw, B_raw, Gamma, TailD, LogG, cross, gid, tid, sg);           \
   }
 GDN_FLA_STAGE1_ENTRY(prefill_gdn_fla_stage1, 16, 48, 128)
 GDN_FLA_STAGE1_ENTRY(prefill_gdn_fla_stage1_vh32, 16, 32, 128)

@@ -1197,7 +1197,9 @@ void ggufProjectionMatrix(metal::MetalBackend &backend) {
           "fp32 rows were written into a bf16 output");
   require(graph.empty(), "an invalid fp32 block projection encoded a dispatch");
   (void)linear.add(graph, fp32Buffers, head, fp32);
-  require(graph.dispatches().size() == 1 && graph.dispatches()[0].pipelineName == "gguf_matrix_a_f32_m16",
+  require(graph.dispatches().size() == 1 &&
+              (graph.dispatches()[0].pipelineName == "gguf_matrix_a_f32_m8" ||
+               graph.dispatches()[0].pipelineName == "gguf_matrix_a_f32_m16"),
           "the fp32 block projection did not encode its fp32 kernel (" +
               (graph.dispatches().empty() ? std::string("none") : std::string(graph.dispatches()[0].pipelineName)) + ")");
   for (const LinearConfig config : {LinearConfig{.tile = LinearTile::GgufStaged}, {.tile = LinearTile::GgufRegister}}) {

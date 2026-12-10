@@ -47,7 +47,7 @@ enum QuantKind : ushort { QuantLinear, QuantCodebook, QuantInt8, QuantGrid, Quan
 inline half2 quant_e4m3_pair(uint pair) { return as_type<half2>(((pair & 0x007F007Fu) << 7) | ((pair & 0x00800080u) << 8)); }
 // The four E4M3 bytes of a word, in byte order, as quant_e4m3_pair's halves.
 inline half4 quant_e4m3_word(uint word) {
-  const half2 even = quant_e4m3_pair(word & 0x00FF00FFu), odd = quant_e4m3_pair((word >> 8) & 0x00FF00FFu);
+  const half2 even = quant_e4m3_pair(word), odd = quant_e4m3_pair(word >> 8);
   return half4(even.x, odd.x, even.y, odd.y);
 }
 // The scale of quant_e4m3_pair's halves in an MXFP8 group of E8M0 exponent e: 2^(e - 127) 2^8 = 2^(e - 119), a

@@ -97,6 +97,7 @@ template <typename CacheElement, uint M, uint HeadDim> struct SplashSparseScratc
   float row_sum[M];
   float previous_scale[M];
   atomic_uint rescale;
+  uint contiguous;
 };
 
 // The place in its page of the block of a step's slot: the block's own, or
@@ -120,6 +121,31 @@ inline void splash_sparse_gather(
     uint thread_index) {
   constexpr uint D = HeadDim;
   constexpr uint RowChunks = D * sizeof(CacheElement) / 16;
+  constexpr uint Blocks = Tokens / SplashSparseBlockTokens;
+  if constexpr (!is_same<CacheElement, int8_t>::value && Blocks == 8u &&
+                (SplashSparseBlockTokens * RowChunks) % 32u == 0u) {
+    // One 32-lane simdgroup owns one block slot (4 consecutive tokens): single
+    // page lookup per simdgroup, uniform branch, and coalesced 512B streams.
+    const uint slot = thread_index >> 5u;
+    const uint lane = thread_index & 31u;
+    const uint entry = entries[slot];
+    const bool valid = entry != SplashSparseNoEntry;
+    device const uint4 *src = nullptr;
+    if (valid) {
+      const uint page_token =
+          splash_sparse_place<Located>(entries, places, slot) * SplashSparseBlockTokens;
+      const SplashKvPageTensors<CacheElement> tensors = addressing.page(pages[slot]);
+      src = reinterpret_cast<device const uint4 *>(
+          (values ? tensors.values : tensors.keys) + ulong(page_token) * D);
+    }
+    threadgroup uint4 *dst =
+        reinterpret_cast<threadgroup uint4 *>(stage + slot * SplashSparseBlockTokens * D);
+    constexpr uint Iters = (SplashSparseBlockTokens * RowChunks) / 32u;
+#pragma unroll
+    for (uint i = 0; i < Iters; ++i)
+      dst[i * 32u + lane] = valid ? src[i * 32u + lane] : uint4(0);
+    return;
+  }
   for (uint chunk = thread_index; chunk < Tokens * RowChunks; chunk += 256) {
     const uint token = chunk / RowChunks;
     const uint slot = token / SplashSparseBlockTokens;
@@ -177,14 +203,22 @@ inline void splash_sparse_softmax_lane(
           (first + t < anchor || ((ancestors >> min(first + t - anchor, 31u)) & 1u)))
         allowed |= 1u << (slot * SplashSparseBlockTokens + t);
   }
-  float score[TokensPerLane];
-#pragma unroll
-  for (uint j = 0; j < TokensPerLane; ++j) {
-    float value = float(scores[fused_row * Tokens + column + j]);
-    if constexpr (Quantized)
-      value *= key_scales[column + j];
-    score[j] = (allowed >> j) & 1u ? value * score_scale : -INFINITY;
+  threadgroup const vec<Score, 4> *scores4 =
+      reinterpret_cast<threadgroup const vec<Score, 4> *>(scores + fused_row * Tokens + column);
+  float4 low = float4(scores4[0]), high = float4(scores4[1]);
+  if constexpr (Quantized) {
+    threadgroup const float4 *ks4 = reinterpret_cast<threadgroup const float4 *>(key_scales + column);
+    low *= ks4[0];
+    high *= ks4[1];
   }
+  low *= score_scale;
+  high *= score_scale;
+  float score[TokensPerLane] = {
+      (allowed & 1u) ? low.x : -INFINITY,   (allowed & 2u) ? low.y : -INFINITY,
+      (allowed & 4u) ? low.z : -INFINITY,   (allowed & 8u) ? low.w : -INFINITY,
+      (allowed & 16u) ? high.x : -INFINITY, (allowed & 32u) ? high.y : -INFINITY,
+      (allowed & 64u) ? high.z : -INFINITY, (allowed & 128u) ? high.w : -INFINITY,
+  };
   float local_max = -INFINITY;
 #pragma unroll
   for (uint j = 0; j < TokensPerLane; ++j)
@@ -214,13 +248,24 @@ inline void splash_sparse_softmax_lane(
     if (scale != 1.0f)
       atomic_store_explicit(rescale, 1u, memory_order_relaxed);
   }
-#pragma unroll
-  for (uint j = 0; j < TokensPerLane; ++j) {
-    float weighted = probability[j];
-    if constexpr (Quantized)
-      weighted = (allowed >> j) & 1u ? weighted * value_scales[column + j] : 0.0f;
-    probabilities[fused_row * Tokens + column + j] = bfloat(weighted);
+  float4 low_w(probability[0], probability[1], probability[2], probability[3]);
+  float4 high_w(probability[4], probability[5], probability[6], probability[7]);
+  if constexpr (Quantized) {
+    threadgroup const float4 *vs4 = reinterpret_cast<threadgroup const float4 *>(value_scales + column);
+    const float4 vlo = vs4[0], vhi = vs4[1];
+    low_w = float4((allowed & 1u) ? probability[0] * vlo.x : 0.0f,
+                   (allowed & 2u) ? probability[1] * vlo.y : 0.0f,
+                   (allowed & 4u) ? probability[2] * vlo.z : 0.0f,
+                   (allowed & 8u) ? probability[3] * vlo.w : 0.0f);
+    high_w = float4((allowed & 16u) ? probability[4] * vhi.x : 0.0f,
+                    (allowed & 32u) ? probability[5] * vhi.y : 0.0f,
+                    (allowed & 64u) ? probability[6] * vhi.z : 0.0f,
+                    (allowed & 128u) ? probability[7] * vhi.w : 0.0f);
   }
+  threadgroup bfloat4 *probs4 =
+      reinterpret_cast<threadgroup bfloat4 *>(probabilities + fused_row * Tokens + column);
+  probs4[0] = bfloat4(low_w);
+  probs4[1] = bfloat4(high_w);
 }
 
 // One tile over its split's run of its block list (`list`, `count` entries),
@@ -313,32 +358,85 @@ inline void splash_sparse_attention_tile(
   }
 
   for (uint step = begin; step < end; step += Blocks) {
-    if (thread_index < Blocks) {
-      constexpr uint PageBlocks = SplashKvPageTokens / SplashSparseBlockTokens;
-      const uint index = step + thread_index;
-      uint entry = SplashSparseNoEntry;
-      if (index < end)
-        entry = list ? list[index] : index << SPLASH_ATTENTION_BLOCK_ROW_BITS | AllRows;
-      if ((entry >> SPLASH_ATTENTION_BLOCK_ROW_BITS) >= history)
-        entry = SplashSparseNoEntry;
-      const uint block = entry >> SPLASH_ATTENTION_BLOCK_ROW_BITS;
-      scratch.entries[thread_index] = entry;
-      if constexpr (Located) {
-        const uint location = entry == SplashSparseNoEntry ? SPLASH_ATTENTION_PAGED : locations[index];
-        const bool paged = location == SPLASH_ATTENTION_PAGED;
-        scratch.pages[thread_index] =
-            entry == SplashSparseNoEntry ? SplashKvPage(0)
-            : paged                      ? page_table[block / PageBlocks]
-                                         : location_pages[location >> SPLASH_ATTENTION_LOCATION_BLOCK_BITS];
-        places[thread_index] = (paged ? block : location) % PageBlocks;
-      } else {
-        scratch.pages[thread_index] =
-            entry == SplashSparseNoEntry ? SplashKvPage(0) : page_table[block / PageBlocks];
+    constexpr uint PageBlocks = SplashKvPageTokens / SplashSparseBlockTokens;
+    constexpr bool DirectCapable = !Quantized && Blocks == PageBlocks;
+    if (thread_index < (DirectCapable ? 32u : Blocks)) {
+      bool slot_ok = true;
+      SplashKvPage page_val = SplashKvPage(0);
+      if (thread_index < Blocks) {
+        const uint index = step + thread_index;
+        uint entry = SplashSparseNoEntry;
+        if (index < end)
+          entry = list ? list[index] : index << SPLASH_ATTENTION_BLOCK_ROW_BITS | AllRows;
+        if ((entry >> SPLASH_ATTENTION_BLOCK_ROW_BITS) >= history)
+          entry = SplashSparseNoEntry;
+        const uint block = entry >> SPLASH_ATTENTION_BLOCK_ROW_BITS;
+        scratch.entries[thread_index] = entry;
+        uint place = 0u;
+        if constexpr (Located) {
+          const uint location = entry == SplashSparseNoEntry ? SPLASH_ATTENTION_PAGED : locations[index];
+          const bool paged = location == SPLASH_ATTENTION_PAGED;
+          page_val = entry == SplashSparseNoEntry ? SplashKvPage(0)
+                     : paged                      ? page_table[block / PageBlocks]
+                                                  : location_pages[location >> SPLASH_ATTENTION_LOCATION_BLOCK_BITS];
+          place = (paged ? block : location) % PageBlocks;
+          places[thread_index] = place;
+        } else {
+          page_val = entry == SplashSparseNoEntry ? SplashKvPage(0) : page_table[block / PageBlocks];
+          place = block % PageBlocks;
+        }
+        scratch.pages[thread_index] = page_val;
+        slot_ok = (entry != SplashSparseNoEntry) && (place == thread_index);
+      }
+      if constexpr (DirectCapable) {
+        const uint lo = uint(page_val), hi = uint(page_val >> 32u);
+        const uint p0_lo = simd_broadcast(lo, 0u), p0_hi = simd_broadcast(hi, 0u);
+        if (thread_index < Blocks)
+          slot_ok = slot_ok && (lo == p0_lo) && (hi == p0_hi);
+        const bool all_ok = simd_all(slot_ok);
+        if (thread_index == 0u)
+          scratch.contiguous = all_ok ? 1u : 0u;
       }
     }
     if (thread_index == 0)
       atomic_store_explicit(&scratch.rescale, 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if constexpr (DirectCapable) {
+      if (scratch.contiguous != 0u) {
+        // All Blocks=8 slots form one contiguous 32-token KV page: consume
+        // device K and V directly with zero TGEM gather copies and 1 fewer barrier.
+        const SplashKvPageTensors<CacheElement> tensors = addressing.page(scratch.pages[0]);
+        auto kt = tensor(tensors.keys, extents<int, D, N>(), array<int, 2>{1, D});
+        auto step_scores = qk.template get_destination_cooperative_tensor<
+            decltype(q0), decltype(kt), Score>();
+        qk.run(q0, kt, step_scores);
+        step_scores.store(st.template slice<N, M>(0, 0));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint lane = thread_index; lane < M * N / 8; lane += 256)
+          splash_sparse_softmax_lane<QueryHeadsPerKVHead, N, HeadDim, Quantized, Score>(
+              score_tile, score_scale, scratch.probabilities, scratch.row_max, scratch.row_sum,
+              scratch.previous_scale, &scratch.rescale, scratch.key_scales,
+              scratch.value_scales, scratch.entries, first_position, active_rows, tree, attended, lane);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (atomic_load_explicit(&scratch.rescale, memory_order_relaxed)) {
+#pragma unroll
+          for (ushort index = 0; index < running.get_capacity(); ++index) {
+            if (!running_full && !running.is_valid_element(index))
+              continue;
+            auto coordinates = running.get_multidimensional_index(index);
+            running[index] *= scratch.previous_scale[coordinates[1]];
+          }
+        }
+        auto vt = tensor(tensors.values, extents<int, D, N>(), array<int, 2>{1, D});
+        pv.run(p0, vt, running);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        continue;
+      }
+    }
+
     splash_sparse_gather<KVHeads, HeadDim, CacheElement, N, Located>(scratch.stage, scratch.entries, scratch.pages,
                                                                       places, addressing, false, thread_index);
     if constexpr (Quantized) {

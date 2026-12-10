@@ -42,27 +42,60 @@ kernel void gguf_prefill_int8_quantize(device const bfloat *input [[buffer(0)]],
                                        uint2 tid [[threadgroup_position_in_grid]],
                                        ushort lane [[thread_index_in_simdgroup]],
                                        ushort simd_group [[simdgroup_index_in_threadgroup]]) {
-  const uint g = tid.x * GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS + simd_group, row = tid.y;
-  if (g >= p.input_size / GGUF_PREFILL_INT8_GROUP || row >= p.rows) return;
-  threadgroup uchar qbuf[GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS][64];
-  const ulong at = ulong(row) * p.input_size + g * GGUF_PREFILL_INT8_GROUP;
-  const bfloat b0 = input[at + lane], b1 = input[at + 32 + lane];
-  const float x0 = float(b0), x1 = float(b1);
-  const Int8Block block = int8_activation_block(simd_max(max(fabs(x0), fabs(x1))));
-  const int q0 = int8_activation_code(x0, block.inverse), q1 = int8_activation_code(x1, block.inverse);
-  const uint position = prefill_int8_position(quant_slot(lane));
-  qbuf[simd_group][position] = uchar(char(q0));
-  qbuf[simd_group][32u + position] = uchar(char(q1));
+  // Dual-group bfloat4 path: each simdgroup quantizes 2 consecutive 64-input groups in parallel
+  // (16 lanes x bfloat4 per group) and stores 128 contiguous code bytes across all 32 lanes.
+  const uint groups = p.input_size / GGUF_PREFILL_INT8_GROUP;
+  const uint g_pair = (tid.x * GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS + simd_group) * 2u;
+  const uint row = tid.y;
+  if (g_pair >= groups || row >= p.rows) return;
+  threadgroup uchar qbuf[GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS][128];
+  const uint half_sg = lane >> 4u, in16 = lane & 15u;
+  const uint g = g_pair + half_sg;
+  const bool has_g = g < groups;
+  const ulong row_at = ulong(row) * p.input_size;
+  const bfloat4 bf = has_g ? *reinterpret_cast<device const bfloat4 *>(input + row_at + g * GGUF_PREFILL_INT8_GROUP +
+                                                                       in16 * 4u)
+                           : bfloat4(bfloat(0.0f));
+  const float4 x = float4(bf);
+  float mx = max(max(fabs(x.x), fabs(x.y)), max(fabs(x.z), fabs(x.w)));
+  mx = max(mx, simd_shuffle_xor(mx, 1));
+  mx = max(mx, simd_shuffle_xor(mx, 2));
+  mx = max(mx, simd_shuffle_xor(mx, 4));
+  mx = max(mx, simd_shuffle_xor(mx, 8));
+  const Int8Block block = int8_activation_block(mx);
+  const int q0 = int8_activation_code(x.x, block.inverse);
+  const int q1 = int8_activation_code(x.y, block.inverse);
+  const int q2 = int8_activation_code(x.z, block.inverse);
+  const int q3 = int8_activation_code(x.w, block.inverse);
+  const uint half32 = (in16 >> 3u) * 32u, in32 = (in16 & 7u) * 4u;
+  threadgroup uchar *qb = qbuf[simd_group] + half_sg * 64u;
+  qb[half32 + prefill_int8_position(quant_slot(in32 + 0u))] = uchar(char(q0));
+  qb[half32 + prefill_int8_position(quant_slot(in32 + 1u))] = uchar(char(q1));
+  qb[half32 + prefill_int8_position(quant_slot(in32 + 2u))] = uchar(char(q2));
+  qb[half32 + prefill_int8_position(quant_slot(in32 + 3u))] = uchar(char(q3));
   simdgroup_barrier(mem_flags::mem_threadgroup);
-  if (lane < 16u) {
-    reinterpret_cast<device uint *>(codes + at)[lane] =
+  if (g_pair + 1u < groups || lane < 16u) {
+    reinterpret_cast<device uint *>(codes + row_at + g_pair * GGUF_PREFILL_INT8_GROUP)[lane] =
         reinterpret_cast<threadgroup const uint *>(qbuf[simd_group])[lane];
   }
-  const int sum = simd_sum(q0 + q1);
-  const bool finite = simd_all(!int8_activation_not_finite(b0) && !int8_activation_not_finite(b1));
-  if (lane != 0) return;
-  ((device uint2 *)scales)[ulong(g) * p.storage_rows + row] =
-      uint2(int8_activation_bits(block.scale, finite), int8_activation_bits(block.scale * float(sum), finite));
+  int sum = q0 + q1 + q2 + q3;
+  sum += simd_shuffle_xor(sum, 1);
+  sum += simd_shuffle_xor(sum, 2);
+  sum += simd_shuffle_xor(sum, 4);
+  sum += simd_shuffle_xor(sum, 8);
+  uint fin = (!int8_activation_not_finite(bf.x) && !int8_activation_not_finite(bf.y) &&
+              !int8_activation_not_finite(bf.z) && !int8_activation_not_finite(bf.w))
+                 ? 1u
+                 : 0u;
+  fin &= simd_shuffle_xor(fin, 1);
+  fin &= simd_shuffle_xor(fin, 2);
+  fin &= simd_shuffle_xor(fin, 4);
+  fin &= simd_shuffle_xor(fin, 8);
+  if (in16 == 0u && has_g) {
+    ((device uint2 *)scales)[ulong(g) * p.storage_rows + row] =
+        uint2(int8_activation_bits(block.scale, fin != 0u),
+              int8_activation_bits(block.scale * float(sum), fin != 0u));
+  }
 }
 
 // The (column tile, row tile) of tile index `at` of grid.x column tiles by grid.y row tiles:

@@ -265,10 +265,19 @@ namespace {
 // A step's grouping into tiles, which its expert passes read: the gate/up
 // pass's column tiles are its staged columns. A streamed block's grouping is
 // that of a step whose passes run around its load (MoE::add).
+bool useInt8FusedGateUpQ8(const MoePlan &plan, const BlockMoeWeights &weights) noexcept {
+  const MoeShape shape = plan.shape();
+  return plan.configuration().int8Passes && plan.tileRows() >= 64 &&
+         weights.gate.routed.formatId == weights.up.routed.formatId &&
+         shape.expertIntermediateSize % GGUF_PREFILL_INT8_GROUP == 0;
+}
+
 MoeGroupParams groupParams(const MoePlan &plan, const BlockMoeWeights &weights) {
   const MoeShape shape = plan.shape();
+  const bool int8M128Fused = useInt8FusedGateUpQ8(plan, weights) && plan.tileRows() == 128;
   const uint32_t gateUpCols =
-      (plan.configuration().int8Passes || useBf16DirectExperts(plan, weights))
+      int8M128Fused ? (shape.expertIntermediateSize / GGUF_TILE_COLUMNS) * 2u
+      : (plan.configuration().int8Passes || useBf16DirectExperts(plan, weights))
           ? shape.expertIntermediateSize / GGUF_TILE_COLUMNS
           : shape.expertIntermediateSize / GGUF_STAGED_COLUMNS;
   return {plan.rows(),
@@ -337,9 +346,10 @@ void addInt8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, const
               {n / GGUF_TILE_COLUMNS, plan.maximumTiles(), 1}, grid, {threads, 1, 1});
     graph.addresses(weights.chunks.planes());
   };
-  const bool fuseGateUpQ8 = plan.tileRows() >= 64 && weights.gate.routed.formatId == weights.up.routed.formatId &&
-                            intermediate % GGUF_PREFILL_INT8_GROUP == 0;
+  const bool fuseGateUpQ8 = useInt8FusedGateUpQ8(plan, weights);
   if (fuseGateUpQ8) {
+    const uint32_t gateUpCols =
+        (intermediate / GGUF_TILE_COLUMNS) * (plan.tileRows() == 128 ? 2u : 1u);
     graph.add(prefix + weights.gate.routed.name() + "_gate_up_q8" + slices,
               {scratch.groupedCodes, scratch.groupedScales, scratch.tileDescriptors, scratch.tileCount,
                weights.gate.shared.plane0, weights.gate.shared.plane1Slot(), weights.gate.shared.meta,
@@ -348,7 +358,7 @@ void addInt8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, const
               MoeInt8ExpertParams{hidden, intermediate, shape.experts, weights.gate.routed.formatId,
                                   weights.gate.shared.formatId, weights.chunks.floorSlots(),
                                   weights.chunks.chunkSlots(), MOE_TILES_ALL, routes},
-              {intermediate / GGUF_TILE_COLUMNS, plan.maximumTiles(), 1}, gateUpGrid, {threads, 1, 1});
+              {gateUpCols, plan.maximumTiles(), 1}, gateUpGrid, {256u, 1, 1});
     graph.addresses(weights.chunks.planes());
     pass("down", weights.down, intermediate, hidden, scratch.expertIntermediate, scratch.groupedInput,
          scratch.expertOutput, downGrid);
