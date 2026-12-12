@@ -228,7 +228,8 @@ uint32_t LinearPlan::storageRows() const noexcept {
   if (config_.tile == LinearTile::GgufColumn) return workload_.rows;
   if (config_.tile == LinearTile::GgufMatrix) return matrixStorageRows(workload_.rows);
   if (config_.tile == LinearTile::GgufRegister) return tableTiles(workload_.rows) * GGUF_TABLE16_ROWS;
-  if (config_.tile == LinearTile::GgufPrefill || config_.tile == LinearTile::GgufPrefillInt8)
+  if (config_.tile == LinearTile::GgufPrefillInt8) return workload_.rows;
+  if (config_.tile == LinearTile::GgufPrefill)
     return (workload_.rows + GGUF_PREFILL_ROWS - 1) / GGUF_PREFILL_ROWS * GGUF_PREFILL_ROWS;
   return stagedStorageRows(workload_.rows, config_.sixteenRows, config_.decodeInt8);
 }
@@ -564,7 +565,7 @@ void Linear::addGgufPrefillInt8(metal::CommandGraph &graph, const LinearBuffers 
   const bool ultra = calibration_.cores >= 64;
   for (const QuantizedSegment &s : p.blocks().segments) {
     const uint32_t columnTiles = s.outputSize / GGUF_TILE_COLUMNS;
-    if (ultra && ((w.rows >= 1024 && s.outputSize >= 1024) || (w.rows >= 256 && s.outputSize >= 65536))) {
+    if (ultra && ((w.rows >= 512 && s.outputSize >= 1024) || (w.rows >= 256 && s.outputSize >= 2048))) {
       const uint32_t rowTiles128 = (w.rows + 127u) / 128u;
       graph.add(kernelInstance(std::string("gguf_prefill_int8_m128_") + s.name() + "_" + epilogue, plan.destination()),
                 {b.scratch.input, b.scratch.sums, s.plane0, s.plane1Slot(), s.meta, b.output,
@@ -574,7 +575,8 @@ void Linear::addGgufPrefillInt8(metal::CommandGraph &graph, const LinearBuffers 
                 {GGUF_PREFILL_INT8_WALK, (columnTiles * rowTiles128 + GGUF_PREFILL_INT8_WALK - 1) / GGUF_PREFILL_INT8_WALK,
                  1},
                 {256, 1, 1});
-    } else if (ultra && w.rows >= 512 && s.outputSize >= 256) {
+    } else if (ultra && w.rows >= 512 && s.outputSize >= 256 &&
+               uint64_t{columnTiles} * ((w.rows + 63u) / 64u) >= calibration_.cores) {
       const uint32_t rowTiles64 = (w.rows + 63u) / 64u;
       graph.add(kernelInstance(std::string("gguf_prefill_int8_m64_") + s.name() + "_" + epilogue, plan.destination()),
                 {b.scratch.input, b.scratch.sums, s.plane0, s.plane1Slot(), s.meta, b.output,
@@ -837,7 +839,7 @@ void Linear::addHyperUpMix(metal::CommandGraph &graph, const LinearBuffers &b, c
     const uint32_t storage = plan.storageRows();
     if (b.prepared.layout != LinearInput::PrefillInt8 || !b.prepared.source.sameView(b.input))
       addGgufPrefillInt8Quantize(graph, b.input, b.scratch.input, b.scratch.sums, k, w.rows, storage);
-    const bool useM128 = calibration_.cores >= 64 && w.rows >= 1024;
+    const bool useM128 = calibration_.cores >= 64 && w.rows >= 512;
     const uint32_t rowTiles = useM128 ? (w.rows + 127u) / 128u : (w.rows + 63u) / 64u;
     graph.add(std::string(useM128 ? "gguf_prefill_int8_m128_" : "gguf_prefill_int8_m64_") + s.name() + "_hmix",
               {b.scratch.input, b.scratch.sums, s.plane0, s.plane1Slot(), s.meta, b.output, b.residual},

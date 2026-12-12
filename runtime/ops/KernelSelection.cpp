@@ -394,10 +394,14 @@ LinearConfig selectProjection(const KernelCalibration &calibration, Int8Activati
                               LinearWorkload w, const UnitFormats &unit, std::span<const UnitFormats> pairTensors) {
   LinearConfig config = bf16Projection(calibration, step, w, unit, pairTensors);
   if (int8Activations == Int8Activations::Off) return config;
+  const bool denseDecodeInt8 = step == StepKind::Decode && calibration.cores >= kApple10UltraGpuCores &&
+                               w.rows >= 256u && w.matrix.outputSize >= 1024u &&
+                               w.epilogue != LinearEpilogue::GateUp && w.epilogue != LinearEpilogue::HyperLow;
   if (w.rows > kMaximumDecodeTileRows &&
       (int8PrefillPaths(calibration, int8Activations, step, w.rows) ||
        (int8Activations == Int8Activations::On && calibration.projection.prefillInt8 &&
-        w.rows >= 256u && w.matrix.outputSize >= 65536u && w.epilogue == LinearEpilogue::None)) &&
+        (denseDecodeInt8 ||
+         (w.rows >= 256u && w.matrix.outputSize >= 65536u && w.epilogue == LinearEpilogue::None)))) &&
       unit.prefillInt8Takes)
     return {.tile = LinearTile::GgufPrefillInt8};
   config.decodeInt8 = unit.decodeInt8Takes && decodeInt8(calibration.projection, step, w, config);
