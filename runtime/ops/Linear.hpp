@@ -442,6 +442,12 @@ public:
   // one decode tile or across multi-row-group GgufMatrix in a decode step,
   // avoiding re-reading the vocabulary weights per 64-row pass).
   [[nodiscard]] bool singlePassHead(const Projection &projection, uint32_t rows) const noexcept;
+  // Whether a vocabulary head can fuse greedy argmax directly into SamplingBuffers argmaxValues/argmaxIndices
+  // (avoiding multi-GB FP32 logit DRAM writes and decode_sample_argmax_sharded reads).
+  [[nodiscard]] bool canFusePrefillInt8Argmax(const Projection &projection, uint32_t rows) const noexcept;
+  void addPrefillInt8Argmax(metal::CommandGraph &graph, const LinearBuffers &buffers, const Projection &projection,
+                            const LinearPlan &plan, const metal::MetalBuffer &argmaxValues,
+                            const metal::MetalBuffer &argmaxIndices) const;
   void addHyperUpMix(metal::CommandGraph &graph, const LinearBuffers &buffers, const Projection &projection,
                      const LinearPlan &plan, uint32_t hidden, uint32_t streams) const;
   // Returns what the scratch table describes after the dispatch.

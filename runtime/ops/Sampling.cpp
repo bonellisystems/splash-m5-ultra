@@ -225,7 +225,8 @@ void Sampling::addVerify(metal::CommandGraph &graph,
                          std::span<const SamplingPolicy> policies,
                          SamplingBuffers buffers, const StepRows &step,
                          const StopTokens &stopTokens,
-                         const PenaltyTable &penalties) const {
+                         const PenaltyTable &penalties,
+                         bool prefilledArgmax) const {
   requireStepRows(step);
   if (policies.size() != step.lanes)
     throw std::invalid_argument("invalid sampling batch width");
@@ -234,7 +235,7 @@ void Sampling::addVerify(metal::CommandGraph &graph,
   const TargetRows selected{step.rows, step.laneCap, 1, true};
   const TargetSamplingParams params = selection(policies, buffers, selected, stopTokens);
   addPenalties(graph, buffers, penalties, penaltyParams(policies, buffers, penalties, selected));
-  addSelection(graph, params, policies, buffers, selected);
+  addSelection(graph, params, policies, buffers, selected, prefilledArgmax);
 }
 
 TargetSamplingParams Sampling::selection(std::span<const SamplingPolicy> policies,
@@ -309,7 +310,7 @@ TargetSamplingParams Sampling::selection(std::span<const SamplingPolicy> policie
 
 void Sampling::addSelection(metal::CommandGraph &graph, const TargetSamplingParams &params,
                             std::span<const SamplingPolicy> policies, const SamplingBuffers &buffers,
-                            const TargetRows &rows) const {
+                            const TargetRows &rows, bool prefilledArgmax) const {
   // Greedy and sampled lanes run their own kernels, each over a grid of a
   // lane's rows by lanes; the groups of the other kind's lanes, and those
   // past a lane's rows, return at once.
@@ -318,10 +319,12 @@ void Sampling::addSelection(metal::CommandGraph &graph, const TargetSamplingPara
   const bool hasSampled = anyLaneBit(params.sampling_mask);
   const bool allSampled = allLanesSet(params.sampling_mask, lanes);
   if (!allSampled) {
-    graph.add("decode_sample_argmax_sharded",
-              {buffers.logits, buffers.constraintMasks, buffers.argmaxValues, buffers.argmaxIndices,
-               buffers.laneRows},
-              params, {most * kTargetShards, lanes, 1});
+    if (!prefilledArgmax) {
+      graph.add("decode_sample_argmax_sharded",
+                {buffers.logits, buffers.constraintMasks, buffers.argmaxValues, buffers.argmaxIndices,
+                 buffers.laneRows},
+                params, {most * kTargetShards, lanes, 1});
+    }
     graph.add("decode_sample_argmax_reduce",
               {buffers.argmaxValues, buffers.argmaxIndices, buffers.outputTokens, buffers.laneRows}, params,
               {most, lanes, 1}, {32, 1, 1});

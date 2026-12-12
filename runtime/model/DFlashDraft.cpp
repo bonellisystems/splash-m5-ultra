@@ -15,11 +15,11 @@
 namespace splash::model {
 namespace {
 
-// At >= 96 lanes, VerifyBudget rarely verifies beyond depth 4; packing only
-// proposal rows 1..4 cuts draft LM head rows in half (2x faster) with zero
-// target-model intelligence loss.
+// At >= 32 lanes, pack only the real proposal rows (1..activePos) and skip the unused anchor row 0;
+// at >= 96 lanes, VerifyBudget rarely verifies beyond depth 4 (3 at >= 192 lanes), cutting draft LM head
+// work with zero target-model intelligence loss.
 uint32_t packedDraftPositions(uint32_t lanes) noexcept {
-  return lanes >= 192u ? 3u : lanes >= 96u ? 4u : 0u;
+  return lanes >= 192u ? 3u : lanes >= 96u ? 4u : lanes >= 32u ? 7u : 0u;
 }
 
 void requireLayout(const DFlashDraftLayout &layout) {

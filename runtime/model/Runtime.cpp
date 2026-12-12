@@ -2995,6 +2995,22 @@ struct Runtime::Impl {
   // With `ownTapes` (prepareDecodeWidth's lanes, one request's) lane i
   // takes the GDN tape slots of state lane i, which hold nothing while no
   // step runs, so that no lane's tape overlaps another's.
+  [[nodiscard]] bool canFuseTargetVerifyArgmax(std::span<Request *const> entries, uint32_t rows) const {
+    if (geometry.target.finishesLogits()) return false;
+#ifdef SPLASH_RUNTIME_INSTRUMENTATION
+    if (capturingTargetLogits) return false;
+#endif
+    if (!operators.decodeLinear().canFusePrefillInt8Argmax(targetModel->vocabularyProjection(), rows))
+      return false;
+    for (const Request *entry : entries) {
+      if (!entry) return false;
+      const ops::SamplingPolicy policy = samplingPolicy(*entry);
+      if (policy.samples() || policy.constrained || policy.excludesStopTokens || policy.penalties.active())
+        return false;
+    }
+    return true;
+  }
+
   void encodeTargetDecodeForward(CommandGraph &graph, std::span<Request *const> entries,
                                  std::span<const ModelBatchItem> items, const ops::StepRows &step,
                                  SpilledKvReads &reads, bool ownTapes = false) {
@@ -3015,6 +3031,10 @@ struct Runtime::Impl {
     decode.capturedTargetHidden = decodeArena->all(DecodeTensor::CapturedTargetHidden);
     decode.finalHidden = decodeArena->all(DecodeTensor::FinalHidden);
     decode.logits = decodeArena->all(DecodeTensor::Logits);
+    if (canFuseTargetVerifyArgmax(entries, step.rows)) {
+      decode.argmaxValues = decodeArena->all(DecodeTensor::ArgmaxValues);
+      decode.argmaxIndices = decodeArena->all(DecodeTensor::ArgmaxIndices);
+    }
     std::array<QwenTargetPrefillSequence, kLaneCount> sequences{};
     for (uint32_t lane = 0; lane < kLaneCount; ++lane) {
       Request &entry = laneEntry(entries, lane);
@@ -3054,8 +3074,9 @@ struct Runtime::Impl {
 #ifdef SPLASH_RUNTIME_INSTRUMENTATION
     encodeTargetLogitsCapture(graph, lanes, true);
 #endif
+    const bool fusedArgmax = canFuseTargetVerifyArgmax(entries, step.rows);
     sampling.addVerify(graph, std::span(policies).first(lanes), samplingBuffers(lanes), step,
-                       geometry.target.stopTokens, {penaltyTable, std::span(stateLanes).first(lanes)});
+                       geometry.target.stopTokens, {penaltyTable, std::span(stateLanes).first(lanes)}, fusedArgmax);
   }
 
   void encodeDraftStateCommitBatch(CommandGraph &graph,

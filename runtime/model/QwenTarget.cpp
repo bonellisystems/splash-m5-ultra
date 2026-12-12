@@ -486,10 +486,12 @@ void QwenTarget::addPrefillMoeRouting(PrefillStep &step, const ops::NormWeights 
 void QwenTarget::addNormalizedHead(metal::CommandGraph &graph, const ops::Linear &linear,
                                    const ops::NormWeights &finalNorm, metal::MetalBuffer hidden,
                                    metal::MetalBuffer finalHidden, metal::MetalBuffer logits, uint32_t rows,
-                                   ops::LinearScratch scratch) const {
+                                   ops::LinearScratch scratch, metal::MetalBuffer argmaxValues,
+                                   metal::MetalBuffer argmaxIndices) const {
   const ops::PreparedInput normalized = ops::Normalization::addRms(
       graph, std::move(hidden), finalNorm, finalHidden, geometry_.hiddenSize, rows, scratch, headInput(linear, rows));
-  addHead(graph, linear, std::move(finalHidden), std::move(logits), rows, scratch, normalized);
+  addHead(graph, linear, std::move(finalHidden), std::move(logits), rows, scratch, normalized,
+          std::move(argmaxValues), std::move(argmaxIndices));
 }
 
 ops::LinearInput QwenTarget::headInput(const ops::Linear &linear, uint32_t rows) const {
@@ -499,8 +501,21 @@ ops::LinearInput QwenTarget::headInput(const ops::Linear &linear, uint32_t rows)
 
 void QwenTarget::addHead(metal::CommandGraph &graph, const ops::Linear &linear, metal::MetalBuffer input,
                          metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch,
-                         ops::PreparedInput prepared) const {
+                         ops::PreparedInput prepared, metal::MetalBuffer argmaxValues,
+                         metal::MetalBuffer argmaxIndices) const {
   const ops::Projection &head = vocabularyProjection();
+  if (argmaxValues && argmaxIndices && !geometry_.finishesLogits() && linear.canFusePrefillInt8Argmax(head, rows)) {
+    const ops::LinearPlan plan = linear.plan(head, rows);
+    linear.addPrefillInt8Argmax(graph,
+                                {.input = input, .output = logits, .scratch = scratch, .prepared = prepared}, head,
+                                plan, argmaxValues, argmaxIndices);
+    if (graph.preparesAlternates()) {
+      linear.add(graph, {.input = std::move(input), .output = std::move(logits), .scratch = scratch,
+                         .prepared = prepared},
+                 head, plan);
+    }
+    return;
+  }
   if (linear.singlePassHead(head, rows)) {
     linear.add(graph, {.input = std::move(input), .output = logits, .scratch = scratch, .prepared = prepared}, head,
                linear.plan(head, rows));
@@ -631,7 +646,7 @@ private:
     const metal::MetalBuffer hidden = step.buffers.hidden[geometry_.layers & 1];
     if (const QwenTargetDecodeBuffers *d = step.decode)
       addNormalizedHead(step.graph, linear(step), weights_.finalNorm, hidden, d->finalHidden, d->logits, step.rows,
-                        step.buffers.linearScratch);
+                        step.buffers.linearScratch, d->argmaxValues, d->argmaxIndices);
     return hidden;
   }
 

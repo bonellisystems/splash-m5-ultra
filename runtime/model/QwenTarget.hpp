@@ -357,6 +357,10 @@ struct QwenTargetDecodeBuffers final {
   metal::MetalBuffer capturedTargetHidden;
   metal::MetalBuffer finalHidden;
   metal::MetalBuffer logits;
+  // Optional fused greedy argmax targets (SamplingBuffers::argmaxValues/Indices): when populated
+  // and supported by the vocabulary head, bypasses writing multi-GB FP32 logits to DRAM.
+  metal::MetalBuffer argmaxValues;
+  metal::MetalBuffer argmaxIndices;
 };
 
 // A chunk of a prefill command: `rows` rows of its lanes' sequences, packed
@@ -788,7 +792,8 @@ protected:
   // `linear`'s plans (addHead).
   void addNormalizedHead(metal::CommandGraph &graph, const ops::Linear &linear, const ops::NormWeights &finalNorm,
                          metal::MetalBuffer hidden, metal::MetalBuffer finalHidden, metal::MetalBuffer logits,
-                         uint32_t rows, ops::LinearScratch scratch) const;
+                         uint32_t rows, ops::LinearScratch scratch, metal::MetalBuffer argmaxValues = {},
+                         metal::MetalBuffer argmaxIndices = {}) const;
   // The vocabulary head of `rows` rows of `input` into fp32 logits on
   // `linear`, its command's plans as every other projection's (a decode
   // step's linear(step), a batch of first tokens' operators_.linear()), and
@@ -803,7 +808,8 @@ protected:
   [[nodiscard]] ops::LinearInput headInput(const ops::Linear &linear, uint32_t rows) const;
   void addHead(metal::CommandGraph &graph, const ops::Linear &linear, metal::MetalBuffer input,
                metal::MetalBuffer logits, uint32_t rows, ops::LinearScratch scratch,
-               ops::PreparedInput prepared) const;
+               ops::PreparedInput prepared, metal::MetalBuffer argmaxValues = {},
+               metal::MetalBuffer argmaxIndices = {}) const;
   // The plans of a step's projections: a decode step's or a prompt chunk's
   // (ops::StepKind).
   [[nodiscard]] const ops::Linear &linear(const PrefillStep &step) const noexcept {

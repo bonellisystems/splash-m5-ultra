@@ -22,6 +22,7 @@
 // take 32-group h alone, lane column x the inputs at 32h + 8x + 4 (t & 1) .. +3, chunk x of the 32-group's plane
 // record (one uint2 of its bytes, chunk slots {0, 4, 1, 5} from it in the even step, {2, 6, 3, 7} in the odd one).
 // af8g64 keeps its codes in Q8_0's planes and takes Q8_0's schedule, its group's four steps summed before its fold.
+#include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Gguf.h"
 #include "metal/kernels/common/activation.h"
 #include "metal/kernels/common/gguf_prefill_int8_tile.h"
@@ -286,3 +287,102 @@ QUANT_PREFILL_INT8_FORMATS(GGUF_PREFILL_INT8_F32_FORMAT)
 QUANT_PREFILL_INT8_FORMATS(GGUF_PREFILL_INT8_HMIX_FORMATS)
 #undef GGUF_PREFILL_INT8_HMIX_FORMATS
 #undef GGUF_PREFILL_INT8_HMIX_KERNEL
+
+// Fused Target Greedy Argmax LM head: reduces 64 columns per tile in-register via two simd_shuffle_xors
+// and updates SPLASH_TARGET_SAMPLING_SHARDS lock-free ordered-float atomic_ulong slots (0-bit diff to FP32 argmax),
+// eliminating multi-GB FP32 logit DRAM writes and decode_sample_argmax_sharded reads.
+kernel void gguf_prefill_int8_argmax_init(device ulong *packed [[buffer(0)]], constant uint &count [[buffer(1)]],
+                                          uint tid [[thread_position_in_grid]]) {
+  if (tid < count) packed[tid] = 0ull;
+}
+
+kernel void gguf_prefill_int8_argmax_unpack(device const ulong *packed [[buffer(0)]],
+                                            device float *values [[buffer(1)]], device uint *indices [[buffer(2)]],
+                                            constant uint &count [[buffer(3)]], uint tid [[thread_position_in_grid]]) {
+  if (tid >= count) return;
+  const ulong key = packed[tid];
+  if (key == 0ull) {
+    values[tid] = -INFINITY;
+    indices[tid] = 0xFFFFFFFFu;
+    return;
+  }
+  const uint ord = uint(key >> 32);
+  const uint u = (ord & 0x80000000u) ? (ord & 0x7FFFFFFFu) : ~ord;
+  values[tid] = as_type<float>(u);
+  indices[tid] = ~uint(key & 0xFFFFFFFFull);
+}
+
+#define GGUF_PREFILL_INT8_ARGMAX_KERNEL(F, f)                                                                           \
+  kernel void gguf_prefill_int8_m128_##f##_argmax(                                                                      \
+      device const char *codes [[buffer(0)]], device const float2 *scales [[buffer(1)]],                                \
+      device const uchar *w0 [[buffer(2)]], device const uchar *w1 [[buffer(3)]],                                       \
+      device const uchar *meta [[buffer(4)]], device atomic_ulong *packed [[buffer(5)]],                                \
+      constant GgufPrefillInt8Params &p [[buffer(6)]], uint2 tid [[threadgroup_position_in_grid]],                      \
+      ushort lane [[thread_index_in_simdgroup]], ushort simd_group [[simdgroup_index_in_threadgroup]]) {                \
+    const uint rows128 = (p.rows + 127u) / 128u;                                                                        \
+    const uint at = tid.y * GGUF_PREFILL_INT8_WALK + tid.x;                                                             \
+    if (at >= p.column_tiles * rows128) return;                                                                         \
+    const uint2 tile = prefill_int8_walk(at, uint2(p.column_tiles, rows128));                                           \
+    const uint row_q = simd_group >> 1, col_h = simd_group & 1;                                                         \
+    const uint row_base = tile.y * 128u + row_q * 32u;                                                                  \
+    if (row_base >= p.rows) return;                                                                                     \
+    float best_v[kInt8RowFrags][2];                                                                                     \
+    uint best_id[kInt8RowFrags][2];                                                                                     \
+    _Pragma("unroll")                                                                                                   \
+    for (int i = 0; i < kInt8RowFrags; ++i) {                                                                           \
+      best_v[i][0] = -INFINITY; best_v[i][1] = -INFINITY;                                                               \
+      best_id[i][0] = 0xFFFFFFFFu; best_id[i][1] = 0xFFFFFFFFu;                                                         \
+    }                                                                                                                   \
+    prefill_int8_tile_sg<F, true>(                                                                                      \
+        codes, scales, w0, w1, meta,                                                                                    \
+        {p.input_size, p.rows, p.storage_rows, p.out_stride, p.out_offset, p.plane_input_size}, int(row_base),          \
+        int(tile.x * GGUF_TILE_COLUMNS + col_h * kInt8FragN), lane, 1.0f,                                               \
+        [&](int i, int q, int, int n, float4 v4) __attribute__((always_inline)) {                                       \
+          const int r = q & 1;                                                                                          \
+          const uint c0 = p.out_offset + uint(n);                                                                       \
+          float bv = best_v[i][r];                                                                                      \
+          uint bid = best_id[i][r];                                                                                     \
+          if (c0 + 0u < p.out_stride && (v4.x > bv || (v4.x == bv && (c0 + 0u) < bid))) { bv = v4.x; bid = c0 + 0u; }   \
+          if (c0 + 1u < p.out_stride && (v4.y > bv || (v4.y == bv && (c0 + 1u) < bid))) { bv = v4.y; bid = c0 + 1u; }   \
+          if (c0 + 2u < p.out_stride && (v4.z > bv || (v4.z == bv && (c0 + 2u) < bid))) { bv = v4.z; bid = c0 + 2u; }   \
+          if (c0 + 3u < p.out_stride && (v4.w > bv || (v4.w == bv && (c0 + 3u) < bid))) { bv = v4.w; bid = c0 + 3u; }   \
+          best_v[i][r] = bv;                                                                                            \
+          best_id[i][r] = bid;                                                                                          \
+        });                                                                                                             \
+    const short2 coord = prefill_int8_coord(lane);                                                                      \
+    const uint shard = (tile.x * SPLASH_TARGET_SAMPLING_SHARDS) / p.column_tiles;                                       \
+    _Pragma("unroll")                                                                                                   \
+    for (int i = 0; i < kInt8RowFrags; ++i) {                                                                           \
+      _Pragma("unroll")                                                                                                 \
+      for (int r = 0; r < 2; ++r) {                                                                                     \
+        const uint m = row_base + uint(coord.y) + uint(i * kInt8FragM + r * 8);                                         \
+        if (m >= p.rows) continue;                                                                                      \
+        float bv = best_v[i][r];                                                                                        \
+        uint bid = best_id[i][r];                                                                                       \
+        {                                                                                                               \
+          const float ov = simd_shuffle_xor(bv, 1);                                                                     \
+          const uint oid = simd_shuffle_xor(bid, 1);                                                                    \
+          if (ov > bv || (ov == bv && oid < bid)) { bv = ov; bid = oid; }                                               \
+        }                                                                                                               \
+        {                                                                                                               \
+          const float ov = simd_shuffle_xor(bv, 8);                                                                     \
+          const uint oid = simd_shuffle_xor(bid, 8);                                                                    \
+          if (ov > bv || (ov == bv && oid < bid)) { bv = ov; bid = oid; }                                               \
+        }                                                                                                               \
+        if ((lane & 9u) == 0u && bid != 0xFFFFFFFFu) {                                                                  \
+          const uint u = as_type<uint>(bv == 0.0f ? 0.0f : bv);                                                         \
+          const uint ord = isnan(bv) ? 0u : ((u & 0x80000000u) ? ~u : (u | 0x80000000u));                               \
+          const ulong key = (ulong(ord) << 32) | ulong(~bid);                                                           \
+          const ulong slot = ulong(m) * SPLASH_TARGET_SAMPLING_SHARDS + shard;                                          \
+          const uint cur_ord =                                                                                          \
+              atomic_load_explicit(reinterpret_cast<device const atomic_uint *>(packed + slot) + 1,                     \
+                                   memory_order_relaxed);                                                               \
+          if (ord >= cur_ord) {                                                                                         \
+            atomic_max_explicit(packed + slot, key, memory_order_relaxed);                                              \
+          }                                                                                                             \
+        }                                                                                                               \
+      }                                                                                                                 \
+    }                                                                                                                   \
+  }
+QUANT_PREFILL_INT8_FORMATS(GGUF_PREFILL_INT8_ARGMAX_KERNEL)
+#undef GGUF_PREFILL_INT8_ARGMAX_KERNEL

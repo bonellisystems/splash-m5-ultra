@@ -372,7 +372,7 @@ metal::MetalBuffer Qwen4ExpTarget::addPrefillEnd(PrefillStep &step) const {
     const ops::Projection *head =
         linear(step).singlePassHead(vocabularyProjection(), step.rows) ? &vocabularyProjection() : nullptr;
     addHead(step.graph, linear(step), d->finalHidden, d->logits, step.rows, step.buffers.linearScratch,
-            addMix(step, weights_.finalHyper, d->finalHidden, combines, head));
+            addMix(step, weights_.finalHyper, d->finalHidden, combines, head), d->argmaxValues, d->argmaxIndices);
     return d->finalHidden;
   }
   addMix(step, weights_.finalHyper, step.buffers.hidden[1], combines);

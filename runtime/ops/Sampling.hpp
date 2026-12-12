@@ -216,7 +216,8 @@ public:
                  std::span<const SamplingPolicy> policies,
                  SamplingBuffers buffers, const StepRows &step,
                  const StopTokens &stopTokens,
-                 const PenaltyTable &penalties) const;
+                 const PenaltyTable &penalties,
+                 bool prefilledArgmax = false) const;
   // Each lane's acceptance of its rows of a decode step (addVerify's) as a
   // tree: the path its rows' selections follow from its anchor, of which
   // it retains at most maximumRetained[lane] rows, and none past a stop
@@ -260,7 +261,7 @@ private:
   // at each lane's thinking cutoff among them.
   void addSelection(metal::CommandGraph &graph, const TargetSamplingParams &selection,
                     std::span<const SamplingPolicy> policies, const SamplingBuffers &buffers,
-                    const TargetRows &rows) const;
+                    const TargetRows &rows, bool prefilledArgmax = false) const;
 
   uint32_t vocabulary_ = 0;
   uint32_t maskWords_ = 0;

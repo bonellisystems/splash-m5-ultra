@@ -862,6 +862,41 @@ FloatTile Linear::ggufFloatTile(uint32_t rows, uint32_t outputSize, uint32_t for
   return selectFloatTile(calibration_, rows, outputSize, formatId);
 }
 
+bool Linear::canFusePrefillInt8Argmax(const Projection &p, uint32_t rows) const noexcept {
+  if (calibration_.cores < 64 || !rows || p.rotation || p.blocks().segments.size() != 1) return false;
+  const QuantizedSegment &s = p.blocks().segments.front();
+  if (!quant_prefill_int8_format(s.formatId) || s.columnOffset != 0) return false;
+  const LinearPlan pl = plan(p, rows);
+  return pl.configuration().tile == LinearTile::GgufPrefillInt8 && pl.destination() == FloatOutput::Float32 &&
+         rows >= 256u && s.outputSize >= 2048u;
+}
+
+void Linear::addPrefillInt8Argmax(metal::CommandGraph &graph, const LinearBuffers &b, const Projection &p,
+                                  const LinearPlan &plan, const metal::MetalBuffer &argmaxValues,
+                                  const metal::MetalBuffer &argmaxIndices) const {
+  const LinearWorkload w = plan.workload();
+  const auto [n, k] = w.matrix;
+  const QuantizedSegment &s = p.blocks().segments.front();
+  const uint32_t storage = plan.storageRows();
+  if (b.prepared.layout != LinearInput::PrefillInt8 || !b.prepared.source.sameView(b.input))
+    addGgufPrefillInt8Quantize(graph, b.input, b.scratch.input, b.scratch.sums, k, w.rows, storage);
+  const uint32_t totalSlots = w.rows * SPLASH_TARGET_SAMPLING_SHARDS;
+  const uint32_t slotGroups = (totalSlots + 255u) / 256u;
+  // b.output (buffers.logits) holds packed 64-bit ordered-float/index slots (rows * 16 * 8 bytes).
+  graph.add("gguf_prefill_int8_argmax_init", {b.output}, totalSlots, {slotGroups, 1, 1}, {256, 1, 1});
+  const uint32_t columnTiles = s.outputSize / GGUF_TILE_COLUMNS;
+  const uint32_t rowTiles128 = (w.rows + 127u) / 128u;
+  graph.add(std::string("gguf_prefill_int8_m128_") + s.name() + "_argmax",
+            {b.scratch.input, b.scratch.sums, s.plane0, s.plane1Slot(), s.meta, b.output},
+            GgufPrefillInt8Params{k, w.rows, storage, n, s.columnOffset, p.planeInputs() ? p.planeInputs() : k,
+                                  columnTiles},
+            {GGUF_PREFILL_INT8_WALK, (columnTiles * rowTiles128 + GGUF_PREFILL_INT8_WALK - 1) / GGUF_PREFILL_INT8_WALK,
+             1},
+            {256, 1, 1});
+  graph.add("gguf_prefill_int8_argmax_unpack", {b.output, argmaxValues, argmaxIndices}, totalSlots,
+            {slotGroups, 1, 1}, {256, 1, 1});
+}
+
 // A row's GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS groups of 64 inputs a
 // threadgroup, a simdgroup a group.
 void addGgufPrefillInt8Quantize(metal::CommandGraph &graph, const metal::MetalBuffer &input,
