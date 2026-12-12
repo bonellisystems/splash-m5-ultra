@@ -33,6 +33,7 @@ enum class Phase : uint8_t {
 struct SchedulerConfig final {
   double decodeShare = 0.5;
   double decodeGapMilliseconds = 500.0;
+  bool prefillFirst = false;
   model::CommandLimits limits;
 };
 

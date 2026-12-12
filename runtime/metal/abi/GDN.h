@@ -27,6 +27,27 @@ struct GDNPrefillParams {
 static_assert(sizeof(GDNPrefillParams) == 4,
               "GDN prefill parameters are 4 bytes on both sides");
 
+// Batched multi-sequence prefill prepare and scan kernels.
+// capture_row[s]: bits 0..29 = capture token count (0 = none);
+// bit 30 (GDN_BATCH_HAS_CONV_CAP) = write conv capture at capture_row;
+// bit 31 (GDN_BATCH_HAS_END_CODES) = write quantized end codes after last token.
+// flags bit 0 (GDN_BATCH_CAP_CODES) = rec capture uses int8 state_codec format.
+#define GDN_BATCH_CAP_CODES 1u
+#define GDN_BATCH_HAS_CONV_CAP (1u << 30)
+#define GDN_BATCH_HAS_END_CODES (1u << 31)
+#define GDN_BATCH_CAPTURE_ROW_MASK 0x3fffffffu
+
+struct GDNPrefillBatchParams {
+  uint32_t sequences;
+  uint32_t max_tokens;
+  uint32_t flags;
+  uint32_t padding;
+  uint32_t capture_row[SPLASH_MAXIMUM_BATCH_WIDTH];
+};
+
+static_assert(sizeof(GDNPrefillBatchParams) == 16 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
+              "GDN batched prefill parameters are the same size on both sides");
+
 // flags: GDN_TILED_HEADS selects the value-head order of the GDN output, the
 // out_proj input columns: without it a key head's value heads stay adjacent
 // (head h at h); with it, the tiled order of GGUFs puts head h at

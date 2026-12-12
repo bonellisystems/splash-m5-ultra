@@ -1,6 +1,7 @@
 #include "metal/abi/KernelABI.h"
 #include "metal/kernels/common/draft_context_kv.h"
 #include "metal/kernels/common/draft_context_window.h"
+#include "metal/kernels/common/lane_bindings.h"
 
 // A grid of (row, KV head) tasks of a draft of KVHeads KV heads.
 template <uint KVHeads>
@@ -8,7 +9,7 @@ inline void prefill_draft_context_kv_body(
     device const bfloat *context_kv, device const bfloat *k_norm,
     device const float *rope_cos, device const float *rope_sin,
     device bfloat *keys, device bfloat *values,
-    constant DraftContextParams &params, uint task, uint thread_index,
+    DraftContextParams params, uint task, uint thread_index,
     uint lane, uint simd_group, threadgroup float *reductions,
     threadgroup bfloat *normalized) {
   constexpr uint RowWidth = 2 * KVHeads * SPLASH_DRAFT_HEAD_DIMENSION;
@@ -42,10 +43,43 @@ inline void prefill_draft_context_kv_body(
         thread_index, lane, simd_group, reductions, normalized);               \
   }
 
+#define SPLASH_PREFILL_DRAFT_CONTEXT_KV_BATCH(NAME, KV_HEADS)                  \
+  kernel void NAME(device const bfloat *context_kv [[buffer(0)]],              \
+                   device const bfloat *k_norm [[buffer(1)]],                  \
+                   device const float *rope_cos [[buffer(2)]],                 \
+                   device const float *rope_sin [[buffer(3)]],                 \
+                   constant DraftContextPrefillBatchParams &params [[buffer(4)]], \
+                   constant uint64_t *lanes [[buffer(5)]],                     \
+                   uint2 gid [[threadgroup_position_in_grid]],                 \
+                   uint thread_index [[thread_index_in_threadgroup]],          \
+                   uint lane [[thread_index_in_simdgroup]],                    \
+                   uint simd_group [[simdgroup_index_in_threadgroup]]) {       \
+    if (gid.y >= params.spans)                                                 \
+      return;                                                                  \
+    constexpr uint RowWidth = 2 * KV_HEADS * SPLASH_DRAFT_HEAD_DIMENSION;      \
+    const uint compact_row = params.compact_row[gid.y];                        \
+    const uint rows = params.rows[gid.y];                                      \
+    if (gid.x >= rows * KV_HEADS)                                              \
+      return;                                                                  \
+    threadgroup float reductions[8];                                           \
+    threadgroup bfloat normalized[SPLASH_DRAFT_HEAD_DIMENSION];                \
+    device bfloat *keys = splash_lane_ptr<bfloat>(lanes, 0, gid.y);            \
+    device bfloat *values = splash_lane_ptr<bfloat>(lanes, 1, gid.y);          \
+    const DraftContextParams seq_params{rows, params.start_position[gid.y]};   \
+    prefill_draft_context_kv_body<KV_HEADS>(                                   \
+        context_kv + ulong(compact_row) * RowWidth, k_norm,                    \
+        rope_cos + ulong(compact_row) * SPLASH_DRAFT_ROPE_PAIRS,               \
+        rope_sin + ulong(compact_row) * SPLASH_DRAFT_ROPE_PAIRS, keys, values, \
+        seq_params, gid.x, thread_index, lane, simd_group, reductions,         \
+        normalized);                                                           \
+  }
+
 #define SPLASH_PREFILL_DRAFT_CONTEXT_KV_PAIR(q, kv, suffix, kv_suffix)        \
-  SPLASH_PREFILL_DRAFT_CONTEXT_KV(prefill_draft_context_kv##kv_suffix, kv)
+  SPLASH_PREFILL_DRAFT_CONTEXT_KV(prefill_draft_context_kv##kv_suffix, kv)     \
+  SPLASH_PREFILL_DRAFT_CONTEXT_KV_BATCH(prefill_draft_context_kv_batch##kv_suffix, kv)
 SPLASH_DRAFT_HEAD_PAIRS(SPLASH_PREFILL_DRAFT_CONTEXT_KV_PAIR)
 #undef SPLASH_PREFILL_DRAFT_CONTEXT_KV_PAIR
+#undef SPLASH_PREFILL_DRAFT_CONTEXT_KV_BATCH
 
 kernel void
 prefill_draft_context_store(device const bfloat *context [[buffer(0)]],
@@ -60,6 +94,24 @@ prefill_draft_context_store(device const bfloat *context [[buffer(0)]],
   DraftContextGroup at;
   if (draft_context_group(params, threadgroup_index, simd_group, at))
     draft_context_store(context, window, params, at, lane);
+}
+
+kernel void
+prefill_draft_context_store_batch(device const bfloat *context [[buffer(0)]],
+                                  constant DraftContextPrefillBatchParams &params [[buffer(1)]],
+                                  constant uint64_t *lanes [[buffer(2)]],
+                                  uint2 gid [[threadgroup_position_in_grid]],
+                                  uint lane [[thread_index_in_simdgroup]],
+                                  uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  if (gid.y >= params.spans)
+    return;
+  const uint compact_row = params.compact_row[gid.y];
+  const DraftContextWindowParams wp{params.rows[gid.y], params.start_position[gid.y], params.width};
+  DraftContextGroup at;
+  if (draft_context_group(wp, gid.x, simd_group, at)) {
+    device uchar *window = splash_lane_ptr<uchar>(lanes, 0, gid.y);
+    draft_context_store(context + ulong(compact_row) * params.width, window, wp, at, lane);
+  }
 }
 
 kernel void

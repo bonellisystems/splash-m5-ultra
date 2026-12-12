@@ -57,4 +57,18 @@ laneTable(std::span<const metal::MetalBuffer> first,
   return table;
 }
 
+inline std::shared_ptr<const std::vector<metal::MetalBuffer>>
+laneTable(std::span<const metal::MetalBuffer> first,
+          std::span<const metal::MetalBuffer> second,
+          std::span<const metal::MetalBuffer> third,
+          std::span<const metal::MetalBuffer> fourth) {
+  auto table = std::make_shared<std::vector<metal::MetalBuffer>>();
+  table->reserve(4 * SPLASH_MAXIMUM_BATCH_WIDTH);
+  detail::packLaneGroup(*table, first);
+  detail::packLaneGroup(*table, second);
+  detail::packLaneGroup(*table, third);
+  detail::packLaneGroup(*table, fourth);
+  return table;
+}
+
 } // namespace splash::ops

@@ -255,6 +255,39 @@ void DraftAttention::addContextPrefill(
             params, {uint64_t{tokens} * shape.kvHeads, 1, 1});
 }
 
+void DraftAttention::addContextPrefillBatch(
+    metal::CommandGraph &graph, metal::MetalBuffer contextKv,
+    metal::MetalBuffer keyNorm, metal::MetalBuffer ropeCos,
+    metal::MetalBuffer ropeSin, uint32_t totalRows,
+    std::span<const ContextPrefillSpan> spans, DraftAttentionShape shape) {
+  requireCompiledShape(shape);
+  if (spans.empty() || spans.size() > SPLASH_MAXIMUM_BATCH_WIDTH || !totalRows)
+    throw std::invalid_argument("invalid batched draft context prefill geometry");
+  requireContextInputs(contextKv, keyNorm, ropeCos, ropeSin, totalRows, totalRows, shape);
+  DraftContextPrefillBatchParams params{};
+  params.spans = static_cast<uint32_t>(spans.size());
+  std::vector<metal::MetalBuffer> keys, values;
+  keys.reserve(spans.size());
+  values.reserve(spans.size());
+  for (uint32_t i = 0; i < spans.size(); ++i) {
+    const ContextPrefillSpan &s = spans[i];
+    if (!s.rows || uint64_t{s.compactRow} + s.rows > totalRows)
+      throw std::invalid_argument("invalid draft context prefill span");
+    requireBytes(s.keys, ringBytes(shape), "draft key ring");
+    requireBytes(s.values, ringBytes(shape), "draft value ring");
+    params.compact_row[i] = s.compactRow;
+    params.rows[i] = s.rows;
+    params.start_position[i] = s.startPosition;
+    params.max_rows = std::max(params.max_rows, s.rows);
+    keys.push_back(s.keys);
+    values.push_back(s.values);
+  }
+  graph.add(kernelName("prefill_draft_context_kv_batch", shape, true),
+            {std::move(contextKv), std::move(keyNorm), std::move(ropeCos), std::move(ropeSin)},
+            params, {uint64_t{params.max_rows} * shape.kvHeads, spans.size(), 1});
+  graph.addresses(laneTable(keys, values), true);
+}
+
 void DraftAttention::addContextCommit(
     metal::CommandGraph &graph, metal::MetalBuffer contextKv,
     metal::MetalBuffer keyNorm, metal::MetalBuffer ropeCos,
@@ -326,6 +359,48 @@ void DraftAttention::addWindowCommit(metal::CommandGraph &graph,
             DraftContextWindowParams{rows, startPosition, width}, groups, {kWindowThreads, 1, 1});
 }
 
+void DraftAttention::addWindowCommitBatch(metal::CommandGraph &graph,
+                                          metal::MetalBuffer context,
+                                          std::span<const metal::MetalBuffer> windows,
+                                          metal::MetalBuffer retainedRows,
+                                          metal::MetalBuffer laneRows,
+                                          uint32_t contextRows, uint32_t rows,
+                                          std::span<const uint32_t> startPositions,
+                                          uint32_t width) {
+  const auto lanes = static_cast<uint32_t>(startPositions.size());
+  requireLanes(lanes);
+  if (!contextRows || !rows || rows > kRopeRows || rows > contextRows || windows.size() < lanes)
+    throw std::invalid_argument("invalid batched draft context window commit geometry");
+  requireBytes(context, uint64_t{contextRows} * width * sizeof(uint16_t), "draft context");
+  requireBytes(retainedRows, uint64_t{lanes} * sizeof(uint32_t), "draft retained rows");
+  requireBytes(laneRows, uint64_t{lanes} * sizeof(LaneRows), "draft lane rows");
+  DraftContextWindowBatchParams params{};
+  params.lanes = lanes;
+  params.rows = rows;
+  params.width = width;
+  std::vector<metal::MetalBuffer> validWindows;
+  validWindows.reserve(lanes);
+  metal::MetalBuffer fallback;
+  uint32_t activeCount = 0;
+  for (uint32_t lane = 0; lane < lanes; ++lane) {
+    params.start_position[lane] = startPositions[lane];
+    if (windows[lane]) {
+      requireBytes(windows[lane], contextWindowBytes(width), "draft context window");
+      params.active_mask[lane >> 5] |= uint32_t{1} << (lane & 31u);
+      if (!fallback) fallback = windows[lane];
+      ++activeCount;
+    }
+  }
+  if (!activeCount) return;
+  for (uint32_t lane = 0; lane < lanes; ++lane)
+    validWindows.push_back(windows[lane] ? windows[lane] : fallback);
+  const metal::DispatchSize groups = windowGroups(context, fallback, rows, width);
+  graph.add("draft_context_window_commit_batch",
+            {std::move(context), std::move(retainedRows), std::move(laneRows)},
+            params, {groups.x, lanes, 1}, {kWindowThreads, 1, 1});
+  graph.addresses(laneTable(validWindows), true);
+}
+
 void DraftAttention::addWindowLoad(metal::CommandGraph &graph,
                                    metal::MetalBuffer window,
                                    metal::MetalBuffer context, uint32_t rows,
@@ -333,6 +408,36 @@ void DraftAttention::addWindowLoad(metal::CommandGraph &graph,
   const metal::DispatchSize groups = windowGroups(context, window, rows, width);
   graph.add("prefill_draft_context_load", {std::move(window), std::move(context)},
             DraftContextWindowParams{rows, startPosition, width}, groups, {kWindowThreads, 1, 1});
+}
+
+void DraftAttention::addWindowStoreBatch(metal::CommandGraph &graph,
+                                         metal::MetalBuffer context,
+                                         uint32_t totalRows,
+                                         std::span<const WindowStoreSpan> spans,
+                                         uint32_t width) {
+  if (spans.empty() || spans.size() > SPLASH_MAXIMUM_BATCH_WIDTH || !totalRows)
+    throw std::invalid_argument("invalid batched draft context window store geometry");
+  requireBytes(context, uint64_t{totalRows} * width * sizeof(uint16_t), "draft context");
+  DraftContextPrefillBatchParams params{};
+  params.spans = static_cast<uint32_t>(spans.size());
+  params.width = width;
+  std::vector<metal::MetalBuffer> windows;
+  windows.reserve(spans.size());
+  for (uint32_t i = 0; i < spans.size(); ++i) {
+    const WindowStoreSpan &s = spans[i];
+    if (!s.rows || uint64_t{s.compactRow} + s.rows > totalRows)
+      throw std::invalid_argument("invalid draft context window store span");
+    requireBytes(s.window, contextWindowBytes(width), "draft context window");
+    params.compact_row[i] = s.compactRow;
+    params.rows[i] = s.rows;
+    params.start_position[i] = s.startPosition;
+    params.max_rows = std::max(params.max_rows, s.rows);
+    windows.push_back(s.window);
+  }
+  const metal::DispatchSize groups = windowGroups(context, windows.front(), params.max_rows, width);
+  graph.add("prefill_draft_context_store_batch", {std::move(context)}, params,
+            {groups.x, spans.size(), 1}, {kWindowThreads, 1, 1});
+  graph.addresses(laneTable(windows), true);
 }
 
 } // namespace splash::ops

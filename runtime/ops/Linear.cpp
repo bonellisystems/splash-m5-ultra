@@ -181,11 +181,10 @@ uint64_t LinearPlan::gateScratchBytes() const noexcept {
 LinearPlan::LinearPlan(LinearWorkload w, LinearConfig config, FloatOutput destination)
     : workload_(w), config_(config), destination_(destination) {
   validate(w);
-  // Only the decode tiles have fp32 instances, of their plain projection.
+  // Decode tiles and plain int8 prefill tiles have fp32 instances.
   if (destination == FloatOutput::Float32 &&
-      (config.tile == LinearTile::GgufPrefill || config.tile == LinearTile::GgufPrefillInt8 ||
-       w.epilogue != LinearEpilogue::None))
-    throw std::invalid_argument("an fp32 destination takes a plain projection on the decode tiles");
+      (config.tile == LinearTile::GgufPrefill || w.epilogue != LinearEpilogue::None))
+    throw std::invalid_argument("an fp32 destination takes a plain projection on the decode or int8 prefill tiles");
   // Kernel names follow the segment formats (LinearGguf.cpp).
   requireConfiguration();
 }
@@ -288,12 +287,14 @@ LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) cons
 
 bool Linear::singlePassHead(const Projection &p, uint32_t rows) const noexcept {
   if (rows <= kMaximumDecodeTileRows) return true;
-  if (step_ != StepKind::Decode || rows > kMaximumMatrixRows || !calibration_.projection.matrixSplits) return false;
+  if (step_ != StepKind::Decode) return false;
   const LinearWorkload w{{p.outputSize, p.inputSize}, rows, LinearEpilogue::None};
   const LinearWorkload selected = selectedWorkload(w, p.planOutputs());
   const std::array<const Projection *, 1> projections{&p};
-  return selectProjection(calibration_, int8Activations_, step_, selected, unitFormats(projections)).tile ==
-         LinearTile::GgufMatrix;
+  const LinearTile tile =
+      selectProjection(calibration_, int8Activations_, step_, selected, unitFormats(projections)).tile;
+  return (tile == LinearTile::GgufMatrix && calibration_.projection.matrixSplits) ||
+         tile == LinearTile::GgufPrefillInt8;
 }
 
 std::array<metal::MetalBuffer, 2> Linear::splitScratch(const LinearBuffers &buffers, uint32_t splits) {

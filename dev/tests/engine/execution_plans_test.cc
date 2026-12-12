@@ -31,8 +31,12 @@ constexpr std::array draftShapes{
     DraftAttentionShape{5120, 1280, 6144, 4096, 32, 8, 128},
     DraftAttentionShape{2048, 512, 6144, 4096, 32, 8, 128}};
 constexpr MoeShape routedShape{2048, 256, 8, 512};
-// A decode step's most rows: the most lanes of a verify block's most.
-constexpr uint32_t kStepRows = SPLASH_MAXIMUM_BATCH_WIDTH * SPLASH_TARGET_VERIFY_ROWS;
+// A decode step's most rows: the most lanes of a verify block's most,
+// capped at the prefill token budget (ExecutionLimits::stepRows).
+constexpr uint32_t kStepRows =
+    (SPLASH_MAXIMUM_BATCH_WIDTH * SPLASH_TARGET_VERIFY_ROWS) < SPLASH_PREFILL_TOKEN_BUDGET
+        ? (SPLASH_MAXIMUM_BATCH_WIDTH * SPLASH_TARGET_VERIFY_ROWS)
+        : SPLASH_PREFILL_TOKEN_BUDGET;
 // A MoE target of F32 routers.
 constexpr uint32_t kRouterFormat = QuantizedSegment::kFloat32;
 constexpr std::array moeShapes{

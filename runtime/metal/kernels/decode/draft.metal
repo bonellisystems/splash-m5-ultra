@@ -192,6 +192,32 @@ kernel void draft_context_window_commit(
                       at, lane);
 }
 
+kernel void draft_context_window_commit_batch(
+    device const bfloat *context [[buffer(0)]],
+    device const uint *retained_rows [[buffer(1)]],
+    device const SplashLaneRows *lane_rows [[buffer(2)]],
+    constant DraftContextWindowBatchParams &params [[buffer(3)]],
+    constant uint64_t *lanes [[buffer(4)]],
+    uint2 gid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint simd_group [[simdgroup_index_in_threadgroup]]) {
+  const uint batch = gid.y;
+  if (batch >= params.lanes) return;
+  if (!(params.active_mask[batch >> 5] & (1u << (batch & 31u)))) return;
+  const DraftContextWindowParams wp{params.rows, params.start_position[batch], params.width};
+  DraftContextGroup at;
+  if (!draft_context_group(wp, gid.x, simd_group, at))
+    return;
+  uint path = retained_rows[batch];
+  if (at.row >= min(uint(popcount(path)), lane_rows[batch].rows))
+    return;
+  for (uint earlier = 0; earlier < at.row; ++earlier)
+    path &= path - 1;
+  device uchar *window = splash_lane_ptr<uchar>(lanes, 0, batch);
+  draft_context_store(context + (ulong(lane_rows[batch].first) + ctz(path) - at.row) * params.width, window, wp,
+                      at, lane);
+}
+
 // One split of the attention of one query group over its 32 query rows of one
 // lane (four query heads of one KV head x eight proposals); a Causal draft's
 // row sees the current rows up to its own, as all the ring's. The live window

@@ -154,7 +154,7 @@ public:
   // `softcap` (DraftTreeParams; 0: none).
   void add(metal::CommandGraph &graph, const DraftSelectorBuffers &buffers, const DraftCodebooks &codebooks,
            DraftVocabulary vocabulary, uint32_t stride, std::span<const DraftTreeLane> lanes, uint32_t shards,
-           float softcap = 0.0F) const;
+           float softcap = 0.0F, uint32_t activePositions = 0) const;
   // After add: the rows of a decode step of `step.lanes` lanes
   // (VerifyRowsParams), the trees' best rows that the step's rows and its
   // lane cap hold, none past an anchor estimated below `floor`, each lane's

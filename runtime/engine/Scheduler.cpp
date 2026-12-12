@@ -394,6 +394,8 @@ std::optional<BatchPlan> Scheduler::next(const PlanInputs &in) const {
   // boundaries so equal-priority work cannot starve.
   if (decodeDebtMilliseconds_ > 0.0)
     return decode;
+  if (config_.prefillFirst)
+    return prefill;
   return lastCommittedKind_ == WorkKind::Decode ? std::move(prefill)
                                                  : std::move(decode);
 }
@@ -536,11 +538,17 @@ uint32_t Scheduler::cutRows(const Lane &leader) const {
   uint32_t rows = floor;
   if (measured_) {
     // The rows the last command ran in G at its time a row, fewer where this
-    // lane's layers reach more pairs than its heaviest did.
-    const model::PrefillLane probe{leader.processed, measured_->rows, leader.shape.indexPages};
-    const double pairs = double(layerPairs({&probe, 1}));
+    // lane's layers reach more pairs per row than its heaviest did. Comparing
+    // pairs per row avoids inflating quadratic pairs when a measured batch
+    // packed many short independent prompts into `measured_->rows`.
+    const uint32_t probeRows = std::max(1u, std::min(leader.remaining(), measured_->rows));
+    const model::PrefillLane probe{leader.processed, probeRows, leader.shape.indexPages};
+    const double probePairsPerRow = double(layerPairs({&probe, 1})) / double(probeRows);
+    const double measuredPairsPerRow = measured_->rows ? double(measured_->pairs) / double(measured_->rows) : 0.0;
     const double deeper =
-        measured_->pairs && pairs > double(measured_->pairs) ? double(measured_->pairs) / pairs : 1.0;
+        measuredPairsPerRow > 0.0 && probePairsPerRow > measuredPairsPerRow
+            ? measuredPairsPerRow / probePairsPerRow
+            : 1.0;
     rows = static_cast<uint32_t>(std::clamp(
         measured_->rows * config_.decodeGapMilliseconds / measured_->milliseconds * deeper, double(floor),
         double(std::max(floor, kChunk))));
@@ -567,7 +575,7 @@ std::optional<Scheduler::Planned> Scheduler::planPrefill(std::vector<Lane> ready
   // A group command runs in passes, contended or not; any other runs whole,
   // cut while a lane of its priority or a higher one decodes.
   const bool group = groups(leader);
-  const bool cut = !group && contended(tier);
+  const bool cut = !group && !config_.prefillFirst && contended(tier);
   Planned result;
   std::vector<model::PrefillLane> lanes{{leader.processed, ownRows(leader), leader.shape.indexPages}};
   // A layer's attention pairs bound the rows, which passes never lower.

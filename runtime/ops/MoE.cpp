@@ -557,17 +557,31 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
   // streamed grouping puts the tiles of experts the slot table marks absent
   // last (MoeTileCount) and copies the table into expertSlots.
   const uint64_t histScratchBytes = (uint64_t{16} * shape.routerWidth() + 1u) * sizeof(uint32_t);
-  if (!lanes && rows >= 256u && required.groupedInputBytes >= histScratchBytes) {
+  if (rows >= 128u && required.groupedInputBytes >= histScratchBytes) {
     // 3-pass 16-TG parallel counting sort using groupedInput (dead between addRoutes and addGather).
-    graph.add(routingKernel("moe_group_routes_hist", shape, &CompiledMoeRouting::slicesSuffix),
-              {scratch.selectedExperts, scratch.groupedInput}, group, {16, 1, 1}, {shape.routerWidth(), 1, 1});
-    graph.add(routingKernel("moe_group_routes_scan", shape, &CompiledMoeRouting::slicesSuffix),
-              {scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount, weights.slotTable,
-               scratch.expertSlots},
-              group, {1, 1, 1}, {shape.routerWidth(), 1, 1});
-    graph.add(routingKernel("moe_group_routes_scatter", shape, &CompiledMoeRouting::slicesSuffix),
-              {scratch.selectedExperts, scratch.groupedInput, scratch.groupedRoutes, scratch.routeRows}, group,
-              {16, 1, 1}, {shape.routerWidth(), 1, 1});
+    if (lanes) {
+      graph.add(routingKernel("moe_group_routes_verified_hist", shape, &CompiledMoeRouting::slicesSuffix),
+                {scratch.selectedExperts, scratch.groupedInput, buffers.laneRows}, group, {16, 1, 1},
+                {shape.routerWidth(), 1, 1});
+      graph.add(routingKernel("moe_group_routes_scan", shape, &CompiledMoeRouting::slicesSuffix),
+                {scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount, weights.slotTable,
+                 scratch.expertSlots},
+                group, {1, 1, 1}, {shape.routerWidth(), 1, 1});
+      graph.add(routingKernel("moe_group_routes_verified_scatter", shape, &CompiledMoeRouting::slicesSuffix),
+                {scratch.selectedExperts, scratch.groupedInput, scratch.groupedRoutes, scratch.routeRows,
+                 buffers.laneRows},
+                group, {16, 1, 1}, {shape.routerWidth(), 1, 1});
+    } else {
+      graph.add(routingKernel("moe_group_routes_hist", shape, &CompiledMoeRouting::slicesSuffix),
+                {scratch.selectedExperts, scratch.groupedInput}, group, {16, 1, 1}, {shape.routerWidth(), 1, 1});
+      graph.add(routingKernel("moe_group_routes_scan", shape, &CompiledMoeRouting::slicesSuffix),
+                {scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount, weights.slotTable,
+                 scratch.expertSlots},
+                group, {1, 1, 1}, {shape.routerWidth(), 1, 1});
+      graph.add(routingKernel("moe_group_routes_scatter", shape, &CompiledMoeRouting::slicesSuffix),
+                {scratch.selectedExperts, scratch.groupedInput, scratch.groupedRoutes, scratch.routeRows}, group,
+                {16, 1, 1}, {shape.routerWidth(), 1, 1});
+    }
     return;
   }
   std::vector<metal::MetalBuffer> grouping{scratch.selectedExperts, scratch.tileDescriptors, scratch.tileCount,

@@ -13,7 +13,7 @@ struct DraftContextGroup {
   uint slot;
 };
 
-inline bool draft_context_group(constant DraftContextWindowParams &params,
+inline bool draft_context_group(DraftContextWindowParams params,
                                 uint threadgroup_index, uint simd_group,
                                 thread DraftContextGroup &result) {
   result.groups = params.width / SPLASH_DRAFT_CONTEXT_GROUP;
@@ -27,7 +27,7 @@ inline bool draft_context_group(constant DraftContextWindowParams &params,
 
 // Stores one row and group of the context rows in the slot of its position.
 inline void draft_context_store(device const bfloat *context, device uchar *window,
-                                constant DraftContextWindowParams &params,
+                                DraftContextWindowParams params,
                                 DraftContextGroup at, uint lane) {
   device const bfloat *values = context + ulong(at.row) * params.width +
                                 at.group * SPLASH_DRAFT_CONTEXT_GROUP + 2 * lane;

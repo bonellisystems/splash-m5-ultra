@@ -228,31 +228,30 @@ kernel void moe_route_select_f32_sigmoid_biased_s0(device const float *scores [[
                                                    simd_lane, simd_group, row_scores, ordered);
 }
 
-// Whether a verified grouping leaves routed route `route` out: its row lies
-// in no lane's rows, which no lane verifies (MoeGroupParams).
-template <uint Shared, bool Verified>
-inline bool moe_unverified_route(device const SplashLaneRows *lane_rows, constant MoeGroupParams &params,
-                                 uint route) {
-  if (!Verified)
-    return false;
-  const uint row = route / (params.top_k + Shared);
-  for (uint lane = 0; lane < params.lanes; ++lane)
-    // Wraps past the rows for a row before the lane's.
-    if (row - lane_rows[lane].first < lane_rows[lane].rows)
-      return false;
-  return true;
+constant constexpr uint kMoeRowMaskWords = (SPLASH_PREFILL_TOKEN_BUDGET + 31u) / 32u;
+
+// Builds a threadgroup bitmask of verified rows covered by lane_rows[0..lanes-1].
+// Runs in O(lanes / Slots * rows_per_lane) instead of O(lanes) per route.
+template <uint Slots>
+inline void moe_build_row_valid(device const SplashLaneRows *lane_rows,
+                                constant MoeGroupParams &params, uint thread_index,
+                                threadgroup atomic_uint *row_valid) {
+  for (uint w = thread_index; w < kMoeRowMaskWords; w += Slots)
+    atomic_store_explicit(&row_valid[w], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  for (uint lane = thread_index; lane < params.lanes; lane += Slots) {
+    const SplashLaneRows lr = lane_rows[lane];
+    const uint end = min(lr.first + lr.rows, params.rows);
+    for (uint r = lr.first; r < end; ++r)
+      atomic_fetch_or_explicit(&row_valid[r >> 5], 1u << (r & 31u), memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 
-// Sorts one command's routes by expert into tiles of at most tile_rows routes
-// of one expert, a grouped row per route, each tile's rows following the tile
-// before it's (MoeTileDescriptor). One threadgroup covers all routes and
-// thread e owns expert e's count, tiles and first grouped row. The tiles of
-// experts the slot table holds come first, then the shared slices', slice
-// after slice, each slice's holding every row in order, then those of
-// experts it marks MOE_SLOT_ABSENT. It writes the tile count with the expert
-// passes' grids (MoeTileCount) and a streamed block's slot table into
-// expert_slots (ops::MoeScratch::expertSlots). Slots threads, one per expert
-// slot. A Verified grouping routes its lanes' rows alone (MoeGroupParams).
+inline bool moe_row_is_valid(threadgroup const atomic_uint *row_valid, uint row) {
+  return ((atomic_load_explicit(&row_valid[row >> 5], memory_order_relaxed) >> (row & 31u)) & 1u) != 0u;
+}
+
 template <uint Slots, uint Shared, bool Verified>
 inline void moe_group_routes_phase(
     device const uint *selected, device MoeTileDescriptor *tiles, device MoeTileCount *tile_count,
@@ -260,7 +259,7 @@ inline void moe_group_routes_phase(
     device const SplashLaneRows *lane_rows,
     constant MoeGroupParams &params, uint thread_index, uint simd_lane, uint simd_group,
     threadgroup atomic_uint *counts, threadgroup atomic_uint *cursors, threadgroup uint *first_rows,
-    threadgroup uint4 *simd_totals) {
+    threadgroup uint4 *simd_totals, threadgroup atomic_uint *row_valid) {
   const uint routes_per_row = params.top_k + Shared;
   const uint routes = params.rows * routes_per_row;
   // A streamed grouping's slot, loaded before the counting: copied for the
@@ -274,10 +273,16 @@ inline void moe_group_routes_phase(
   first_rows[thread_index] = slot & MOE_SLOT_ABSENT;
   atomic_store_explicit(&counts[thread_index], 0u, memory_order_relaxed);
   atomic_store_explicit(&cursors[thread_index], 0u, memory_order_relaxed);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if constexpr (Verified)
+    moe_build_row_valid<Slots>(lane_rows, params, thread_index, row_valid);
+  else
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   for (uint route = thread_index; route < routes; route += Slots) {
-    if (moe_shared_slice(route % routes_per_row, params.top_k) >= Shared &&
-        !moe_unverified_route<Shared, Verified>(lane_rows, params, route)) {
+    if (moe_shared_slice(route % routes_per_row, params.top_k) >= Shared) {
+      if constexpr (Verified) {
+        if (!moe_row_is_valid(row_valid, route / routes_per_row))
+          continue;
+      }
       atomic_fetch_add_explicit(&counts[selected[route]], 1u,
                                 memory_order_relaxed);
     }
@@ -318,9 +323,11 @@ inline void moe_group_routes_phase(
   for (uint route = thread_index; route < routes; route += Slots) {
     if (moe_shared_slice(route % routes_per_row, params.top_k) < Shared)
       continue;
-    if (moe_unverified_route<Shared, Verified>(lane_rows, params, route)) {
-      route_rows[route] = ~0u;
-      continue;
+    if constexpr (Verified) {
+      if (!moe_row_is_valid(row_valid, route / routes_per_row)) {
+        route_rows[route] = ~0u;
+        continue;
+      }
     }
     const uint expert = selected[route];
     const uint row = first_rows[expert] +
@@ -360,10 +367,11 @@ inline void moe_group_routes_phase(
     threadgroup atomic_uint cursors[Slots];                                    \
     threadgroup uint first_rows[Slots];                                        \
     threadgroup uint4 simd_totals[Slots / 32];                                 \
+    threadgroup atomic_uint row_valid[Verified ? kMoeRowMaskWords : 1];        \
     moe_group_routes_phase<Slots, Shared, Verified>(                           \
         selected, tiles, tile_count, grouped_routes, route_rows, slots,        \
         expert_slots, lane_rows, params, thread_index, simd_lane, simd_group,  \
-        counts, cursors, first_rows, simd_totals);
+        counts, cursors, first_rows, simd_totals, row_valid);
 #define MOE_GROUP_ROUTES_ENTRY(Name, Slots, Shared)                            \
   kernel void Name(                                                            \
       device const uint *selected [[buffer(0)]],                               \
@@ -419,20 +427,28 @@ MOE_GROUP_ROUTES_VERIFIED_ENTRY(moe_group_routes_verified_s0, SPLASH_MOE_EXPERT_
 //   Pass 3 (scatter, 16 TGs): parallel scatter of routed & shared routes with TG-local cursors.
 constant uint kMoeGroupParallelTGs = 16u;
 
-template <uint Slots, uint Shared>
+template <uint Slots, uint Shared, bool Verified = false>
 inline void moe_group_routes_hist_phase(
     device const uint *selected, device uint *partial_hist,
+    device const SplashLaneRows *lane_rows,
     constant MoeGroupParams &params, uint tg, uint thread_index,
-    threadgroup atomic_uint *counts) {
+    threadgroup atomic_uint *counts, threadgroup atomic_uint *row_valid) {
   const uint routes_per_row = params.top_k + Shared;
   const uint chunk_rows = (params.rows + kMoeGroupParallelTGs - 1u) / kMoeGroupParallelTGs;
   const uint row_begin = min(tg * chunk_rows, params.rows);
   const uint row_end = min(row_begin + chunk_rows, params.rows);
   atomic_store_explicit(&counts[thread_index], 0u, memory_order_relaxed);
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if constexpr (Verified)
+    moe_build_row_valid<Slots>(lane_rows, params, thread_index, row_valid);
+  else
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint chunk_routed = (row_end - row_begin) * params.top_k;
   for (uint i = thread_index; i < chunk_routed; i += Slots) {
     const uint row = row_begin + i / params.top_k;
+    if constexpr (Verified) {
+      if (!moe_row_is_valid(row_valid, row))
+        continue;
+    }
     const uint route = row * routes_per_row + (i % params.top_k);
     atomic_fetch_add_explicit(&counts[selected[route]], 1u, memory_order_relaxed);
   }
@@ -505,12 +521,13 @@ inline void moe_group_routes_scan_phase(
   }
 }
 
-template <uint Slots, uint Shared>
+template <uint Slots, uint Shared, bool Verified = false>
 inline void moe_group_routes_scatter_phase(
     device const uint *selected, device const uint *partial_hist,
     device uint *grouped_routes, device uint *route_rows,
+    device const SplashLaneRows *lane_rows,
     constant MoeGroupParams &params, uint tg, uint thread_index,
-    threadgroup atomic_uint *cursors) {
+    threadgroup atomic_uint *cursors, threadgroup atomic_uint *row_valid) {
   const uint routes_per_row = params.top_k + Shared;
   const uint chunk_rows = (params.rows + kMoeGroupParallelTGs - 1u) / kMoeGroupParallelTGs;
   const uint row_begin = min(tg * chunk_rows, params.rows);
@@ -518,11 +535,20 @@ inline void moe_group_routes_scatter_phase(
   atomic_store_explicit(&cursors[thread_index], partial_hist[tg * Slots + thread_index],
                         memory_order_relaxed);
   const uint shared_first_row = partial_hist[kMoeGroupParallelTGs * Slots];
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if constexpr (Verified)
+    moe_build_row_valid<Slots>(lane_rows, params, thread_index, row_valid);
+  else
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint chunk_routed = (row_end - row_begin) * params.top_k;
   for (uint i = thread_index; i < chunk_routed; i += Slots) {
     const uint row = row_begin + i / params.top_k;
     const uint route = row * routes_per_row + (i % params.top_k);
+    if constexpr (Verified) {
+      if (!moe_row_is_valid(row_valid, row)) {
+        route_rows[route] = ~0u;
+        continue;
+      }
+    }
     const uint expert = selected[route];
     const uint dst = atomic_fetch_add_explicit(&cursors[expert], 1u, memory_order_relaxed);
     grouped_routes[dst] = route;
@@ -548,8 +574,23 @@ inline void moe_group_routes_scatter_phase(
       uint tg [[threadgroup_position_in_grid]],                                \
       uint thread_index [[thread_index_in_threadgroup]]) {                     \
     threadgroup atomic_uint counts[Slots];                                     \
-    moe_group_routes_hist_phase<Slots, Shared>(selected, partial_hist, params, \
-                                               tg, thread_index, counts);      \
+    threadgroup atomic_uint row_valid[1];                                      \
+    moe_group_routes_hist_phase<Slots, Shared, false>(                         \
+        selected, partial_hist, nullptr, params, tg, thread_index, counts,     \
+        row_valid);                                                            \
+  }                                                                            \
+  kernel void moe_group_routes_verified_hist##Suffix(                          \
+      device const uint *selected [[buffer(0)]],                               \
+      device uint *partial_hist [[buffer(1)]],                                 \
+      device const SplashLaneRows *lane_rows [[buffer(2)]],                    \
+      constant MoeGroupParams &params [[buffer(3)]],                           \
+      uint tg [[threadgroup_position_in_grid]],                                \
+      uint thread_index [[thread_index_in_threadgroup]]) {                     \
+    threadgroup atomic_uint counts[Slots];                                     \
+    threadgroup atomic_uint row_valid[kMoeRowMaskWords];                       \
+    moe_group_routes_hist_phase<Slots, Shared, true>(                          \
+        selected, partial_hist, lane_rows, params, tg, thread_index, counts,   \
+        row_valid);                                                            \
   }                                                                            \
   kernel void moe_group_routes_scan##Suffix(                                   \
       device uint *partial_hist [[buffer(0)]],                                 \
@@ -575,9 +616,25 @@ inline void moe_group_routes_scatter_phase(
       uint tg [[threadgroup_position_in_grid]],                                \
       uint thread_index [[thread_index_in_threadgroup]]) {                     \
     threadgroup atomic_uint cursors[Slots];                                    \
-    moe_group_routes_scatter_phase<Slots, Shared>(                             \
-        selected, partial_hist, grouped_routes, route_rows, params, tg,        \
-        thread_index, cursors);                                                \
+    threadgroup atomic_uint row_valid[1];                                      \
+    moe_group_routes_scatter_phase<Slots, Shared, false>(                      \
+        selected, partial_hist, grouped_routes, route_rows, nullptr, params,   \
+        tg, thread_index, cursors, row_valid);                                 \
+  }                                                                            \
+  kernel void moe_group_routes_verified_scatter##Suffix(                       \
+      device const uint *selected [[buffer(0)]],                               \
+      device const uint *partial_hist [[buffer(1)]],                           \
+      device uint *grouped_routes [[buffer(2)]],                               \
+      device uint *route_rows [[buffer(3)]],                                   \
+      device const SplashLaneRows *lane_rows [[buffer(4)]],                    \
+      constant MoeGroupParams &params [[buffer(5)]],                           \
+      uint tg [[threadgroup_position_in_grid]],                                \
+      uint thread_index [[thread_index_in_threadgroup]]) {                     \
+    threadgroup atomic_uint cursors[Slots];                                    \
+    threadgroup atomic_uint row_valid[kMoeRowMaskWords];                       \
+    moe_group_routes_scatter_phase<Slots, Shared, true>(                       \
+        selected, partial_hist, grouped_routes, route_rows, lane_rows, params, \
+        tg, thread_index, cursors, row_valid);                                 \
   }
 
 MOE_GROUP_PARALLEL_ENTRIES(, SPLASH_MOE_EXPERT_SLOTS, 1)

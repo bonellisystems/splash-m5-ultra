@@ -201,6 +201,40 @@ QUANT_PREFILL_INT8_FORMATS(GGUF_PREFILL_INT8_M128_FORMAT)
 #undef GGUF_PREFILL_INT8_M128_FORMAT
 #undef GGUF_PREFILL_INT8_M128_KERNEL
 
+// FP32 plain output variants for single-pass high-batch vocabulary heads (rows > 512 in decode/draft).
+#define GGUF_PREFILL_INT8_F32_KERNEL(F, f, suffix, TileRows)                                                            \
+  kernel void gguf_prefill_int8_##suffix##f##_a_f32(                                                                    \
+      device const char *codes [[buffer(0)]], device const float2 *scales [[buffer(1)]],                                \
+      device const uchar *w0 [[buffer(2)]], device const uchar *w1 [[buffer(3)]],                                       \
+      device const uchar *meta [[buffer(4)]], device float *output [[buffer(5)]],                                       \
+      device const bfloat *aux [[buffer(6)]], constant GgufPrefillInt8Params &p [[buffer(7)]],                          \
+      uint2 tid [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],                            \
+      ushort simd_group [[simdgroup_index_in_threadgroup]]) {                                                           \
+    (void)aux;                                                                                                          \
+    const uint row_tiles = (p.rows + (TileRows - 1u)) / TileRows;                                                       \
+    const uint at = tid.y * GGUF_PREFILL_INT8_WALK + tid.x;                                                             \
+    if (at >= p.column_tiles * row_tiles) return;                                                                       \
+    const uint2 tile = prefill_int8_walk(at, uint2(p.column_tiles, row_tiles));                                         \
+    const uint row_q = simd_group >> 1, col_h = simd_group & 1;                                                         \
+    const uint row_base = tile.y * TileRows + row_q * 32u;                                                              \
+    if (row_base >= p.rows) return;                                                                                     \
+    prefill_int8_tile_sg<F, true>(                                                                                      \
+        codes, scales, w0, w1, meta,                                                                                    \
+        {p.input_size, p.rows, p.storage_rows, p.out_stride, p.out_offset, p.plane_input_size}, int(row_base),          \
+        int(tile.x * GGUF_TILE_COLUMNS + col_h * kInt8FragN), lane, 1.0f,                                               \
+        [&](int, int, int m, int n, float4 v4) __attribute__((always_inline)) {                                         \
+          const ulong o = ulong(m) * p.out_stride + p.out_offset + uint(n);                                             \
+          *reinterpret_cast<device float4 *>(output + o) = v4;                                                          \
+        });                                                                                                             \
+  }
+#define GGUF_PREFILL_INT8_F32_FORMAT(F, f)                                                                              \
+  GGUF_PREFILL_INT8_F32_KERNEL(F, f, , 32u)                                                                             \
+  GGUF_PREFILL_INT8_F32_KERNEL(F, f, m64_, 64u)                                                                         \
+  GGUF_PREFILL_INT8_F32_KERNEL(F, f, m128_, 128u)
+QUANT_PREFILL_INT8_FORMATS(GGUF_PREFILL_INT8_F32_FORMAT)
+#undef GGUF_PREFILL_INT8_F32_FORMAT
+#undef GGUF_PREFILL_INT8_F32_KERNEL
+
 // Fused hyper.up (rank -> 4 * hidden) + hyper_connection_mix: eliminates the [rows, 4 * hidden] gate tensor DRAM
 // write/read (10.87 GB across 81 mixes at 4K rows) and all 81 hyper_connection_mix dispatches.
 // M64 (4 SGs) and M128 (8 SGs = 4x L1 weight sharing) variants.

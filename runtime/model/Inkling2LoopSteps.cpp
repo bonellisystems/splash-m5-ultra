@@ -29,11 +29,6 @@ constexpr uint32_t kMessages = 4;
 static_assert(kMixerQueries <= ops::MessageGate::kMaximumGates, "a layer's mixer gates run as one call");
 static_assert(decodeStorageRows(ExecutionLimits::maximumBatchWidth) <= ops::MessageGate::kFusedRows,
               "every decode step runs the fused message gates");
-static_assert(kChunkRows >= kMixerQueries * ops::MessageGate::kFusedRows,
-              "a prompt chunk's gated rows hold its fused gates' of their most rows");
-static_assert(kChunkRows * sizeof(float) >=
-                  ops::MessageGate::partialSumsBytes(kMixerQueries, 1, ops::MessageGate::kFusedRows),
-              "a prompt chunk's gain rows hold its fused gates' partial sums");
 
 template <class T> constexpr uint64_t bytesFor(uint64_t elements) noexcept { return elements * sizeof(T); }
 
@@ -101,14 +96,21 @@ std::vector<Inkling2LoopSteps::Placed> place(const QwenTargetGeometry &g, const 
   const uint64_t transient = cursor;
   uint64_t gate = transient;
   append(gate, &Inkling2LoopScratch::mixed, bytesFor<float>(kMixerQueries * hidden), 0, false);
-  append(gate, &Inkling2LoopScratch::gateForget, bytesFor<float>((decode ? kMixerQueries : 1) * hidden), 0, false);
   if (decode) {
+    append(gate, &Inkling2LoopScratch::gateForget, bytesFor<float>(kMixerQueries * hidden), 0, false);
     append(gate, &Inkling2LoopScratch::normalizedMixed, bytesFor<uint16_t>(kMixerQueries * hidden), 0, false);
     append(gate, &Inkling2LoopScratch::gateGain, 0, ops::MessageGate::partialSumsBytes(kMixerQueries, hidden, rows),
            false);
     append(gate, &Inkling2LoopScratch::gateLow, bytesFor<uint16_t>(kMixerQueries * shape.gateRank), 0, false);
   } else {
-    append(gate, &Inkling2LoopScratch::gateGain, bytesFor<float>(hidden), 0, false);
+    append(gate, &Inkling2LoopScratch::gateForget, 0,
+           bytesFor<float>(std::max<uint64_t>(kChunkRows, uint64_t{kMixerQueries} * ops::MessageGate::kFusedRows) *
+                           hidden),
+           false);
+    append(gate, &Inkling2LoopScratch::gateGain, 0,
+           std::max(bytesFor<float>(uint64_t{kChunkRows} * hidden),
+                    ops::MessageGate::partialSumsBytes(kMixerQueries, hidden, ops::MessageGate::kFusedRows)),
+           false);
     // In prefill, gateConcat is read only past kFusedRows while
     // normalizedMixed and gateLow are read only up to kFusedRows
     // (ops::MessageGate::add / readsNormalized).

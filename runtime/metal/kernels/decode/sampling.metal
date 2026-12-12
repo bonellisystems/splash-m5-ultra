@@ -49,6 +49,10 @@ struct TargetRow {
   }
 };
 
+inline bool splash_lane_bit(constant uint *mask, uint lane) {
+  return (mask[lane >> 5] & (1u << (lane & 31u))) != 0;
+}
+
 // Row `index` of lane `lane` of a dispatch (TargetSamplingParams): whether
 // the lane selects it, one of its rows, and takes the policy the kernel runs
 // (sampled or greedy), and its logits row s, which indexes the workspaces
@@ -57,7 +61,7 @@ inline bool selects(constant TargetSamplingParams &params,
                     device const SplashLaneRows *lane_rows, uint lane, uint index,
                     bool sampled) {
   return index < lane_rows[lane].rows &&
-         ((params.sampling_mask & (1u << lane)) != 0) == sampled;
+         splash_lane_bit(params.sampling_mask, lane) == sampled;
 }
 inline uint selected_logits_row(device const SplashLaneRows *lane_rows,
                                 uint lane, uint index) {
@@ -75,8 +79,8 @@ inline TargetRow selected_row(device const float *logits,
           token_mask + (ulong(lane) * (SPLASH_TARGET_VERIFY_ROWS + 1) +
                         params.mask_row + index) *
                            params.mask_words,
-          (params.constrained_mask & (1u << lane)) != 0,
-          (params.exclude_stop_mask & (1u << lane)) != 0,
+          splash_lane_bit(params.constrained_mask, lane),
+          splash_lane_bit(params.exclude_stop_mask, lane),
           params.stop_tokens,
           params.vocabulary,
           params.temperature[lane],
@@ -1115,11 +1119,14 @@ kernel void draft_select_top16_sharded(
   // head's columns past them are never read.
   const uint vocabulary = params.columns;
   const uint shards = params.shards;
-  uint batch = group / (Positions * shards);
-  uint local = group % (Positions * shards);
+  const uint active = params.active_positions ? params.active_positions : Positions;
+  uint batch = group / (active * shards);
+  uint local = group % (active * shards);
   uint position = local / shards;
   uint shard = local % shards;
-  ulong row_start = (ulong(batch) * Rows + position + 1) * params.stride;
+  ulong row_start = params.active_positions
+      ? (ulong(batch) * active + position) * params.stride
+      : (ulong(batch) * Rows + position + 1) * params.stride;
   uint shard_tokens = (vocabulary + shards - 1) / shards;
   uint begin = min(shard * shard_tokens, vocabulary);
   uint end = min(begin + shard_tokens, vocabulary);
@@ -1217,10 +1224,11 @@ kernel void draft_select_top16_sharded(
     }
     if (thread_index == rank) {
       // The empty sentinel stays one.
-      partial_ids[group * K + rank] = best_id < params.leading || best_id == 0xffffffffu
+      const uint out_group = (batch * Positions + position) * shards + shard;
+      partial_ids[out_group * K + rank] = best_id < params.leading || best_id == 0xffffffffu
                                           ? best_id
                                           : best_id - params.leading + params.trailing;
-      partial_values[group * K + rank] = best;
+      partial_values[out_group * K + rank] = best;
     }
     if (head_value == best && head_id == best_id)
       top_pop<K>(values, ids);
@@ -1276,7 +1284,7 @@ kernel void draft_select_edges(
     device const bfloat *predecessor_codebook [[buffer(5)]],
     device const bfloat *successor_codebook [[buffer(6)]],
     constant SelectorBatchParams &params [[buffer(7)]],
-    uint row [[threadgroup_position_in_grid]],
+    uint group_index [[threadgroup_position_in_grid]],
     uint threads [[threads_per_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint simd_group [[simdgroup_index_in_threadgroup]]) {
@@ -1285,8 +1293,10 @@ kernel void draft_select_edges(
   constexpr uint MostShards = SPLASH_DRAFT_SAMPLING_MOST_SHARDS;
   constexpr uint Candidates = SPLASH_DRAFT_CANDIDATES;
   constexpr uint Rank = SPLASH_DRAFT_SELECTOR_RANK;
-  uint batch = row / Positions;
-  uint position = row % Positions;
+  const uint active = params.active_positions ? params.active_positions : Positions;
+  uint batch = group_index / active;
+  uint position = group_index % active;
+  uint row = batch * Positions + position;
   threadgroup uint successors[Candidates];
   threadgroup uint predecessors[Candidates];
   if (simd_group == 0) {
@@ -1827,6 +1837,11 @@ kernel void draft_select_tree(
 // ranks itself among the others in a thread of its own, the cap and floor
 // walk the ranks in one thread, and each lane lays out its rows in one; one
 // thread did all of it, 10 us at one lane and 60 at four on an M5 Pro.
+inline uint float_to_ordered_uint(float x) {
+  const uint u = as_type<uint>(x);
+  return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+}
+
 kernel void draft_verify_rows(device const uint *tree_tokens [[buffer(0)]],
                               device const SplashTreeRow *trees [[buffer(1)]],
                               device const float2 *scores [[buffer(2)]],
@@ -1839,106 +1854,219 @@ kernel void draft_verify_rows(device const uint *tree_tokens [[buffer(0)]],
                               uint index [[thread_position_in_threadgroup]]) {
   constexpr uint Lanes = SPLASH_MAXIMUM_BATCH_WIDTH;
   constexpr uint Rows = SPLASH_TARGET_VERIFY_ROWS;
-  constexpr uint Candidates = Lanes * (Rows - 1);
-  static_assert(Candidates <= SPLASH_VERIFY_ROWS_THREADS && Lanes * Rows <= SPLASH_VERIFY_ROWS_THREADS,
-                "a thread a candidate row and a step row");
-  threadgroup uint first_candidate[Lanes + 1];
-  threadgroup float estimate_of[Candidates];
-  threadgroup float ranked[Candidates];
-  threadgroup uint owner_of[Candidates];
-  threadgroup uint rows[Lanes], first_row[Lanes + 1];
-  // Every lane's rows past its anchor, lane by lane in tree order.
+  constexpr uint Threads = SPLASH_VERIFY_ROWS_THREADS;
+  constexpr uint LaneMaskWords = SPLASH_LANE_MASK_WORDS;
+  static_assert(Lanes < 0xffffu && Rows <= 255u,
+                "lane and row indices fit compact threadgroup tables");
+  threadgroup ushort first_candidate[Lanes + 1];
+  threadgroup atomic_uint hist[256];
+  threadgroup atomic_uint rows_atomic[Lanes];
+  threadgroup atomic_uint valid_total;
+  threadgroup atomic_uint pivot_lane_mask[LaneMaskWords];
+  threadgroup uint shared_prefix;
+  threadgroup uint shared_remaining;
+  threadgroup ushort rows[Lanes], first_row[Lanes + 1];
+
+  // Every lane's eligible candidates past its anchor (capped at lane_cap - 1
+  // because a lane's tree rows are ordered by non-increasing estimate).
   if (index == 0) {
     first_candidate[0] = 0;
-    for (uint lane = 0; lane < params.lanes; ++lane)
-      first_candidate[lane + 1] = first_candidate[lane] + sizes[lane] - 1;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  const uint count = first_candidate[params.lanes];
-  uint own_lane = 0;
-  if (index < count) {
-    while (index >= first_candidate[own_lane + 1])
-      ++own_lane;
-    estimate_of[index] = scores[own_lane * Rows + 1 + index - first_candidate[own_lane]].y;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  // Their order by estimate, an earlier one first among equal ones.
-  if (index < count) {
-    const float estimate = estimate_of[index];
-    uint rank = 0;
-    for (uint other = 0; other < count; ++other)
-      rank += estimate_of[other] > estimate || (estimate_of[other] == estimate && other < index);
-    ranked[rank] = estimate;
-    owner_of[rank] = own_lane;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  // The best of them that the cycle's rows and the lanes' cap hold, none
-  // below the floor: they fall, so the first below it ends them.
-  if (index == 0) {
-    for (uint lane = 0; lane < params.lanes; ++lane)
-      rows[lane] = 1;
-    uint taken = params.lanes;
-    for (uint i = 0; i < count && taken < params.rows; ++i) {
-      if (ranked[i] < params.floor)
-        break;
-      if (rows[owner_of[i]] == params.lane_cap)
-        continue;
-      ++rows[owner_of[i]];
-      ++taken;
+    for (uint lane = 0; lane < params.lanes; ++lane) {
+      const uint elig = min(sizes[lane] - 1u, params.lane_cap - 1u);
+      first_candidate[lane + 1] = ushort(first_candidate[lane] + elig);
     }
+    atomic_store_explicit(&valid_total, 0u, memory_order_relaxed);
+  }
+  for (uint lane = index; lane < params.lanes; lane += Threads)
+    atomic_store_explicit(&rows_atomic[lane], 1u, memory_order_relaxed);
+  for (uint w = index; w < LaneMaskWords; w += Threads)
+    atomic_store_explicit(&pivot_lane_mask[w], 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint total = first_candidate[params.lanes];
+  const uint need = params.rows > params.lanes ? min(params.rows - params.lanes, total) : 0u;
+  const uint floor_key = float_to_ordered_uint(params.floor);
+
+  // Count how many eligible candidates satisfy estimate >= params.floor.
+  if (need > 0u) {
+    uint local_valid = 0;
+    for (uint c = index; c < total; c += Threads) {
+      uint lo = 0, hi = params.lanes;
+      while (lo + 1 < hi) {
+        const uint mid = (lo + hi) >> 1;
+        if (first_candidate[mid] <= c) lo = mid;
+        else hi = mid;
+      }
+      const float est = scores[lo * Rows + 1u + c - first_candidate[lo]].y;
+      if (est >= params.floor) ++local_valid;
+    }
+    if (local_valid)
+      atomic_fetch_add_explicit(&valid_total, local_valid, memory_order_relaxed);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  const uint nvalid = atomic_load_explicit(&valid_total, memory_order_relaxed);
+  if (need > 0u && nvalid > 0u) {
+    if (nvalid <= need) {
+      for (uint c = index; c < total; c += Threads) {
+        uint lo = 0, hi = params.lanes;
+        while (lo + 1 < hi) {
+          const uint mid = (lo + hi) >> 1;
+          if (first_candidate[mid] <= c) lo = mid;
+          else hi = mid;
+        }
+        const float est = scores[lo * Rows + 1u + c - first_candidate[lo]].y;
+        if (est >= params.floor)
+          atomic_fetch_add_explicit(&rows_atomic[lo], 1u, memory_order_relaxed);
+      }
+    } else {
+      // Exact 4-pass 8-bit MSB radix selection of the `need`-th largest key.
+      if (index == 0) {
+        shared_prefix = 0u;
+        shared_remaining = need;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint pass = 0; pass < 4u; ++pass) {
+        const uint shift = 24u - pass * 8u;
+        const uint mask = pass == 0u ? 0u : ~((1u << (shift + 8u)) - 1u);
+        const uint cur_prefix = shared_prefix;
+        if (index < 256u)
+          atomic_store_explicit(&hist[index], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint c = index; c < total; c += Threads) {
+          uint lo = 0, hi = params.lanes;
+          while (lo + 1 < hi) {
+            const uint mid = (lo + hi) >> 1;
+            if (first_candidate[mid] <= c) lo = mid;
+            else hi = mid;
+          }
+          const float est = scores[lo * Rows + 1u + c - first_candidate[lo]].y;
+          if (est >= params.floor) {
+            const uint key = float_to_ordered_uint(est);
+            if ((key & mask) == cur_prefix)
+              atomic_fetch_add_explicit(&hist[(key >> shift) & 0xffu], 1u, memory_order_relaxed);
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (index == 0) {
+          uint acc = 0u;
+          const uint rem = shared_remaining;
+          for (int b = 255; b >= 0; --b) {
+            const uint cnt = atomic_load_explicit(&hist[b], memory_order_relaxed);
+            if (acc + cnt >= rem) {
+              shared_prefix = cur_prefix | (uint(b) << shift);
+              shared_remaining = rem - acc;
+              break;
+            }
+            acc += cnt;
+          }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      }
+      const uint pivot_key = max(shared_prefix, floor_key);
+      // Credit strictly greater candidates in parallel and mark pivot-tie lanes.
+      for (uint c = index; c < total; c += Threads) {
+        uint lo = 0, hi = params.lanes;
+        while (lo + 1 < hi) {
+          const uint mid = (lo + hi) >> 1;
+          if (first_candidate[mid] <= c) lo = mid;
+          else hi = mid;
+        }
+        const float est = scores[lo * Rows + 1u + c - first_candidate[lo]].y;
+        if (est >= params.floor) {
+          const uint key = float_to_ordered_uint(est);
+          if (key > pivot_key) {
+            atomic_fetch_add_explicit(&rows_atomic[lo], 1u, memory_order_relaxed);
+          } else if (key == pivot_key) {
+            atomic_fetch_or_explicit(&pivot_lane_mask[lo >> 5], 1u << (lo & 31u), memory_order_relaxed);
+          }
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      // Resolve pivot ties in exact earliest-lane / earliest-row order.
+      if (index == 0) {
+        uint rem = shared_remaining;
+        for (uint w = 0; w < LaneMaskWords && rem > 0u; ++w) {
+          uint bits = atomic_load_explicit(&pivot_lane_mask[w], memory_order_relaxed);
+          while (bits && rem > 0u) {
+            const uint lane = (w << 5) + ctz(bits);
+            bits &= bits - 1u;
+            const uint n_cands = first_candidate[lane + 1] - first_candidate[lane];
+            uint add = 0u;
+            for (uint r = 1u; r <= n_cands && rem > 0u; ++r) {
+              const float est = scores[lane * Rows + r].y;
+              if (est >= params.floor && float_to_ordered_uint(est) == pivot_key) {
+                ++add;
+                --rem;
+              }
+            }
+            if (add)
+              atomic_fetch_add_explicit(&rows_atomic[lane], add, memory_order_relaxed);
+          }
+        }
+      }
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  if (index == 0) {
     first_row[0] = 0;
-    for (uint lane = 0; lane < params.lanes; ++lane)
-      first_row[lane + 1] = first_row[lane] + rows[lane];
+    for (uint lane = 0; lane < params.lanes; ++lane) {
+      const uint r = atomic_load_explicit(&rows_atomic[lane], memory_order_relaxed);
+      rows[lane] = ushort(r);
+      first_row[lane + 1] = ushort(first_row[lane] + r);
+    }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   // Preorder: a row's children follow it, each with its subtree, in the
-  // order the tree took them. A thread a lane's row finds its place: the rows
-  // before it are its ancestors and, below its deepest common ancestor with
-  // another, the other's branch where that one's child of the ancestor was
-  // taken first. A row's ancestors' mask holds it and every row on its path,
-  // each taken after its parent, so the deepest common ancestor is the masks'
-  // highest common row and a branch's child of it the branch's lowest row
-  // past it.
-  threadgroup uint placed[Lanes][Rows];
-  const uint lane = index / Rows, row = index % Rows;
-  const bool laid = lane < params.lanes && row < rows[lane];
-  device const SplashTreeRow *lane_tree = trees + lane * Rows;
-  const uint path = laid ? lane_tree[row].ancestors : 0u;
-  if (laid) {
-    uint place = 0;
-    for (uint other = 0; other < rows[lane]; ++other) {
-      const uint other_path = lane_tree[other].ancestors;
-      if (other == row || other_path & (1u << row))
-        continue;
-      if (path & (1u << other)) {
-        ++place;
-        continue;
+  // order the tree took them.
+  threadgroup uchar placed[Lanes][Rows];
+  const uint total_slots = params.lanes * Rows;
+  for (uint idx = index; idx < total_slots; idx += Threads) {
+    const uint lane = idx / Rows, row = idx % Rows;
+    if (row < rows[lane]) {
+      device const SplashTreeRow *lane_tree = trees + lane * Rows;
+      const uint path = lane_tree[row].ancestors;
+      uint place = 0;
+      for (uint other = 0; other < rows[lane]; ++other) {
+        const uint other_path = lane_tree[other].ancestors;
+        if (other == row || other_path & (1u << row))
+          continue;
+        if (path & (1u << other)) {
+          ++place;
+          continue;
+        }
+        const uint common = 31u - clz(path & other_path);
+        const uint below = ~((2u << common) - 1u);
+        place += ctz(other_path & below) < ctz(path & below);
       }
-      const uint common = 31u - clz(path & other_path);
-      const uint below = ~((2u << common) - 1u);
-      place += ctz(other_path & below) < ctz(path & below);
+      placed[lane][row] = uchar(place);
     }
-    placed[lane][row] = place;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (laid) {
-    const uint first = first_row[lane], at = placed[lane][row];
-    uint ancestors = 0;
-    for (uint bits = path; bits; bits &= bits - 1)
-      ancestors |= 1u << placed[lane][ctz(bits)];
-    const uint up = row ? placed[lane][lane_tree[row].parent] : uint(SPLASH_TREE_ROOT);
-    tokens[first + at] = tree_tokens[lane * Rows + row];
-    tree[first + at] = {ancestors, ushort(up), ushort(popcount(path) - 1)};
-    sources[first + at] = row;
-    if (!row)
-      lane_rows[lane] = {first, rows[lane]};
+  for (uint idx = index; idx < total_slots; idx += Threads) {
+    const uint lane = idx / Rows, row = idx % Rows;
+    if (row < rows[lane]) {
+      device const SplashTreeRow *lane_tree = trees + lane * Rows;
+      const uint path = lane_tree[row].ancestors;
+      const uint first = first_row[lane], at = placed[lane][row];
+      uint ancestors = 0;
+      for (uint bits = path; bits; bits &= bits - 1)
+        ancestors |= 1u << placed[lane][ctz(bits)];
+      const uint up = row ? uint(placed[lane][lane_tree[row].parent]) : uint(SPLASH_TREE_ROOT);
+      tokens[first + at] = tree_tokens[lane * Rows + row];
+      tree[first + at] = {ancestors, ushort(up), ushort(popcount(path) - 1)};
+      sources[first + at] = row;
+      if (!row)
+        lane_rows[lane] = {first, rows[lane]};
+    }
   }
   // The rows of no lane (VerifyRowsParams), which the embedding gathers by
   // their token, on no path and of no parent: none of an earlier cycle's.
-  if (index >= first_row[params.lanes] && index < params.rows) {
-    tokens[index] = tree_tokens[0];
-    tree[index] = {0u, ushort(SPLASH_TREE_ROOT), ushort(0)};
-    sources[index] = SPLASH_NO_TOKEN;
+  for (uint idx = first_row[params.lanes] + index; idx < params.rows; idx += Threads) {
+    tokens[idx] = tree_tokens[0];
+    tree[idx] = {0u, ushort(SPLASH_TREE_ROOT), ushort(0)};
+    sources[idx] = SPLASH_NO_TOKEN;
   }
 }
 
@@ -2055,15 +2183,16 @@ kernel void decode_sample_thinking_cutoff(
     device uint *tokens [[buffer(3)]],
     device const SplashLaneRows *lane_rows [[buffer(4)]],
     constant ThinkingCutoffParams &params [[buffer(5)]],
-    uint lane [[threadgroup_position_in_grid]]) {
-  const uint rows = lane_rows[lane].rows, first = lane_rows[lane].first;
-  const bool waits = (params.waiting_mask & (1u << lane)) != 0;
+    uint local [[threadgroup_position_in_grid]]) {
+  const uint global_lane = params.lane_offset + local;
+  const uint rows = lane_rows[global_lane].rows, first = lane_rows[global_lane].first;
+  const bool waits = (params.waiting_mask & (1u << local)) != 0;
   // The lane's mask rows, as selected_row reads them.
   device const uint *masks =
-      token_mask + (ulong(lane) * (SPLASH_TARGET_VERIFY_ROWS + 1) +
+      token_mask + (ulong(global_lane) * (SPLASH_TARGET_VERIFY_ROWS + 1) +
                     params.mask_row) *
                        params.mask_words;
-  const uint start = params.tokens[lane][0];
+  const uint start = params.tokens[local][0];
   for (uint at = 0; at < rows; ++at) {
     const uint path = tree[first + at].ancestors;
     const uint depth = tree[first + at].depth;
@@ -2071,22 +2200,22 @@ kernel void decode_sample_thinking_cutoff(
     // row's depth where the path holds no cut.
     uint cut = 0;
     for (uint walk = path; walk; walk &= walk - 1, ++cut)
-      if (cut >= params.row[lane] &&
+      if (cut >= params.row[local] &&
           (!waits || (masks[ctz(walk) * params.mask_words + start / 32] &
                       (1u << (start % 32)))))
         break;
-    if (cut > depth || depth - cut >= params.count[lane])
+    if (cut > depth || depth - cut >= params.count[local])
       continue;
     bool ended = false;
     for (uint walk = path & ~1u; walk; walk &= walk - 1) {
       const uint before = ctz(walk);
       const uint draft = input_tokens[first + before];
       ended = ended || (tree[first + before].depth <= cut &&
-                        (draft == params.close[lane] || draft == params.also_ends[lane]));
+                        (draft == params.close[local] || draft == params.also_ends[local]));
     }
     // A row with no selectable logit keeps its sentinel, so the lane fails.
     if (!ended && tokens[first + at] < params.vocabulary)
-      tokens[first + at] = params.tokens[lane][depth - cut];
+      tokens[first + at] = params.tokens[local][depth - cut];
   }
 }
 

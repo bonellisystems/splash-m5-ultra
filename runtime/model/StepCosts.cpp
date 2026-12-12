@@ -6,6 +6,7 @@
 #include <iomanip>
 #include <iterator>
 #include <optional>
+#include <queue>
 #include <sstream>
 #include <stdexcept>
 
@@ -30,38 +31,55 @@ struct Pool final {
 // The passes a lane of `rows` rows takes, a pass a draft's block of rows.
 uint32_t passesOf(uint32_t rows) { return (rows + StepCosts::kNarrowCap - 1) / StepCosts::kNarrowCap; }
 
-Pool poolOf(std::span<const std::span<const float>> chances, uint32_t cap, std::span<const uint64_t> contexts = {}) {
+const Pool &poolOf(std::span<const std::span<const float>> chances, uint32_t cap,
+                   std::span<const uint64_t> contexts = {}) {
   const auto history = [&](size_t lane) { return lane < contexts.size() ? double(contexts[lane]) / 1000.0 : 0.0; };
   double anchors = 0.0;
   for (size_t lane = 0; lane < chances.size(); ++lane)
     anchors += history(lane);
-  Pool pool;
+  thread_local Pool pool;
   pool.expected[0] = double(chances.size());
   pool.widest[0] = 1;
   pool.passes[0] = anchors;
   pool.size = 1;
   std::array<uint32_t, StepCosts::kLanes> held{};
   std::fill_n(held.begin(), chances.size(), 1U);
-  const auto next = [&](size_t lane) { return chances[lane][held[lane] - 1]; };
-  for (;;) {
-    // The lane whose next chance is the largest; among equal ones, the lane
-    // holding the fewest rows, then the earlier: a forced chain's certain
-    // rows beside a first cycle's take the narrow cap where they fit it.
-    std::optional<size_t> taker;
-    for (size_t lane = 0; lane < chances.size(); ++lane)
-      if (held[lane] < std::min<size_t>(chances[lane].size() + 1, cap) &&
-          (!taker || next(lane) > next(*taker) || (next(lane) == next(*taker) && held[lane] < held[*taker])))
-        taker = lane;
-    if (!taker)
-      return pool;
-    const uint32_t prevSize = pool.size;
-    pool.expected[prevSize] = pool.expected[prevSize - 1] + std::clamp(double(next(*taker)), 0.0, 1.0);
-    ++held[*taker];
-    pool.widest[prevSize] = std::max(pool.widest[prevSize - 1], held[*taker]);
-    pool.passes[prevSize] = pool.passes[prevSize - 1] +
-                            (passesOf(held[*taker]) - passesOf(held[*taker] - 1)) * history(*taker);
-    ++pool.size;
+  struct Entry {
+    float chance;
+    uint32_t held;
+    uint32_t lane;
+    bool operator<(const Entry &other) const noexcept {
+      // Max-heap: higher chance first, then fewer held rows, then earlier lane.
+      if (chance != other.chance) return chance < other.chance;
+      if (held != other.held) return held > other.held;
+      return lane > other.lane;
+    }
+  };
+  thread_local std::vector<Entry> heapStorage;
+  heapStorage.clear();
+  heapStorage.reserve(chances.size());
+  for (size_t lane = 0; lane < chances.size(); ++lane) {
+    if (1U < std::min<size_t>(chances[lane].size() + 1, cap))
+      heapStorage.push_back({chances[lane][0], 1U, static_cast<uint32_t>(lane)});
   }
+  std::make_heap(heapStorage.begin(), heapStorage.end());
+  while (!heapStorage.empty()) {
+    std::pop_heap(heapStorage.begin(), heapStorage.end());
+    const Entry top = heapStorage.back();
+    heapStorage.pop_back();
+    const uint32_t prevSize = pool.size;
+    pool.expected[prevSize] = pool.expected[prevSize - 1] + std::clamp(double(top.chance), 0.0, 1.0);
+    const uint32_t nowHeld = ++held[top.lane];
+    pool.widest[prevSize] = std::max(pool.widest[prevSize - 1], nowHeld);
+    pool.passes[prevSize] = pool.passes[prevSize - 1] +
+                            (passesOf(nowHeld) - passesOf(nowHeld - 1)) * history(top.lane);
+    ++pool.size;
+    if (nowHeld < std::min<size_t>(chances[top.lane].size() + 1, cap)) {
+      heapStorage.push_back({chances[top.lane][nowHeld - 1], nowHeld, top.lane});
+      std::push_heap(heapStorage.begin(), heapStorage.end());
+    }
+  }
+  return pool;
 }
 
 } // namespace
@@ -84,14 +102,15 @@ void requireClasses(std::span<const std::vector<uint32_t>, SPLASH_MAXIMUM_BATCH_
 
 } // namespace
 
-StepCosts::StepCosts(std::span<const uint32_t> classes, uint32_t mostRows, bool rising)
-    : StepCosts(everyLane(classes), mostRows, rising) {}
+StepCosts::StepCosts(std::span<const uint32_t> classes, uint32_t mostRows, bool rising, uint32_t maxLanes)
+    : StepCosts(everyLane(classes), mostRows, rising, maxLanes) {}
 
-StepCosts::StepCosts(std::span<const std::vector<uint32_t>, kLanes> classesOf, uint32_t mostRows, bool rising) {
+StepCosts::StepCosts(std::span<const std::vector<uint32_t>, kLanes> classesOf, uint32_t mostRows, bool rising,
+                     uint32_t maxLanes) {
   requireClasses(classesOf);
-  if (!mostRows)
+  if (!mostRows || !maxLanes || maxLanes > kLanes)
     throw std::invalid_argument("invalid step classes");
-  for (uint32_t lanes = 1; lanes <= kLanes; ++lanes) {
+  for (uint32_t lanes = 1; lanes <= maxLanes; ++lanes) {
     const std::vector<uint32_t> &classes = classesOf[lanes - 1];
     std::vector<Point> &points = tables_[lanes - 1];
     // The narrow cap's last step: a draft's block a lane, or the most rows
@@ -187,6 +206,22 @@ void StepCosts::measure(uint32_t lanes, std::span<const std::vector<double>> rep
     for (const std::vector<double> &replay : replays)
       times.push_back(replay[point]);
     points[point].milliseconds = median(std::move(times));
+  }
+}
+
+void StepCosts::interpolate(uint32_t lanes, uint32_t lo, uint32_t hi) {
+  if (!lo || lo >= lanes || lanes >= hi || hi > kLanes || !measured(lo) || !measured(hi))
+    throw std::invalid_argument("invalid step interpolation bounds");
+  std::vector<Point> &points = table(lanes);
+  const double alpha = double(lanes - lo) / double(hi - lo);
+  const uint32_t loMax = table(lo).back().last;
+  const uint32_t hiMax = table(hi).back().last;
+  for (Point &point : points) {
+    const uint32_t loRows = std::clamp(point.last, lo, loMax);
+    const uint32_t hiRows = std::clamp(point.last, hi, hiMax);
+    const double loMs = price(lo, loRows, point.cap);
+    const double hiMs = price(hi, hiRows, point.cap);
+    point.milliseconds = loMs + alpha * (hiMs - loMs);
   }
 }
 
@@ -310,11 +345,11 @@ StepCosts::Choice StepCosts::choose(std::span<const std::span<const float>> chan
   if (!measured(lanes)) {
     // A draft's block a lane at the narrow cap, --verify-rows all's step, as
     // far as the lanes' chances fill it.
-    const Pool block = poolOf(chances, kNarrowCap);
+    const Pool &block = poolOf(chances, kNarrowCap);
     const uint32_t rows = std::min(lanes - 1 + block.size, points.back().last);
     return {.step = {lanes, rows, kNarrowCap}, .expected = block.expected[rows - lanes]};
   }
-  const Pool pool = poolOf(chances, kWideCap, contexts);
+  const Pool &pool = poolOf(chances, kWideCap, contexts);
   // The most rows the lanes' chances fill.
   const uint32_t bound = lanes - 1 + pool.size;
   // Precompute the wide-cap surcharge once for this lane count instead of

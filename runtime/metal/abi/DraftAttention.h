@@ -136,3 +136,28 @@ struct DraftContextWindowParams {
 
 static_assert(sizeof(DraftContextWindowParams) == 12,
               "Draft context window parameters are 12 bytes on both sides");
+
+struct DraftContextWindowBatchParams {
+  uint32_t lanes;
+  uint32_t rows;
+  uint32_t width;
+  uint32_t active_mask[SPLASH_LANE_MASK_WORDS];
+  uint32_t start_position[SPLASH_MAXIMUM_BATCH_WIDTH];
+};
+
+static_assert(sizeof(DraftContextWindowBatchParams) ==
+                  12 + 4 * SPLASH_LANE_MASK_WORDS + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
+              "Draft context window batch parameters are the same size on both sides");
+
+struct DraftContextPrefillBatchParams {
+  uint32_t spans;
+  uint32_t max_rows;
+  uint32_t width;
+  uint32_t padding;
+  uint32_t compact_row[SPLASH_MAXIMUM_BATCH_WIDTH];
+  uint32_t rows[SPLASH_MAXIMUM_BATCH_WIDTH];
+  uint32_t start_position[SPLASH_MAXIMUM_BATCH_WIDTH];
+};
+
+static_assert(sizeof(DraftContextPrefillBatchParams) == 16 + 12 * SPLASH_MAXIMUM_BATCH_WIDTH,
+              "Draft context prefill batch parameters are the same size on both sides");

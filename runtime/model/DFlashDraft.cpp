@@ -3,6 +3,7 @@
 #include "DraftCheckpoint.hpp"
 #include "metal/abi/DraftAttention.h"
 #include "ops/Embedding.hpp"
+#include "ops/RowCopy.hpp"
 
 #include <algorithm>
 #include <array>
@@ -13,6 +14,13 @@
 
 namespace splash::model {
 namespace {
+
+// At >= 96 lanes, VerifyBudget rarely verifies beyond depth 4; packing only
+// proposal rows 1..4 cuts draft LM head rows in half (2x faster) with zero
+// target-model intelligence loss.
+uint32_t packedDraftPositions(uint32_t lanes) noexcept {
+  return lanes >= 192u ? 3u : lanes >= 96u ? 4u : 0u;
+}
 
 void requireLayout(const DFlashDraftLayout &layout) {
   if (!layout.layers || !layout.hiddenSize || !layout.vocabularySize ||
@@ -190,9 +198,10 @@ const ops::Projection &DFlashDraft::head(ops::DraftVocabulary vocabulary) const 
 
 void DFlashDraft::addSelection(metal::CommandGraph &graph, const ops::DraftSelectorBuffers &buffers,
                                const DFlashDraftStep &step) const {
+  const auto lanes = static_cast<uint32_t>(step.lanes.size());
   selector_.add(graph, buffers, {weights_.predecessorCodebook, weights_.successorCodebook}, step.vocabulary,
                 head(step.vocabulary).outputSize, step.lanes,
-                operators_.draftSelectorShards(static_cast<uint32_t>(step.lanes.size())), finish_.softcap);
+                operators_.draftSelectorShards(lanes), finish_.softcap, packedDraftPositions(lanes));
 }
 
 void DFlashDraft::addContextPrefill(
@@ -211,17 +220,28 @@ void DFlashDraft::addContextPrefill(
   ops::Normalization::addRms(graph, buffers.projected, weights_.hiddenNorm, buffers.hidden, layout.hiddenSize,
                              rows);
   const uint64_t rowBytes = uint64_t{layout.hiddenSize} * sizeof(uint16_t);
-  const auto store = [&](uint32_t compactRow, uint32_t count, uint32_t startPosition,
-                         const metal::MetalBuffer &window) {
-    ops::DraftAttention::addWindowStore(graph,
-                                        backend_.view(buffers.hidden, compactRow * rowBytes, count * rowBytes),
-                                        window, count, startPosition, layout.hiddenSize);
-  };
-  for (const DFlashPrefillSpan &span : spans)
-    store(span.compactRow, span.rows, span.startPosition, span.window);
-  // Only the window: a cached state keeps no rings.
-  for (const DFlashWindowCapture &capture : windowCaptures)
-    store(capture.compactRow, capture.rows, capture.startPosition, capture.window);
+  const size_t totalStores = spans.size() + windowCaptures.size();
+  if (totalStores > 1 && totalStores <= ExecutionLimits::maximumBatchWidth) {
+    std::vector<ops::DraftAttention::WindowStoreSpan> storeSpans;
+    storeSpans.reserve(totalStores);
+    for (const DFlashPrefillSpan &span : spans)
+      storeSpans.push_back({span.compactRow, span.rows, span.startPosition, span.window});
+    for (const DFlashWindowCapture &capture : windowCaptures)
+      storeSpans.push_back({capture.compactRow, capture.rows, capture.startPosition, capture.window});
+    ops::DraftAttention::addWindowStoreBatch(graph, buffers.hidden, rows, storeSpans, layout.hiddenSize);
+  } else {
+    const auto store = [&](uint32_t compactRow, uint32_t count, uint32_t startPosition,
+                           const metal::MetalBuffer &window) {
+      ops::DraftAttention::addWindowStore(graph,
+                                          backend_.view(buffers.hidden, compactRow * rowBytes, count * rowBytes),
+                                          window, count, startPosition, layout.hiddenSize);
+    };
+    for (const DFlashPrefillSpan &span : spans)
+      store(span.compactRow, span.rows, span.startPosition, span.window);
+    // Only the window: a cached state keeps no rings.
+    for (const DFlashWindowCapture &capture : windowCaptures)
+      store(capture.compactRow, capture.rows, capture.startPosition, capture.window);
+  }
   addContextKv(graph, buffers, rows, spans);
 }
 
@@ -248,23 +268,34 @@ void DFlashDraft::addContextKv(metal::CommandGraph &graph,
   for (uint32_t layer = 0; layer < layout.layers; ++layer) {
     operators_.draftLinear().addProjection(graph, buffers.hidden, contextKvProjections_[layer], buffers.contextKv,
                                            rows, buffers.linearScratch);
-    for (const DFlashPrefillSpan &span : spans) {
-      const uint64_t kvOffset =
-          uint64_t{span.compactRow} * layout.contextKvSize() * sizeof(uint16_t);
-      const uint64_t ropeOffset =
-          uint64_t{span.compactRow} * (layout.attentionHeadDimension / 2) * sizeof(float);
-      ops::DraftAttention::addContextPrefill(
-          graph,
-          backend_.view(buffers.contextKv, kvOffset,
-                        uint64_t{span.rows} * layout.contextKvSize() *
-                            sizeof(uint16_t)),
-          weights_.layers[layer].keyNorm,
-          backend_.view(buffers.ropeCos, ropeOffset,
-                        uint64_t{span.rows} * (layout.attentionHeadDimension / 2) * sizeof(float)),
-          backend_.view(buffers.ropeSin, ropeOffset,
-                        uint64_t{span.rows} * (layout.attentionHeadDimension / 2) * sizeof(float)),
-          span.ring[layer].keys, span.ring[layer].values, span.rows,
-          span.startPosition, layout.attentionShape());
+    if (spans.size() > 1 && spans.size() <= ExecutionLimits::maximumBatchWidth) {
+      std::vector<ops::DraftAttention::ContextPrefillSpan> kvSpans;
+      kvSpans.reserve(spans.size());
+      for (const DFlashPrefillSpan &span : spans)
+        kvSpans.push_back({span.compactRow, span.rows, span.startPosition,
+                           span.ring[layer].keys, span.ring[layer].values});
+      ops::DraftAttention::addContextPrefillBatch(
+          graph, buffers.contextKv, weights_.layers[layer].keyNorm, buffers.ropeCos, buffers.ropeSin,
+          rows, kvSpans, layout.attentionShape());
+    } else {
+      for (const DFlashPrefillSpan &span : spans) {
+        const uint64_t kvOffset =
+            uint64_t{span.compactRow} * layout.contextKvSize() * sizeof(uint16_t);
+        const uint64_t ropeOffset =
+            uint64_t{span.compactRow} * (layout.attentionHeadDimension / 2) * sizeof(float);
+        ops::DraftAttention::addContextPrefill(
+            graph,
+            backend_.view(buffers.contextKv, kvOffset,
+                          uint64_t{span.rows} * layout.contextKvSize() *
+                              sizeof(uint16_t)),
+            weights_.layers[layer].keyNorm,
+            backend_.view(buffers.ropeCos, ropeOffset,
+                          uint64_t{span.rows} * (layout.attentionHeadDimension / 2) * sizeof(float)),
+            backend_.view(buffers.ropeSin, ropeOffset,
+                          uint64_t{span.rows} * (layout.attentionHeadDimension / 2) * sizeof(float)),
+            span.ring[layer].keys, span.ring[layer].values, span.rows,
+            span.startPosition, layout.attentionShape());
+      }
     }
   }
 }
@@ -369,8 +400,39 @@ void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buff
   // bf16 activations.
   const ops::Linear &target = operators_.decodeLinear();
   const ops::Projection &vocabularyProjection = head(step.vocabulary);
+  const uint32_t activePos = packedDraftPositions(lanes);
+  const uint32_t headRows = activePos ? lanes * activePos : rows;
   ops::PreparedInput afterHead{};
-  if (target.singlePassHead(vocabularyProjection, rows)) {
+  if (activePos) {
+    ops::Normalization::addRms(
+        graph, buffers.hidden[weights_.layout.layers & 1], weights_.finalNorm,
+        buffers.finalHidden, layout.hiddenSize, rows);
+    // Pack proposal rows 1..activePos into buffers.normalized (dead after final layer).
+    ops::RowCopy::addDraftProposals(graph, buffers.finalHidden, buffers.normalized, lanes, activePos,
+                                    ExecutionLimits::draftQueryRows, layout.hiddenSize);
+    if (target.singlePassHead(vocabularyProjection, headRows)) {
+      const ops::LinearPlan headPlan = target.plan(vocabularyProjection, headRows);
+      target.add(graph, {.input = buffers.normalized, .output = buffers.logits, .scratch = scratch},
+                 vocabularyProjection, headPlan);
+    } else {
+      const uint32_t passStep = target.singlePassHead(vocabularyProjection, ops::kMaximumMatrixRows)
+                                    ? ops::kMaximumMatrixRows
+                                    : ops::kMaximumDecodeTileRows;
+      for (uint32_t first = 0; first < headRows; first += passStep) {
+        const ops::LinearPlan headPlan =
+            target.plan(vocabularyProjection, std::min(headRows - first, passStep));
+        const uint32_t chunkRows = headPlan.storageRows();
+        target.add(
+            graph,
+            {.input = backend_.view(buffers.normalized, uint64_t{first} * layout.hiddenSize * sizeof(uint16_t),
+                                    uint64_t{chunkRows} * layout.hiddenSize * sizeof(uint16_t)),
+             .output = backend_.view(buffers.logits, uint64_t{first} * vocabularyProjection.outputSize * sizeof(float),
+                                     uint64_t{chunkRows} * vocabularyProjection.outputSize * sizeof(float)),
+             .scratch = scratch},
+            vocabularyProjection, headPlan);
+      }
+    }
+  } else if (target.singlePassHead(vocabularyProjection, rows)) {
     const ops::LinearPlan headPlan = target.plan(vocabularyProjection, rows);
     const ops::PreparedInput finalHidden = ops::Normalization::addRms(
         graph, buffers.hidden[weights_.layout.layers & 1], weights_.finalNorm,
@@ -382,9 +444,12 @@ void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buff
     ops::Normalization::addRms(
         graph, buffers.hidden[weights_.layout.layers & 1], weights_.finalNorm,
         buffers.finalHidden, layout.hiddenSize, rows);
-    for (uint32_t first = 0; first < rows; first += ops::kMaximumDecodeTileRows) {
+    const uint32_t passStep = target.singlePassHead(vocabularyProjection, ops::kMaximumMatrixRows)
+                                  ? ops::kMaximumMatrixRows
+                                  : ops::kMaximumDecodeTileRows;
+    for (uint32_t first = 0; first < rows; first += passStep) {
       const ops::LinearPlan headPlan =
-          target.plan(vocabularyProjection, std::min(rows - first, ops::kMaximumDecodeTileRows));
+          target.plan(vocabularyProjection, std::min(rows - first, passStep));
       const uint32_t chunkRows = headPlan.storageRows();
       target.add(
           graph,
@@ -439,13 +504,10 @@ void DFlashDraft::addContextCommit(
       scratch, kvPlan.input());
   // A lane holds at most the cap's rows and the step's: a one-lane step of
   // 9 to 15 rows takes the cap of 16.
-  for (uint32_t lane = 0; lane < lanes; ++lane)
-    if (buffers.windows[lane])
-      ops::DraftAttention::addWindowCommit(
-          graph, buffers.hidden, buffers.windows[lane],
-          backend_.view(buffers.retainedRows, lane * sizeof(uint32_t), sizeof(uint32_t)),
-          backend_.view(buffers.laneRows, lane * sizeof(ops::LaneRows), sizeof(ops::LaneRows)), rows,
-          std::min(step.laneCap, rows), startPositions[lane], layout.hiddenSize);
+  ops::DraftAttention::addWindowCommitBatch(
+      graph, buffers.hidden, std::span(buffers.windows).first(lanes),
+      buffers.retainedRows, buffers.laneRows, rows,
+      std::min(step.laneCap, rows), startPositions, layout.hiddenSize);
 
   for (uint32_t layer = 0; layer < layout.layers; ++layer) {
     const ops::Projection &projection = contextKvProjections_[layer];

@@ -115,6 +115,18 @@ public:
       metal::MetalBuffer ropeSin, metal::MetalBuffer keys,
       metal::MetalBuffer values, uint32_t tokens, uint32_t startPosition,
       DraftAttentionShape shape);
+  struct ContextPrefillSpan final {
+    uint32_t compactRow = 0;
+    uint32_t rows = 0;
+    uint32_t startPosition = 0;
+    metal::MetalBuffer keys;
+    metal::MetalBuffer values;
+  };
+  static void addContextPrefillBatch(
+      metal::CommandGraph &graph, metal::MetalBuffer contextKv,
+      metal::MetalBuffer keyNorm, metal::MetalBuffer ropeCos,
+      metal::MetalBuffer ropeSin, uint32_t totalRows,
+      std::span<const ContextPrefillSpan> spans, DraftAttentionShape shape);
   // Each lane's retained rows of a decode step (a GPU mask of its rows, which
   // acceptance writes) among its rows of the step (laneRows, SplashLaneRows,
   // which the step's proposer writes): the path's context rows among the
@@ -141,6 +153,17 @@ public:
                              metal::MetalBuffer context,
                              metal::MetalBuffer window, uint32_t rows,
                              uint32_t startPosition, uint32_t width);
+  struct WindowStoreSpan final {
+    uint32_t compactRow = 0;
+    uint32_t rows = 0;
+    uint32_t startPosition = 0;
+    metal::MetalBuffer window;
+  };
+  static void addWindowStoreBatch(metal::CommandGraph &graph,
+                                  metal::MetalBuffer context,
+                                  uint32_t totalRows,
+                                  std::span<const WindowStoreSpan> spans,
+                                  uint32_t width);
   // Stores the first `rows` (at most a verify block's) of the context rows a
   // lane retained of its rows of a decode step of `contextRows` context rows
   // (`retained`, its acceptance's mask of them, metal/abi/VerifyTree.h, among
@@ -153,6 +176,15 @@ public:
                               metal::MetalBuffer laneRows,
                               uint32_t contextRows, uint32_t rows,
                               uint32_t startPosition, uint32_t width);
+  // Batched version of addWindowCommit across all lanes in 1 dispatch.
+  static void addWindowCommitBatch(metal::CommandGraph &graph,
+                                   metal::MetalBuffer context,
+                                   std::span<const metal::MetalBuffer> windows,
+                                   metal::MetalBuffer retainedRows,
+                                   metal::MetalBuffer laneRows,
+                                   uint32_t contextRows, uint32_t rows,
+                                   std::span<const uint32_t> startPositions,
+                                   uint32_t width);
   // Loads the rows of positions startPosition on back into `rows` rows.
   static void addWindowLoad(metal::CommandGraph &graph,
                             metal::MetalBuffer window,

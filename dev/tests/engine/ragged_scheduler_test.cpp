@@ -1560,10 +1560,10 @@ void testARestoringStartHoldsBackWhatItWouldLead() {
   };
   for (const auto &[restoring, prompt, priority, expected] :
        {std::tuple{640u, 1500u, RequestPriority::Normal, true},
-        {3000u, 3100u, RequestPriority::Normal, true},
-        {3000u, 5200u, RequestPriority::Normal, false},
+        {3000u, kChunk + 1052u, RequestPriority::Normal, true},
+        {3000u, kChunk + 3152u, RequestPriority::Normal, false},
         {162u, 226u, RequestPriority::Foreground, true},
-        {162u, 3100u, RequestPriority::Foreground, false}}) {
+        {162u, kChunk + 1052u, RequestPriority::Foreground, false}}) {
     DenseSim sim;
     require(starts(sim, 64, restoring, prompt, priority) == expected,
             "a prompt of " + std::to_string(prompt) + " rows " + (expected ? "did not start" : "started") +
@@ -1614,7 +1614,7 @@ void testAWaitingPromptIsOverdueAfterKOvertakes() {
   for (const uint32_t lanes : {2U, model::ExecutionLimits::defaultLanes, model::ExecutionLimits::maximumBatchWidth}) {
     const uint32_t overtakes = lanes - 1;
     DenseSim sim(0.0, lanes);
-    sim.scheduler.submit(request(1, 14 * kChunk + 1900));
+    sim.scheduler.submit(request(1, 14 * kChunk + (kChunk - 148)));
     const std::array waiting{PrefillAdmission{1, 0}};
     for (uint64_t id = 10; id < 10 + overtakes; ++id) {
       sim.lane(id, 0, 300);
@@ -1642,12 +1642,13 @@ void testAWaitingPromptIsOverdueAfterKOvertakes() {
 // end.
 void testEqualPromptsFinishInArrivalOrder() {
   DenseSim sim;
+  const uint32_t promptRows = 2 * kChunk + 904;
   for (uint64_t id = 1; id <= 3; ++id)
-    sim.lane(id, 0, 5000);
+    sim.lane(id, 0, promptRows);
   for (uint32_t command = 0; command < 3; ++command) {
     const BatchPlan plan = sim.plan();
     require(plan.items[0].requestId == 1 &&
-                plan.items[0].tokenCount == std::min(kChunk, 5000 - command * kChunk),
+                plan.items[0].tokenCount == std::min(kChunk, promptRows - command * kChunk),
             "equal prompts were not served oldest first");
     sim.run(plan);
   }
@@ -1690,11 +1691,11 @@ void testHigherTierCommandsDoNotAgeALowerTier() {
 void testASameTierArrivalLeavesTheRowsACommandStarted() {
   for (const double elapsed : {1000.0, 3000.0}) {
     {
-      Sim sim(test::kM6FlashNextQ2, limits(8192, 48));
-      sim.lane(1, 0, 9500);
+      Sim sim(test::kM6FlashNextQ2, limits(4 * kChunk, 48));
+      sim.lane(1, 0, 4 * kChunk + 1308);
       const BatchPlan command = sim.plan();
-      require(command.width() == 1 && command.items[0].tokenCount == 6144 && command.passes > 2,
-              "the long prompt did not lead a command of 6144 rows in passes");
+      require(command.width() == 1 && command.items[0].tokenCount == 3 * kChunk && command.passes > 2,
+              "the long prompt did not lead a command of 3 chunks in passes");
       double ran = sim.run(command);
       while (sim.passes && ran < elapsed)
         ran += sim.run(sim.passes->plan);

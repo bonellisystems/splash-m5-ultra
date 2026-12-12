@@ -39,7 +39,7 @@ DEFAULT_QUEUE_SIZE = 32
 # says otherwise (ExecutionLimits::defaultLanes), and the most it can
 # (SPLASH_MAXIMUM_BATCH_WIDTH).
 DEFAULT_CONCURRENT_REQUESTS = 4
-MAX_CONCURRENT_REQUESTS = 32
+MAX_CONCURRENT_REQUESTS = 384
 # The port both commands serve on unless --port names another, or for the
 # launcher SPLASH_PORT does.
 DEFAULT_PORT = 8000
@@ -1035,6 +1035,16 @@ SERVE_OPTIONS = (
             "decode (default: 0.5; 0 alternates one command each)",
         ),
         engine=EngineArgument("--decode-share"),
+    ),
+    ServeOption(
+        "--prefill-first",
+        "requests",
+        dict(
+            action="store_true",
+            default=False,
+            help="drain ready prefill waves before interleaving decode steps (when decode debt is 0)",
+        ),
+        engine=EngineArgument("--prefill-first", text=_spelled("on")),
     ),
     ServeOption(
         "--disable-ane",

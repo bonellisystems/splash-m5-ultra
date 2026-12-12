@@ -313,6 +313,82 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
   }
 }
 
+void GDN::addPrefillBatch(metal::CommandGraph &graph, GdnPrefillBatchBuffers buffers, GdnShape shape,
+                          uint32_t sequences, uint32_t totalTokens, uint32_t maxSeqTokens, GdnStateFormat state,
+                          GdnHeadOrder order, bool codes) {
+  const CompiledGdn &kernel = compiledGdn(shape);
+  if (!sequences || sequences > SPLASH_MAXIMUM_BATCH_WIDTH || !totalTokens || !maxSeqTokens ||
+      buffers.convolutionIn.size() != sequences || buffers.convolutionOut.size() != sequences ||
+      buffers.recurrentIn.size() != sequences || buffers.recurrentOut.size() != sequences)
+    throw std::invalid_argument("invalid batched GDN prefill geometry");
+  const uint64_t keyWidth = uint64_t{shape.keyHeads} * shape.headDimension;
+  const uint64_t keyRows = uint64_t{totalTokens} * keyWidth * 2;
+  const uint64_t valueRows = uint64_t{totalTokens} * valueWidth(shape) * 2;
+  const uint64_t gateRows = uint64_t{totalTokens} * shape.valueHeads;
+  requireBytes(buffers.packed, packedBytes(shape, totalTokens), "GDN packed input");
+  requireMixerWeights(shape, buffers.convolutionWeights, buffers.decayWeights, buffers.timeBias);
+  requireBytes(buffers.queries, keyRows, "GDN queries");
+  requireBytes(buffers.keys, keyRows, "GDN keys");
+  requireBytes(buffers.values, valueRows, "GDN values");
+  requireBytes(buffers.decay, gateRows * sizeof(float), "GDN decay");
+  requireBytes(buffers.beta, gateRows * 2, "GDN beta");
+  requireBytes(buffers.recurrentRows, valueRows, "GDN recurrent row");
+  requireBytes(buffers.hidden, valueRows, "GDN hidden");
+  requireBytes(buffers.laneRows, uint64_t{sequences} * sizeof(SplashLaneRows), "GDN prefill lane rows");
+  const uint64_t codeBytes = state_codec_layer_bytes(shape.valueHeads * shape.headDimension, shape.headDimension);
+  const uint64_t capRecBytes = codes ? codeBytes : recurrentBytes(shape, state);
+  std::vector<metal::MetalBuffer> convCap(sequences), recCap(sequences), endCodes(sequences);
+  GDNPrefillBatchParams batchParams{};
+  batchParams.sequences = sequences;
+  batchParams.max_tokens = maxSeqTokens;
+  batchParams.flags = codes ? GDN_BATCH_CAP_CODES : 0u;
+  for (uint32_t s = 0; s < sequences; ++s) {
+    requireBytes(buffers.convolutionIn[s], carriedBytes(shape), "GDN convolution input state");
+    requireBytes(buffers.convolutionOut[s], carriedBytes(shape), "GDN convolution output state");
+    requireBytes(buffers.recurrentIn[s], recurrentBytes(shape, state), "GDN recurrent input state");
+    requireBytes(buffers.recurrentOut[s], recurrentBytes(shape, state), "GDN recurrent output state");
+    const uint32_t spec = s < buffers.captureSpecs.size() ? buffers.captureSpecs[s] : 0u;
+    batchParams.capture_row[s] = spec;
+    if ((spec & GDN_BATCH_HAS_CONV_CAP) != 0) {
+      requireBytes(buffers.convolutionCapture[s], carriedBytes(shape), "GDN convolution capture state");
+      convCap[s] = buffers.convolutionCapture[s];
+    } else {
+      convCap[s] = buffers.convolutionOut[s];
+    }
+    if ((spec & GDN_BATCH_CAPTURE_ROW_MASK) != 0) {
+      requireBytes(buffers.recurrentCapture[s], capRecBytes, "GDN recurrent capture state");
+      recCap[s] = buffers.recurrentCapture[s];
+    } else {
+      recCap[s] = buffers.recurrentOut[s];
+    }
+    if ((spec & GDN_BATCH_HAS_END_CODES) != 0) {
+      requireBytes(buffers.endCodes[s], codeBytes, "GDN end codes");
+      endCodes[s] = buffers.endCodes[s];
+    } else {
+      endCodes[s] = buffers.recurrentOut[s];
+    }
+  }
+  const std::string prepare = std::string("prefill_gdn_prepare_batch") + std::string(kernel.suffix);
+  const std::string scan =
+      stateKernel(std::string("prefill_gdn_scan_batch") + std::string(kernel.scanSuffix), state);
+  const std::string gate = normKernel(std::string("prefill_gdn_gate") + std::string(kernel.suffix),
+                                      buffers.mixerNorm, shape.headDimension);
+  const uint32_t flags = headFlags(shape, order);
+  graph.add(prepare,
+            {buffers.packed, buffers.convolutionWeights, buffers.queries, buffers.keys, buffers.values,
+             buffers.decayWeights, buffers.timeBias, buffers.decay, buffers.beta, buffers.laneRows},
+            batchParams, {uint64_t{maxSeqTokens} * shape.keyHeads, sequences, 1}, {shape.headDimension, 1, 1});
+  graph.addresses(laneTable(buffers.convolutionIn, buffers.convolutionOut, convCap), true);
+  graph.add(scan,
+            {buffers.queries, buffers.keys, buffers.values, buffers.decay, buffers.beta, buffers.recurrentRows,
+             buffers.laneRows},
+            batchParams, {uint64_t{shape.valueHeads} * shape.headDimension / SPLASH_GDN_SCAN_STATE_ROWS, sequences, 1},
+            {SPLASH_GDN_SCAN_THREADS, 1, 1});
+  graph.addresses(laneTable(buffers.recurrentIn, buffers.recurrentOut, recCap, endCodes), true);
+  graph.add(gate, {buffers.recurrentRows, buffers.packed, buffers.mixerNorm.buffer, buffers.hidden},
+            GDNGatePrefillParams{flags}, {uint64_t{totalTokens} * shape.valueHeads, 1, 1}, {128, 1, 1});
+}
+
 PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffers,
                              GdnShape shape, uint32_t layer,
                              GdnStateStrides state, GdnHeadOrder order, LinearInput input) {

@@ -706,7 +706,7 @@ int main(int argc, char **argv) {
       uint32_t promptTokens = 512;
       uint32_t cycles = 4;
       // The widest width profiled, B1 through it.
-      uint32_t widths = 4;
+      uint32_t widths = 4, minWidth = 1;
       kv::Format format = kv::Format::Int8;
       ops::GdnStateFormat stateFormat = ops::GdnStateFormat::Float32;
       std::vector<ops::ImageGrid> grids;
@@ -757,6 +757,9 @@ int main(int argc, char **argv) {
           widths = parseCount(argv[index + 1], "--widths");
           if (widths > model::ExecutionLimits::maximumBatchWidth)
             throw std::invalid_argument("--widths takes 1 to the most lanes of a step");
+          textOptions = true;
+        } else if (option == "--min-width") {
+          minWidth = parseCount(argv[index + 1], "--min-width");
           textOptions = true;
         }
         else if (option == "--kv-format") {
@@ -1190,11 +1193,13 @@ int main(int argc, char **argv) {
                     (u.readBytes - b.readBytes) * perCycle / (1 << 20), mean(u.work), u.work.p50Milliseconds,
                     u.work.p95Milliseconds, mean(u.pickup), mean(u.resume));
       };
-      profileExperts("B1", std::span<Lane>(&lanes[0], 1));
+      if (1 >= minWidth)
+        profileExperts("B1", std::span<Lane>(&lanes[0], 1));
       // Add one lane at a time so M16 and M24 paths are measured too.
       for (uint32_t index = 1; index < widths; ++index) {
         prefill(executor, lanes[index], promptOf(index), answer);
-        profileExperts("B" + std::to_string(index + 1), std::span<Lane>(lanes.data(), index + 1));
+        if (index + 1 >= minWidth)
+          profileExperts("B" + std::to_string(index + 1), std::span<Lane>(lanes.data(), index + 1));
       }
 
       // A streamed table's stages and reads over the whole run (--ple-memory),

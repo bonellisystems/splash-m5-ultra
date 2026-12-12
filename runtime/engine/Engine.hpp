@@ -60,6 +60,7 @@ struct EngineConfig final {
   // its solo rate through a long prefill, which meanwhile takes 1.5x as long;
   // zero alternates one command of each kind.
   double decodeShare = 0.5;
+  bool prefillFirst = false;
   // G: the longest a prefill unit (a command, or one pass of it) may take
   // while requests of equal or higher priority decode; a unit takes longer
   // only where one layer of a group, or a cut at its floor rows, does

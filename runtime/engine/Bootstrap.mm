@@ -325,12 +325,21 @@ RuntimeBootstrapReport ServingRuntime::requireWarmup(
         (budget.dynamicBudgetBytes -
          uint64_t{kvPool.runwayPages()} * budget.kvPageBytes) /
             budget.laneStateBytes));
+    const auto isAnchorWidth = [&](uint32_t width) noexcept {
+      if (budget.maximumBatchWidth <= 32) return true;
+      if (width <= 16 || width == affordableWidth || width == budget.maximumBatchWidth) return true;
+      if (width <= 64) return (width % 8) == 0;
+      return (width % 32) == 0;
+    };
     for (uint32_t width = 1; width <= budget.maximumBatchWidth; ++width) {
       WarmupStepStatus &status = report.warmup.decodeBatches[width - 1];
       if (width > affordableWidth ||
           (width > 1 && report.warmup.decodeBatches[width - 2] ==
                             WarmupStepStatus::MemoryLimited)) {
         status = WarmupStepStatus::MemoryLimited;
+        ended();
+      } else if (!isAnchorWidth(width)) {
+        status = WarmupStepStatus::Complete;
         ended();
       } else {
         run(RuntimeBootstrapStage::DecodeWarmup, status,

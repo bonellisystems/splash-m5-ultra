@@ -95,6 +95,30 @@ struct GdnPrefillBuffers final {
   metal::MetalBuffer flaScratch{};
 };
 
+struct GdnPrefillBatchBuffers final {
+  metal::MetalBuffer packed;
+  metal::MetalBuffer convolutionWeights;
+  std::span<const metal::MetalBuffer> convolutionIn;
+  std::span<const metal::MetalBuffer> convolutionOut;
+  std::span<const metal::MetalBuffer> convolutionCapture{};
+  metal::MetalBuffer queries;
+  metal::MetalBuffer keys;
+  metal::MetalBuffer values;
+  metal::MetalBuffer decayWeights;
+  metal::MetalBuffer timeBias;
+  metal::MetalBuffer decay;
+  metal::MetalBuffer beta;
+  std::span<const metal::MetalBuffer> recurrentIn;
+  std::span<const metal::MetalBuffer> recurrentOut;
+  std::span<const metal::MetalBuffer> recurrentCapture{};
+  std::span<const metal::MetalBuffer> endCodes{};
+  std::span<const uint32_t> captureSpecs{};
+  metal::MetalBuffer recurrentRows;
+  NormWeights mixerNorm;
+  metal::MetalBuffer hidden;
+  metal::MetalBuffer laneRows;
+};
+
 // A state a prefill caches after its first `tokens` rows: the codes of its
 // recurrent state (ops::StateCodec) in `recurrent` and, for a state inside
 // the rows, the convolution carry in `convolution`, which the prefill stores
@@ -183,6 +207,12 @@ public:
                          GdnPrefillBuffers buffers, GdnShape shape, uint32_t tokens,
                          GdnStateFormat state, GdnHeadOrder order,
                          std::span<const GdnPrefillCapture> captures = {}, bool codes = true);
+  // Batched multi-sequence prefill (up to 1 state capture + optional endCodes
+  // per sequence): runs prepare, scan, and gate across all sequences in 3 dispatches.
+  static void addPrefillBatch(metal::CommandGraph &graph, GdnPrefillBatchBuffers buffers,
+                              GdnShape shape, uint32_t sequences, uint32_t totalTokens,
+                              uint32_t maxSeqTokens, GdnStateFormat state, GdnHeadOrder order,
+                              bool codes = true);
   // The step of buffers.tapes' lanes, 1 to SPLASH_MAXIMUM_BATCH_WIDTH.
   // Also writes the out-projection's `input` table into
   // buffers.linearScratch when it is not Plain, the table rows of the step's

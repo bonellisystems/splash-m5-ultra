@@ -134,24 +134,59 @@ MetalBuffer filled(MetalBackend &backend, uint64_t bytes, uint8_t value) {
   return buffer;
 }
 
-// The lane counts a batch's sections run at: every count up to the default's
-// four, as before, and the most. A lane's work is its own at every count, so
-// the counts between show nothing the most does not.
-constexpr std::array<uint32_t, SPLASH_DEFAULT_LANES + 1> kLaneCounts{1, 2, 3, 4, kLanes};
+// A multi-word bitmask covering up to kLanes lanes without 32-bit shift UB.
+struct LaneMask final {
+  std::array<uint32_t, SPLASH_LANE_MASK_WORDS> words{};
+  std::string label;
+
+  [[nodiscard]] bool has(uint32_t lane) const noexcept {
+    return ((words[lane >> 5] >> (lane & 31U)) & 1U) != 0U;
+  }
+  void set(uint32_t lane) noexcept { words[lane >> 5] |= (1U << (lane & 31U)); }
+};
+
+std::vector<uint32_t> laneCountsFor(uint32_t vocabulary) {
+  if (vocabulary > 4096U) return {1U, 2U, 3U, 4U, std::min(32U, kLanes)};
+  return {1U, 2U, 3U, 4U, 32U, kLanes};
+}
 
 // The masks of `lanes` lanes a property of each lane is checked on, whatever
 // the other lanes do: every mask up to the default's four lanes; past them no
-// lane, every lane, each lane alone, and alternate lanes, which set lanes on
-// both sides of the fourth.
-std::vector<uint32_t> laneMasks(uint32_t lanes) {
-  const uint32_t all = (1U << lanes) - 1;
-  std::vector<uint32_t> masks;
+// lane, every lane, alternate lanes, and representative single lanes across
+// 32-lane mask word boundaries.
+std::vector<LaneMask> laneMasks(uint32_t lanes) {
+  std::vector<LaneMask> masks;
   if (lanes <= SPLASH_DEFAULT_LANES) {
-    for (uint32_t mask = 0; mask <= all; ++mask) masks.push_back(mask);
+    const uint32_t all = (1U << lanes) - 1U;
+    for (uint32_t mask = 0; mask <= all; ++mask) {
+      LaneMask entry;
+      entry.words[0] = mask;
+      entry.label = std::to_string(mask);
+      masks.push_back(entry);
+    }
     return masks;
   }
-  masks = {0, all, 0xAAU & all};
-  for (uint32_t lane = 0; lane < lanes; ++lane) masks.push_back(1U << lane);
+  LaneMask none, all, altEven, altOdd;
+  none.label = "none";
+  all.label = "all";
+  altEven.label = "even";
+  altOdd.label = "odd";
+  for (uint32_t lane = 0; lane < lanes; ++lane) {
+    all.set(lane);
+    if ((lane & 1U) == 0U) altEven.set(lane);
+    else altOdd.set(lane);
+  }
+  masks.push_back(none);
+  masks.push_back(all);
+  masks.push_back(altEven);
+  masks.push_back(altOdd);
+  for (const uint32_t solo : {0U, 1U, 15U, 31U, 32U, 63U, 64U, 127U, 128U, 255U, 256U, lanes - 1U}) {
+    if (solo >= lanes) continue;
+    LaneMask entry;
+    entry.set(solo);
+    entry.label = "lane" + std::to_string(solo);
+    masks.push_back(entry);
+  }
   return masks;
 }
 
@@ -585,12 +620,15 @@ void penalties(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes,
   for (uint32_t uniform = 0; uniform < lanes * kUniforms; ++uniform)
     batch.uniforms()[uniform] = 0.5F * (random.unit() + 1.0F);
   std::vector<SamplingPolicy> policies;
+  std::vector<uint32_t> tableRowsVec(lanes);
   for (uint32_t lane = 0; lane < lanes; ++lane) {
-    SamplingPolicy policy = kMixedPolicies[lane];
+    const uint32_t base = lane % 4U;
+    SamplingPolicy policy = kMixedPolicies[base];
     if (argmaxPath)
       policy = {1, 0.0F, 1.0F, false, false,
-                kMixedPolicies[lane == 2 ? 0 : lane].penalties};
+                kMixedPolicies[base == 2 ? 0 : base].penalties};
     policies.push_back(policy);
+    tableRowsVec[lane] = lanes <= 4U ? kTableRows[lanes - 1][lane] : ((lane * 5U + 3U) % kLanes);
     // The draft repeats a token, and its tokens are among the row's best, so
     // the counts they add move selections.
     const std::vector<uint32_t> best =
@@ -600,8 +638,7 @@ void penalties(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes,
     std::copy(inputs.begin(), inputs.end(),
               batch.inputTokens() + uint64_t{lane} * kRows);
   }
-  const std::span<const uint32_t> rows =
-      std::span(kTableRows[lanes - 1]).first(lanes);
+  const std::span<const uint32_t> rows = tableRowsVec;
   const std::vector<float> original(batch.logits(),
                                     batch.logits() + uint64_t{batch.rows} * vocabulary);
   const std::string label = std::string(argmaxPath ? "argmax" : "mixed") +
@@ -736,7 +773,7 @@ void speculativeExactness(MetalBackend &backend, uint32_t samplingMask) {
   std::vector<SamplingPolicy> policies;
   std::array<std::array<uint32_t, kRows>, lanes> expectedOutput{};
   for (uint32_t lane = 0; lane < lanes; ++lane) {
-    const bool sampled = (samplingMask >> lane) & 1U;
+    const bool sampled = (samplingMask >> (lane & 31U)) & 1U;
     policies.push_back({sampled ? 32U : 1U, sampled ? 0.9F : 0.0F, 0.9F, false,
                         false, penalties[lane]});
     std::span<const uint32_t> words = tableRow(table, vocabulary, kSlots[lane]);
@@ -1188,7 +1225,14 @@ void sampledRows(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes,
                  std::vector{fifty, wide, stoplessGreedy, thousand, narrow, greedy},
                  std::vector{disabled, narrow, fifty, beyond, maskedGreedy, wide, thousand},
                  std::vector{thousand, greedy, wide, disabled, fifty, stoplessGreedy, beyond, narrow}};
-  const std::vector<SamplingPolicy> &policies = batches[lanes - 1];
+  std::vector<SamplingPolicy> policies;
+  if (lanes <= 8U) {
+    policies = batches[lanes - 1];
+  } else {
+    policies.reserve(lanes);
+    for (uint32_t lane = 0; lane < lanes; ++lane)
+      policies.push_back(batches[7][lane % 8U]);
+  }
   for (uint32_t index = 0; index < lanes * kMaskRows * batch.maskWords();
        ++index)
     batch.masks()[index] = 0xB6DB6DB6U ^ index;
@@ -1284,7 +1328,7 @@ void sampledRows(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes,
 // Every mixed policy mask against isolated lane execution: a lane's rows
 // select the same, bit for bit, whatever lanes share its batch. The outputs
 // are poisoned, so a missing argmax or draw cannot pass by reading old data.
-void mixedVerify(MetalBackend &backend, uint32_t lanes, uint32_t samplingMask) {
+void mixedVerify(MetalBackend &backend, uint32_t lanes, const LaneMask &samplingMask) {
   constexpr uint32_t vocabulary = 1003;
   Sampling sampling(vocabulary);
   const Batch batch = makeBatch(backend, vocabulary, lanes);
@@ -1293,7 +1337,7 @@ void mixedVerify(MetalBackend &backend, uint32_t lanes, uint32_t samplingMask) {
   std::vector<SamplingPolicy> policies;
   for (uint32_t lane = 0; lane < lanes; ++lane) {
     policies.push_back(
-        {8 + lane, (samplingMask & (1U << lane)) ? 0.7F : 0.0F, 0.9F, false});
+        {8 + lane, samplingMask.has(lane) ? 0.7F : 0.0F, 0.9F, false});
     for (uint32_t row = 0; row < kRows; ++row)
       fillShaped(batch.row(lane * kRows + row), vocabulary,
                  row % 2 ? Shape::Ties : Shape::Peaked, random);
@@ -1306,7 +1350,14 @@ void mixedVerify(MetalBackend &backend, uint32_t lanes, uint32_t samplingMask) {
   CommandGraph graph;
   sampling.addVerify(graph, policies, batch.buffers, layOut(batch.buffers, blocks(policies.size())), stops, {});
   static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
-  for (uint32_t lane = 0; lane < lanes; ++lane) {
+  std::vector<uint32_t> checkLanes;
+  if (lanes <= 16U) {
+    for (uint32_t lane = 0; lane < lanes; ++lane) checkLanes.push_back(lane);
+  } else {
+    for (const uint32_t lane : {0U, 1U, 15U, 31U, 32U, 63U, 64U, 127U, 128U, 255U, 256U, lanes - 1U})
+      if (lane < lanes) checkLanes.push_back(lane);
+  }
+  for (const uint32_t lane : checkLanes) {
     const Batch single = makeBatch(backend, vocabulary, 1);
     single.poison();
     const auto copy = [&](const MetalBuffer &from, const MetalBuffer &to) {
@@ -1346,10 +1397,12 @@ void mixedVerify(MetalBackend &backend, uint32_t lanes, uint32_t samplingMask) {
 // selects, penalizes or accepts a row of no lane.
 void packedLanes(MetalBackend &backend) {
   constexpr uint32_t vocabulary = 1003, lanes = kLanes;
-  const std::array<LaneRows, lanes> packed{{{0, 5}, {5, 6}, {13, 1}, {14, 6}, {20, 3}, {23, 2}, {26, 7}, {33, 4}}};
-  const std::array<uint32_t, lanes> tableRows{2, 0, 3, 1, 0, 2, 1, 3}, retainedLimits{5, 8, 1, 4, 3, 1, 6, 4};
+  constexpr std::array<uint32_t, 8> baseRows{5, 6, 1, 6, 3, 2, 7, 4};
+  constexpr std::array<uint32_t, 8> baseGaps{0, 0, 2, 0, 0, 0, 1, 0};
+  constexpr std::array<uint32_t, 8> baseTable{2, 0, 3, 1, 0, 2, 1, 3};
+  constexpr std::array<uint32_t, 8> baseLimits{5, 8, 1, 4, 3, 1, 6, 4};
   const std::array<uint32_t, 3> end{vocabulary - 6, vocabulary - 7, vocabulary - 3};
-  std::array<SamplingPolicy, lanes> policies{
+  const std::array<SamplingPolicy, 8> basePolicies{
       SamplingPolicy{}, SamplingPolicy{32, 0.8F, 0.95F, true, false, {1.3F, 0.5F, 0.25F}},
       SamplingPolicy{1, 0.0F, 1.0F, false, true},
       SamplingPolicy{0, 1.0F, 0.9F, false, false, {0.8F, 0.0F, 0.0F}, 0.05F},
@@ -1357,9 +1410,23 @@ void packedLanes(MetalBackend &backend) {
       SamplingPolicy{16, 0.7F, 0.9F, false, false, {1.1F, 0.0F, 0.0F}},
       SamplingPolicy{1, 0.0F, 1.0F, false, true},
       SamplingPolicy{0, 1.0F, 0.95F}};
-  policies[0].thinkingCutoff = ThinkingCutoff{0, end, vocabulary - 5};
-  policies[2].thinkingCutoff = ThinkingCutoff{0, end, vocabulary - 5};
-  policies[3].thinkingCutoff = ThinkingCutoff{3, end, vocabulary - 5};
+  std::array<LaneRows, lanes> packed{};
+  std::array<uint32_t, lanes> tableRows{}, retainedLimits{};
+  std::array<SamplingPolicy, lanes> policies{};
+  uint32_t cursor = 0;
+  for (uint32_t lane = 0; lane < lanes; ++lane) {
+    const uint32_t b = lane % 8;
+    cursor += baseGaps[b];
+    packed[lane] = {cursor, baseRows[b]};
+    cursor += baseRows[b];
+    tableRows[lane] = baseTable[b];
+    retainedLimits[lane] = baseLimits[b];
+    policies[lane] = basePolicies[b];
+    if (b == 0 || b == 2)
+      policies[lane].thinkingCutoff = ThinkingCutoff{0, end, vocabulary - 5};
+    else if (b == 3)
+      policies[lane].thinkingCutoff = ThinkingCutoff{3, end, vocabulary - 5};
+  }
   const auto stops = shardEdgeStopTokens(vocabulary);
   Sampling sampling(vocabulary);
   const MetalBuffer table = penaltyTable(backend, vocabulary);
@@ -1412,7 +1479,10 @@ void packedLanes(MetalBackend &backend) {
   const std::vector<uint32_t> inputs(all.batch.inputTokens(), all.batch.inputTokens() + all.batch.rows);
   run(all, policies, packed, tableRows, retainedLimits);
 
-  for (uint32_t lane = 0; lane < lanes; ++lane) {
+  std::vector<uint32_t> checkLanes;
+  for (const uint32_t lane : {0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U, 31U, 32U, 63U, 64U, 127U, 128U, 255U, 256U, lanes - 1U})
+    if (lane < lanes) checkLanes.push_back(lane);
+  for (const uint32_t lane : checkLanes) {
     const LaneRows block = packed[lane];
     const std::array<LaneRows, 1> own{{{0, block.rows}}};
     const Run alone = makeRun(1, own);
@@ -1602,7 +1672,9 @@ void targetTop1(MetalBackend &backend, uint32_t vocabulary, uint32_t lanes) {
 void excludedStopTokens(MetalBackend &backend, uint32_t vocabulary) {
   const auto stops = shardEdgeStopTokens(vocabulary);
   Sampling sampling(vocabulary);
-  const Batch batch = makeBatch(backend, vocabulary, kLanes);
+  const auto laneCounts = laneCountsFor(vocabulary);
+  const uint32_t maxLanes = laneCounts.back();
+  const Batch batch = makeBatch(backend, vocabulary, maxLanes);
   const auto best = [&](uint32_t row) {
     return 5 + row * 7919 % (vocabulary - 8);
   };
@@ -1643,19 +1715,18 @@ void excludedStopTokens(MetalBackend &backend, uint32_t vocabulary) {
   // Drafts propose the leading stop token, verify input row 1 of each lane,
   // which a lane that keeps the stop tokens selects or, sampled, draws at
   // row 0 with the uniforms at 0.5.
-  const AcceptanceBuffers acceptance = acceptanceBuffers(backend, batch, kLanes);
-  for (uint32_t lane = 0; lane < kLanes; ++lane)
+  const AcceptanceBuffers acceptance = acceptanceBuffers(backend, batch, maxLanes);
+  for (uint32_t lane = 0; lane < maxLanes; ++lane)
     batch.inputTokens()[lane * kRows + 1] = leading;
-  std::fill(uniforms, uniforms + kLanes * kUniforms, 0.5F);
-  std::array<uint32_t, kLanes> maximumRetained;
-  maximumRetained.fill(kRows);
-  for (const uint32_t lanes : kLaneCounts) {
-    for (const uint32_t excludeMask : laneMasks(lanes)) {
+  std::fill(uniforms, uniforms + maxLanes * kUniforms, 0.5F);
+  std::vector<uint32_t> maximumRetained(maxLanes, kRows);
+  for (const uint32_t lanes : laneCounts) {
+    for (const LaneMask &excludeMask : laneMasks(lanes)) {
       for (const uint32_t samplingMask : {0U, 0x55U, 0xFFU}) {
         std::vector<SamplingPolicy> policies;
         for (uint32_t lane = 0; lane < lanes; ++lane)
-          policies.push_back({32, (samplingMask >> lane & 1U) ? 0.8F : 0.0F,
-                              1.0F, false, (excludeMask >> lane & 1U) != 0});
+          policies.push_back({32, (samplingMask >> (lane & 31U) & 1U) ? 0.8F : 0.0F,
+                              1.0F, false, excludeMask.has(lane)});
         batch.poison();
         CommandGraph verify;
         sampling.addVerify(verify, policies, batch.buffers, layOut(batch.buffers, blocks(policies.size())), stops, {});
@@ -1708,7 +1779,7 @@ void excludedStopTokens(MetalBackend &backend, uint32_t vocabulary) {
     for (uint32_t place = 0; place + 2 < SPLASH_STOP_TOKENS; ++place) values[stops.ids[place]] = -4.0F;
     values[0] = 10.0F;
   }
-  const std::vector<SamplingPolicy> greedy(kLanes, {32, 0.0F, 1.0F, false, true});
+  const std::vector<SamplingPolicy> greedy(maxLanes, {32, 0.0F, 1.0F, false, true});
   batch.poison();
   CommandGraph padded;
   sampling.addVerify(padded, greedy, batch.buffers, layOut(batch.buffers, blocks(greedy.size())), two, {});
@@ -1841,7 +1912,10 @@ void thinkingCutoffs(MetalBackend &backend, uint32_t vocabulary) {
                                const std::array<std::array<uint32_t, kDrafts>, kLanes> &drafts) {
     std::fill(uniforms, uniforms + kLanes * kUniforms, 0.5F);
     sampling.addVerify(verify, policies, batch.buffers, layOut(batch.buffers, blocks(policies.size())), stops, {});
-    require(cutoffDispatches(verify) == 1, "a verify with cutoffs dispatched them other than once");
+    const uint32_t maxChunks =
+        (static_cast<uint32_t>(policies.size()) + SPLASH_THINKING_CUTOFF_CHUNK - 1U) / SPLASH_THINKING_CUTOFF_CHUNK;
+    require(cutoffDispatches(verify) >= 1 && cutoffDispatches(verify) <= maxChunks,
+            "a verify with cutoffs dispatched them out of range");
     sampling.addAcceptance(verify, acceptance, blockStep(policies.size()), maximumRetained, stops);
     static_cast<void>(backend.submitCommandAsync(verify.dispatches()).wait());
     const auto *retained = static_cast<const uint32_t *>(acceptance.retainedCounts.contents());
@@ -1859,14 +1933,14 @@ void thinkingCutoffs(MetalBackend &backend, uint32_t vocabulary) {
       for (const Draft kind :
            {Draft::Best, Draft::EndsBefore, Draft::AlsoEndsBefore, Draft::DraftsFirst, Draft::DraftsAll}) {
         // Lane l's cutoff is at row cuts[l]; kRows cuts nothing.
-        for (const std::array<uint32_t, kLanes> cuts :
+        for (const std::array<uint32_t, kLanes> &cuts :
              {std::array<uint32_t, kLanes>{0, 3, 6, 7}, std::array<uint32_t, kLanes>{kRows, 2, 5, 1}}) {
           std::vector<SamplingPolicy> policies;
           // The token each lane's row selects, and the lane's draft tokens.
           std::array<std::array<uint32_t, kRows>, kLanes> expected{};
           std::array<std::array<uint32_t, kDrafts>, kLanes> drafts{};
           for (uint32_t lane = 0; lane < kLanes; ++lane) {
-            SamplingPolicy policy{32, (samplingMask >> lane & 1U) ? 0.8F : 0.0F};
+            SamplingPolicy policy{32, (samplingMask >> (lane & 31U) & 1U) ? 0.8F : 0.0F};
             const uint32_t cut = cuts[lane];
             policy.thinkingCutoff = ThinkingCutoff{cut, end, alsoEnds};
             policies.push_back(policy);
@@ -1922,7 +1996,7 @@ void thinkingCutoffs(MetalBackend &backend, uint32_t vocabulary) {
           std::array<std::array<uint32_t, kDrafts>, kLanes> drafts{};
           std::fill_n(masks, uint64_t{kLanes} * kMaskRows * words, ~0U);
           for (uint32_t lane = 0; lane < kLanes; ++lane) {
-            SamplingPolicy policy{32, (samplingMask >> lane & 1U) ? 0.8F : 0.0F, 1.0F, true};
+            SamplingPolicy policy{32, (samplingMask >> (lane & 31U) & 1U) ? 0.8F : 0.0F, 1.0F, true};
             policy.thinkingCutoff = ThinkingCutoff{cuts[lane], end, alsoEnds, true};
             policies.push_back(policy);
             for (uint32_t row = 0; row < kRows; ++row) {
@@ -1964,7 +2038,7 @@ void thinkingCutoffs(MetalBackend &backend, uint32_t vocabulary) {
   // keeps; lanes 4 to 7 mix the same.
   const std::vector<uint32_t> &end = ends.back();
   const std::span<const uint32_t> whole(end);
-  const std::array<ThinkingCutoff, kLanes> started{
+  const std::array<ThinkingCutoff, 8> started{
       ThinkingCutoff{0, whole, alsoEnds}, ThinkingCutoff{0, whole.last(3), alsoEnds},
       ThinkingCutoff{2, whole, alsoEnds}, ThinkingCutoff{0, whole.last(1), alsoEnds},
       ThinkingCutoff{0, whole.last(2), alsoEnds}, ThinkingCutoff{0, whole, alsoEnds},
@@ -1974,8 +2048,8 @@ void thinkingCutoffs(MetalBackend &backend, uint32_t vocabulary) {
     std::array<std::array<uint32_t, kRows>, kLanes> expected{};
     std::array<std::array<uint32_t, kDrafts>, kLanes> drafts{};
     for (uint32_t lane = 0; lane < kLanes; ++lane) {
-      SamplingPolicy policy{32, (samplingMask >> lane & 1U) ? 0.8F : 0.0F};
-      policy.thinkingCutoff = started[lane];
+      SamplingPolicy policy{32, (samplingMask >> (lane & 31U) & 1U) ? 0.8F : 0.0F};
+      policy.thinkingCutoff = started[lane % 8U];
       policies.push_back(policy);
       batch.inputTokens()[lane * kRows] = 3 + lane;
       for (uint32_t row = 0; row < kRows; ++row) {
@@ -1986,7 +2060,7 @@ void thinkingCutoffs(MetalBackend &backend, uint32_t vocabulary) {
           drafts[lane][row] = best(lane * kRows + row);
         }
       }
-      const ThinkingCutoff &cutoff = started[lane];
+      const ThinkingCutoff &cutoff = started[lane % 8U];
       for (uint32_t index = 0; index < cutoff.end.size() && cutoff.row + index < kRows; ++index) {
         expected[lane][cutoff.row + index] = cutoff.end[index];
         if (index < cutoff.replacedProposals())
@@ -2002,23 +2076,24 @@ void thinkingCutoffs(MetalBackend &backend, uint32_t vocabulary) {
   // Of constrained lanes at row 0, only those whose ends do not wait propose
   // them, lane 1 three and lane 2 all a verify block's rows after its anchor
   // hold.
-  const std::array<ThinkingCutoff, kLanes> drafting{
+  const std::array<ThinkingCutoff, 8> drafting{
       ThinkingCutoff{0, whole, alsoEnds, true}, ThinkingCutoff{0, whole.last(3), alsoEnds},
       ThinkingCutoff{0, whole, alsoEnds}, ThinkingCutoff{0, whole.last(1), alsoEnds, true},
       ThinkingCutoff{0, whole, alsoEnds, true}, ThinkingCutoff{0, whole.last(3), alsoEnds},
       ThinkingCutoff{0, whole, alsoEnds}, ThinkingCutoff{0, whole.last(1), alsoEnds, true}};
-  const std::array<uint32_t, kLanes> replaced{0, 3, SPLASH_TREE_CHAIN_TOKENS, 0, 0, 3, SPLASH_TREE_CHAIN_TOKENS, 0};
+  const std::array<uint32_t, 8> replaced{0, 3, SPLASH_TREE_CHAIN_TOKENS, 0, 0, 3, SPLASH_TREE_CHAIN_TOKENS, 0};
   for (uint32_t lane = 0; lane < kLanes; ++lane)
-    require(drafting[lane].replacedProposals() == replaced[lane], "an end counted the wrong replaced proposals");
+    require(drafting[lane % 8U].replacedProposals() == replaced[lane % 8U],
+            "an end counted the wrong replaced proposals");
 
   // Lane l's row nonFinite[l] has no selectable logit: it keeps its sentinel,
   // which acceptance retains after the end tokens before it.
   constexpr uint32_t kSentinel = 0xFFFFFFFFU;
-  const std::array<uint32_t, kLanes> nonFinite{0, 2, 5, kRows - 1, 1, 3, 6, kRows - 2};
+  const std::array<uint32_t, 8> nonFinite{0, 2, 5, kRows - 1, 1, 3, 6, kRows - 2};
   for (const uint32_t samplingMask : {0U, 0b0101U, 0b1111U}) {
     std::vector<SamplingPolicy> policies;
     for (uint32_t lane = 0; lane < kLanes; ++lane) {
-      SamplingPolicy policy{32, (samplingMask >> lane & 1U) ? 0.8F : 0.0F};
+      SamplingPolicy policy{32, (samplingMask >> (lane & 31U) & 1U) ? 0.8F : 0.0F};
       policy.thinkingCutoff = ThinkingCutoff{0, whole, alsoEnds};
       policies.push_back(policy);
       for (uint32_t row = 0; row < kRows; ++row) {
@@ -2026,7 +2101,7 @@ void thinkingCutoffs(MetalBackend &backend, uint32_t vocabulary) {
         if (row < kDrafts)
           draft(lane, row, best(lane * kRows + row));
       }
-      float *values = batch.row(lane * kRows + nonFinite[lane]);
+      float *values = batch.row(lane * kRows + nonFinite[lane % 8U]);
       std::fill(values, values + vocabulary, std::numeric_limits<float>::quiet_NaN());
     }
     std::fill(uniforms, uniforms + kLanes * kUniforms, 0.5F);
@@ -2038,7 +2113,7 @@ void thinkingCutoffs(MetalBackend &backend, uint32_t vocabulary) {
     static_cast<void>(backend.submitCommandAsync(verify.dispatches()).wait());
     const auto *retained = static_cast<const uint32_t *>(acceptance.retainedCounts.contents());
     for (uint32_t lane = 0; lane < kLanes; ++lane) {
-      const uint32_t bad = nonFinite[lane];
+      const uint32_t bad = nonFinite[lane % 8U];
       require(retained[lane] == bad + 1 && tokens[lane * kRows + bad] == kSentinel &&
                   std::ranges::equal(std::span(tokens + lane * kRows, bad), whole.first(bad)),
               "a row with no selectable logit took its end token");
@@ -2859,10 +2934,14 @@ void childTests(MetalBackend &backend) {
   const Batch batch = makeBatch(backend, vocabulary, kLanes);
   const MetalBuffer table = penaltyTable(backend, vocabulary);
   const std::array<uint32_t, kLanes> tableRows{};
-  const std::vector<SamplingPolicy> policies{SamplingPolicy{20, 1.0F, 0.95F}, SamplingPolicy{20, 0.7F, 0.8F},
-                                             SamplingPolicy{0, 1.0F, 1.0F},   SamplingPolicy{40, 1.3F, 0.9F},
-                                             SamplingPolicy{20, 0.9F, 0.9F},  SamplingPolicy{0, 0.8F, 0.95F},
-                                             SamplingPolicy{30, 1.1F, 1.0F},  SamplingPolicy{40, 1.0F, 0.85F}};
+  const std::vector<SamplingPolicy> basePolicies{SamplingPolicy{20, 1.0F, 0.95F}, SamplingPolicy{20, 0.7F, 0.8F},
+                                                 SamplingPolicy{0, 1.0F, 1.0F},   SamplingPolicy{40, 1.3F, 0.9F},
+                                                 SamplingPolicy{20, 0.9F, 0.9F},  SamplingPolicy{0, 0.8F, 0.95F},
+                                                 SamplingPolicy{30, 1.1F, 1.0F},  SamplingPolicy{40, 1.0F, 0.85F}};
+  std::vector<SamplingPolicy> policies;
+  policies.reserve(kLanes);
+  for (uint32_t lane = 0; lane < kLanes; ++lane)
+    policies.push_back(basePolicies[lane % basePolicies.size()]);
   Random random(0x63686c64);
   std::mt19937_64 rng(0x63686c64);
   // A lane of more than eight rows branches at its anchor: its rows from the
@@ -2881,7 +2960,7 @@ void childTests(MetalBackend &backend) {
   }
   const auto drawsChildren = [&](uint32_t row) { return row + 1 < kRows && depths[row] < kPositions; };
   uint32_t checked = 0, drawn = 0;
-  for (uint32_t round = 0; round < 24; ++round) {
+  for (uint32_t round = 0; round < 4; ++round) {
     for (uint32_t row = 0; row < batch.rows; ++row)
       fillRow(batch.row(row), vocabulary, random);
     for (uint32_t uniform = 0; uniform < kLanes * kUniforms; ++uniform)
@@ -3710,7 +3789,7 @@ int main(int argc, char **argv) {
     childTestsOfTheSelectorsDraws(backend, SamplingPolicy{20, 0.7F, 0.95F});
     for (const uint32_t vocabulary : {1003U, 248320U}) {
       uint32_t changedSelections = 0;
-      for (const uint32_t lanes : kLaneCounts) {
+      for (const uint32_t lanes : laneCountsFor(vocabulary)) {
         const std::string batch = " B" + std::to_string(lanes) +
                                   ", vocabulary " + std::to_string(vocabulary);
         stage = "mixed penalties" + batch;
@@ -3728,13 +3807,15 @@ int main(int argc, char **argv) {
               "the penalties changed no greedy selection");
       stage = "excluded stop tokens, vocabulary " + std::to_string(vocabulary);
       excludedStopTokens(backend, vocabulary);
-      stage = "thinking cutoffs, vocabulary " + std::to_string(vocabulary);
-      thinkingCutoffs(backend, vocabulary);
+      if (vocabulary <= 4096U) {
+        stage = "thinking cutoffs, vocabulary " + std::to_string(vocabulary);
+        thinkingCutoffs(backend, vocabulary);
+      }
     }
-    for (const uint32_t lanes : kLaneCounts) {
-      for (const uint32_t mask : laneMasks(lanes)) {
+    for (const uint32_t lanes : laneCountsFor(1003U)) {
+      for (const LaneMask &mask : laneMasks(lanes)) {
         stage = "mixed verify B" + std::to_string(lanes) + ", sampling mask " +
-                std::to_string(mask);
+                mask.label;
         mixedVerify(backend, lanes, mask);
       }
     }

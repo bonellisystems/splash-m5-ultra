@@ -36,4 +36,17 @@ void RowCopy::add(metal::CommandGraph &graph, metal::MetalBuffer source,
             {kThreads, 1, 1});
 }
 
+void RowCopy::addDraftProposals(metal::CommandGraph &graph, metal::MetalBuffer source,
+                                metal::MetalBuffer destination, uint32_t lanes,
+                                uint32_t activePositions, uint32_t queryRows, uint32_t width) {
+  if (!lanes || !activePositions || activePositions >= queryRows || !width || width % 4u != 0u)
+    throw std::invalid_argument("invalid draft proposal row pack");
+  requireBytes(source, uint64_t{lanes} * queryRows * width * 2u, "draft proposal pack source");
+  requireBytes(destination, uint64_t{lanes} * activePositions * width * 2u, "draft proposal pack destination");
+  const RowCopyParams params{lanes, width, activePositions, width, 0u, 0u, queryRows, 0u};
+  const uint64_t totalVecs = uint64_t{lanes} * activePositions * (width / 4u);
+  graph.add("copy_draft_proposal_rows", {std::move(source), std::move(destination)},
+            params, {(totalVecs + kThreads - 1) / kThreads, 1, 1}, {kThreads, 1, 1});
+}
+
 } // namespace splash::ops

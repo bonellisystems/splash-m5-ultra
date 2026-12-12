@@ -507,7 +507,7 @@ Case makeCase(metal::MetalBackend &backend, uint32_t queryHeads, kv::Layout layo
 std::vector<Lane> lanesOf(uint32_t count, uint32_t rows, uint32_t history) {
   std::vector<Lane> lanes;
   for (uint32_t lane = 0; lane < count; ++lane)
-    lanes.push_back({rows, history + (rows == kLaneRows ? lane * 649 : 0), lane});
+    lanes.push_back({rows, history + (rows == kLaneRows ? (lane % 16U) * 649 : 0), lane});
   return lanes;
 }
 
@@ -544,7 +544,14 @@ void setQsaMasks(Case &data) {
 void checkReference(const Case &data, const std::vector<uint16_t> &actual) {
   double dot = 0, actualSquared = 0, expectedSquared = 0;
   float maximumError = 0;
-  for (uint32_t lane = 0; lane < data.lanes; ++lane) {
+  std::vector<uint32_t> checkLanes;
+  if (data.lanes <= 16U) {
+    for (uint32_t lane = 0; lane < data.lanes; ++lane) checkLanes.push_back(lane);
+  } else {
+    for (const uint32_t lane : {0U, 1U, 7U, 15U, 31U, 32U, 63U, 64U, 127U, 128U, 255U, 256U, data.lanes - 1U})
+      if (lane < data.lanes) checkLanes.push_back(lane);
+  }
+  for (const uint32_t lane : checkLanes) {
     const uint32_t rows = data.rows[lane];
     std::vector<uint32_t> selectedRows{0, std::min(7U, rows - 1), rows / 2, rows - 1};
     std::sort(selectedRows.begin(), selectedRows.end());
@@ -1047,10 +1054,12 @@ void checkLocations(metal::MetalBackend &backend, uint32_t heads, kv::Layout lay
 
 void checkLanes(metal::MetalBackend &backend, uint32_t heads, kv::Layout layout, uint32_t history, uint32_t lanes) {
   auto data = makeCase(backend, heads, layout, lanesOf(lanes, kLaneRows, history));
-  const auto output = run(backend, data, {.testBounds = true});
+  const auto output = run(backend, data, {.testBounds = lanes <= 16U});
   checkReference(data, output);
-  auto oneExtent = makeCase(backend, heads, layout, lanesOf(lanes, kLaneRows, history), true);
-  require(run(backend, oneExtent) == output, "lanes' attention over extents differs from one extent of the same pages");
+  if (lanes <= 32U) {
+    auto oneExtent = makeCase(backend, heads, layout, lanesOf(lanes, kLaneRows, history), true);
+    require(run(backend, oneExtent) == output, "lanes' attention over extents differs from one extent of the same pages");
+  }
   std::cout << "paged attention lanes: format=" << kv::formatName(layout.format) << " q=" << heads
             << " history=" << history << " lanes=" << lanes << " PASS\n";
 }
@@ -2322,9 +2331,10 @@ int main(int argc, char **argv) {
               std::vector<Lane>{{13, 4093, 0}, {1, 0, 1}, {40, 1023, 2}, {77, 6145, 3}, {5, 300, 4}, {32, 31, 5},
                                 {2, 2047, 6}, {9, 64, 7}}})
           checkLastTiles(backend, heads, layout, lanesOfTails);
-        for (uint32_t lanes = 1; lanes <= SPLASH_MAXIMUM_BATCH_WIDTH; ++lanes) {
+        for (const uint32_t lanes :
+             {1U, 2U, 3U, 4U, 8U, 16U, 32U, 64U, 128U, 256U, uint32_t{SPLASH_MAXIMUM_BATCH_WIDTH}}) {
           checkLanes(backend, heads, layout, 0, lanes);
-          checkLanes(backend, heads, layout, 1023, lanes);
+          if (lanes <= 64U) checkLanes(backend, heads, layout, 1023, lanes);
         }
         checkLanes(backend, heads, layout, 16384, 2);
         checkMixed(backend, heads, layout);

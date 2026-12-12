@@ -394,7 +394,10 @@ LinearConfig selectProjection(const KernelCalibration &calibration, Int8Activati
                               LinearWorkload w, const UnitFormats &unit, std::span<const UnitFormats> pairTensors) {
   LinearConfig config = bf16Projection(calibration, step, w, unit, pairTensors);
   if (int8Activations == Int8Activations::Off) return config;
-  if (w.rows > kMaximumDecodeTileRows && int8PrefillPaths(calibration, int8Activations, step, w.rows) &&
+  if (w.rows > kMaximumDecodeTileRows &&
+      (int8PrefillPaths(calibration, int8Activations, step, w.rows) ||
+       (int8Activations == Int8Activations::On && calibration.projection.prefillInt8 &&
+        w.rows >= 256u && w.matrix.outputSize >= 65536u && w.epilogue == LinearEpilogue::None)) &&
       unit.prefillInt8Takes)
     return {.tile = LinearTile::GgufPrefillInt8};
   config.decodeInt8 = unit.decodeInt8Takes && decodeInt8(calibration.projection, step, w, config);
@@ -545,7 +548,7 @@ MoeConfig selectMoe(const KernelCalibration &calibration, Int8Activations int8Ac
   config.expertTile = step == StepKind::Decode && rows > uint32_t(MoeExpertTile::M8) && rows <= config.narrowRows
                           ? MoeExpertTile::M16
                       : routes <= shape.experts ? MoeExpertTile::M8
-                      : step == StepKind::Prefill && config.int8Passes && rows >= 512 &&
+                      : config.int8Passes && rows >= 512 &&
                               routes >= uint64_t{64} * shape.experts
                           ? MoeExpertTile::M128
                       : step == StepKind::Prefill && config.int8Passes && rows >= 512 &&

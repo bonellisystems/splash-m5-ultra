@@ -56,9 +56,12 @@ uint32_t DraftSelector::shards(uint32_t lanes, uint32_t cores, uint32_t threadgr
 
 void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &buffers,
                         const DraftCodebooks &codebooks, DraftVocabulary vocabulary, uint32_t stride,
-                        std::span<const DraftTreeLane> lanes, uint32_t shards, float softcap) const {
+                        std::span<const DraftTreeLane> lanes, uint32_t shards, float softcap,
+                        uint32_t activePositions) const {
   if (lanes.empty() || lanes.size() > SPLASH_MAXIMUM_BATCH_WIDTH)
     throw std::invalid_argument("invalid draft selector batch");
+  if (activePositions > kPositions)
+    throw std::invalid_argument("invalid draft selector active positions");
   if (shards < 2 || shards > kMostShards || (shards & (shards - 1)))
     throw std::invalid_argument("a draft selector's rows take a power of two of shards, 2 to its most");
   if (!(softcap >= 0.0F && std::isfinite(softcap)))
@@ -77,6 +80,7 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
   params.leading = vocabulary.leading;
   params.trailing = vocabulary.trailing;
   params.shards = shards;
+  params.active_positions = activePositions;
   DraftTreeParams tree{};
   tree.lanes = count;
   tree.softcap = softcap;
@@ -94,7 +98,7 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
     if (!(l.temperature >= 0.0F && std::isfinite(l.temperature)))
       throw std::invalid_argument("invalid draft tree temperature");
     params.anchor[lane] = tree.anchor[lane] = l.anchor;
-    tree.depth[lane] = l.depth;
+    tree.depth[lane] = activePositions ? std::min(l.depth, activePositions) : l.depth;
     tree.chain[lane] = l.chain;
     tree.children[lane] = l.children;
     tree.slope[lane] = l.calibration.slope;
@@ -109,7 +113,9 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
   const uint64_t queryRows = uint64_t{count} * SPLASH_DRAFT_QUERY_ROWS;
   const uint64_t codebook = uint64_t{vocabulary_} * SPLASH_DRAFT_SELECTOR_RANK * 2;
   const uint64_t treeRows = uint64_t{count} * SPLASH_TARGET_VERIFY_ROWS;
-  requireBytes(buffers.logits, queryRows * stride * sizeof(float), "draft logits");
+  const uint32_t active = activePositions ? activePositions : kPositions;
+  const uint64_t logitsRows = activePositions ? uint64_t{count} * active : queryRows;
+  requireBytes(buffers.logits, logitsRows * stride * sizeof(float), "draft logits");
   requireBytes(buffers.partialIds, workspace.partialIdsBytes, "draft selector partial id");
   requireBytes(buffers.partialValues, workspace.partialValuesBytes, "draft selector partial value");
   requireBytes(buffers.candidates, workspace.candidatesBytes, "draft candidate");
@@ -131,12 +137,12 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
   requireBytes(buffers.treeCaps, treeRows * sizeof(float), "draft tree cap");
   graph.add("draft_select_top16_sharded",
             {buffers.logits, buffers.partialIds, buffers.partialValues},
-            params, {uint64_t{count} * kPositions * shards, 1, 1});
+            params, {uint64_t{count} * active * shards, 1, 1});
   graph.add("draft_select_edges",
             {buffers.partialIds, buffers.partialValues, buffers.candidates,
              buffers.unary, buffers.selectorHidden, codebooks.predecessor,
              codebooks.successor},
-            params, {uint64_t{count} * kPositions, 1, 1},
+            params, {uint64_t{count} * active, 1, 1},
             {kEdgeThreads, 1, 1});
   // A group's threads take the lattice's rows, one a position and
   // predecessor, before its first thread grows the tree.

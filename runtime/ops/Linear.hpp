@@ -118,8 +118,9 @@ enum class LinearTile : uint8_t { GgufStaged, GgufPrefill, GgufRegister, GgufPre
 // plan (LinearEpilogue).
 inline constexpr uint32_t kMaximumDecodeTileRows = GGUF_ROW_GROUP_ROWS;
 inline constexpr uint32_t kMaximumStagedRows = GGUF_STAGED_ROWS;
-// The matrix tile runs up to eight 64-row groups (512 rows, covering B32 × 16 verify rows).
-inline constexpr uint32_t kMaximumMatrixRows = 8 * GGUF_ROW_GROUP_ROWS;
+// The matrix tile runs up to sixteen 64-row groups (1024 rows, covering high-concurrency
+// decode without hitting the prefill-int8 cliff at 513..1024 rows).
+inline constexpr uint32_t kMaximumMatrixRows = 16 * GGUF_ROW_GROUP_ROWS;
 // The register tile computes its rows in groups of an activation table's tile
 // (Table16, metal/abi/Gguf.h): a plan of r rows stores ⌈r / 8⌉ of them, at
 // most four (its kernels' lanes, kRegisterTableTiles), so it holds plans of

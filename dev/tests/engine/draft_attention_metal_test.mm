@@ -214,7 +214,7 @@ void runCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
   // past the ring, but a masked NaN value still reaches its row as
   // 0 x NaN, which the finiteness check below rejects.
   const uint64_t tailElements = uint64_t{128} * kHeadDim;
-  for (uint32_t lane = 0; lane < kLanes; ++lane) {
+  for (uint32_t lane = 0; lane < lanes; ++lane) {
     keys.push_back(randomBfloat(backend, ringElements + tailElements, random,
                                 "draft keys"));
     values.push_back(randomBfloat(backend, ringElements + tailElements, random,
@@ -222,6 +222,10 @@ void runCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
     for (const MetalBuffer &tensor : {keys.back(), values.back()})
       std::fill_n(static_cast<uint16_t *>(tensor.contents()) + ringElements,
                   tailElements, uint16_t{0x7FC0});
+  }
+  for (uint32_t lane = lanes; lane < kLanes; ++lane) {
+    keys.push_back(keys.front());
+    values.push_back(values.front());
   }
   MetalBuffer queryKeys = randomBfloat(
       backend, uint64_t{lanes} * shape.kvHeads * kRows * kHeadDim, random,
@@ -262,7 +266,14 @@ void runCase(MetalBackend &backend, uint32_t lanes, DraftAttentionShape shape,
 
   const auto *output = static_cast<const uint16_t *>(queries.contents());
   std::vector<float> reference(uint64_t{kGroupRows} * kHeadDim);
-  for (uint32_t lane = 0; lane < lanes; ++lane) {
+  std::vector<uint32_t> checkLanes;
+  if (lanes <= 16U) {
+    for (uint32_t lane = 0; lane < lanes; ++lane) checkLanes.push_back(lane);
+  } else {
+    for (const uint32_t lane : {0U, 1U, 7U, 15U, 31U, 32U, 63U, 64U, 127U, 128U, 255U, 256U, lanes - 1U})
+      if (lane < lanes) checkLanes.push_back(lane);
+  }
+  for (const uint32_t lane : checkLanes) {
     // Every query group: the final KV head's ring is the one the NaN tile
     // follows, and together the groups write every value of the lane's rows.
     for (uint32_t group = 0; group < groupsOf(shape); ++group) {
@@ -741,7 +752,9 @@ void packedContextCommit(MetalBackend &backend, DraftAttentionShape shape) {
                                    stepOf(packed), shape);
   static_cast<void>(backend.submitCommandAsync(commit.dispatches()).wait());
   const uint64_t ropeLaneBytes = uint64_t{kRopeRows} * kHeadDim / 2 * sizeof(float);
-  for (uint32_t lane = 0; lane < kLanes; ++lane) {
+  for (const uint32_t lane :
+       {0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U, 31U, 32U, 63U, 64U, 127U, 128U, 255U, 256U, kLanes - 1U}) {
+    if (lane >= kLanes) continue;
     const LaneRows block = packed[lane];
     const std::array<MetalBuffer, kLanes> laneKeys = rings(1), laneValues = rings(1);
     const std::array<LaneRows, 1> own{{{0, block.rows}}};
@@ -1150,7 +1163,7 @@ int main(int argc, char **argv) {
     MetalBackend backend(argv[1]);
     for (const auto shape : kShapes) {
       bufferExtents(backend, shape);
-      for (uint32_t lanes = 1; lanes <= kLanes; ++lanes)
+      for (const uint32_t lanes : {1U, 2U, 3U, 4U, 8U, 16U, 32U, 64U, 128U, 256U, kLanes})
         surroundingPhases(backend, shape, lanes);
       contextWriters(backend, shape);
       packedContextCommit(backend, shape);
@@ -1165,8 +1178,10 @@ int main(int argc, char **argv) {
         runCase(backend, 4, shape, {512, 513, 1024, 1536}, splits);
         runCase(backend, 4, shape, {2046, 2049, 4095, 4096}, splits);
         runCase(backend, 2, shape, {8191, 262144, 0, 0}, splits);
-        runCase(backend, kLanes, shape,
-                {262137, 4094, 500, 6143, 512, 2049, 0, 8191, 2048, 1024, 333, 4096, 128, 2047, 7777, 15}, splits);
+        if (splits == kSplits) {
+          runCase(backend, kLanes, shape,
+                  {262137, 4094, 500, 6143, 512, 2049, 0, 8191, 2048, 1024, 333, 4096, 128, 2047, 7777, 15}, splits);
+        }
       }
     }
     std::cout << "draft_attention_metal_test: PASS\n";

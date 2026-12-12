@@ -262,7 +262,12 @@ SPARSE_LOCATED_SPLIT(attention_bf16_sparse_located_kv2_g8_vt, 2, 8, 256, bfloat)
     const SplashAttentionRows rows = splash_attention_rows(layout, params, s); \
     const SplashAttentionTile tile = splash_attention_tile<Heads, Group,       \
         HeadDim>(params, sequence, rows, group.x, tile_index);                 \
-    if (!tile.active || fused_row >= Rows * Group || thread_index >= HeadDim)  \
+    if (!tile.active || fused_row >= tile.active_rows * Group || thread_index >= HeadDim) \
+      return;                                                                  \
+    const SplashAttentionOutput place = splash_attention_output(               \
+        params, s, rows,                                                       \
+        tile.first_position - sequence.committed_tokens + fused_row / Group);  \
+    if (!place.writes)                                                         \
       return;                                                                  \
     const uint count = splash_sparse_list_count(                               \
         counts, sequence.block_stride, sequence.block_list + tile_index,       \
@@ -271,9 +276,6 @@ SPARSE_LOCATED_SPLIT(attention_bf16_sparse_located_kv2_g8_vt, 2, 8, 256, bfloat)
         partials, statistics, tile.active_rows,                                \
         splash_sparse_written_splits(count, tile.splits), tile.first_slot,     \
         fused_row, thread_index, weights, group_values);                       \
-    const SplashAttentionOutput place = splash_attention_output(               \
-        params, s, rows,                                                       \
-        tile.first_position - sequence.committed_tokens + fused_row / Group);  \
     splash_attention_output_row<Heads * Group, Heads, HeadDim, true, Table>(   \
         value, packed_qkv, hidden, table, sums, place.packed, place.output,    \
         group.x * Group + fused_row % Group, thread_index, place.writes,       \

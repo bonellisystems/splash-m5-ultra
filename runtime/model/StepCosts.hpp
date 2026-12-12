@@ -116,8 +116,9 @@ public:
   // store's cycles take no table: CostLine); `rising` where a class's cost
   // rises with its rows (a MoE target's). The second form gives every lane
   // count the same classes.
-  StepCosts(std::span<const std::vector<uint32_t>, kLanes> classes, uint32_t mostRows, bool rising);
-  StepCosts(std::span<const uint32_t> classes, uint32_t mostRows, bool rising);
+  StepCosts(std::span<const std::vector<uint32_t>, kLanes> classes, uint32_t mostRows, bool rising,
+            uint32_t maxLanes = kLanes);
+  StepCosts(std::span<const uint32_t> classes, uint32_t mostRows, bool rising, uint32_t maxLanes = kLanes);
 
   // A class of a lane count's steps, or of a rising class the rows past its
   // first: its rows from `first` to `last`, at the lane cap `cap` its last
@@ -147,6 +148,10 @@ public:
   // A lane count's points' costs from its steps' replays: `replays[r][p]`
   // the wall milliseconds of replay r of point p's step.
   void measure(uint32_t lanes, std::span<const std::vector<double>> replays);
+  // Populate `lanes` (`lo < lanes < hi`) by linearly interpolating measured
+  // anchor tables `lo` and `hi` so large-width startups skip dense per-width
+  // profiling without leaving intermediate widths unmeasured.
+  void interpolate(uint32_t lanes, uint32_t lo, uint32_t hi);
   // A measured lane count's level: the cost of its largest step,
   // steps(lanes).back(), over the median of `replays`, that step's wall
   // milliseconds now. A table of a level more than kStale past 1 is stale.

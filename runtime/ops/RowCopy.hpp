@@ -25,6 +25,11 @@ public:
   static void add(metal::CommandGraph &graph, metal::MetalBuffer source,
                   RowRegion from, metal::MetalBuffer destination, RowRegion to,
                   uint32_t rows, uint32_t width);
+  // Compacts proposal rows [1 .. activePositions] of each lane from
+  // [lanes * queryRows, width] into [lanes * activePositions, width].
+  static void addDraftProposals(metal::CommandGraph &graph, metal::MetalBuffer source,
+                                metal::MetalBuffer destination, uint32_t lanes,
+                                uint32_t activePositions, uint32_t queryRows, uint32_t width);
 };
 
 } // namespace splash::ops

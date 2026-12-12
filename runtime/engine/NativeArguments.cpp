@@ -150,6 +150,10 @@ NativeArguments parseNativeArguments(int argc, const char *const *argv) {
       result.exactCachedStates = value == "exact";
     } else if (option == "--decode-share") {
       result.decodeShare = parseDecodeShare(value);
+    } else if (option == "--prefill-first") {
+      if (value != "on" && value != "off")
+        throw UsageError("--prefill-first requires on or off");
+      result.prefillFirst = value == "on";
     } else if (option == "--max-image-patches") {
       result.maxImagePatches = parseMaxImagePatches(value);
     } else if (option == "--persistent-cache") {

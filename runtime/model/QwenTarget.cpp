@@ -257,29 +257,94 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
          mixer.timeBias, mixer.mixerNorm, b.gdnHidden, d->tree, b.linearScratch},
         geometry_.gdnShape(), layer, geometry_.stateLayout.strides(), mixer.outputHeadOrder, outputPlan.input());
   } else {
+    bool canBatch = step.sequences.size() > 1;
+    uint32_t maxSeqRows = 0;
     for (const QwenTargetPrefillSequence &sequence : step.sequences) {
-      const auto u16 = [&](const metal::MetalBuffer &buffer, uint32_t width) {
-        return rowsOf<uint16_t>(buffer, sequence.rowBegin, sequence.rows, width);
+      maxSeqRows = std::max(maxSeqRows, sequence.rows);
+      if (sequence.stateCaptures.size() > 1 || sequence.rows > 512)
+        canBatch = false;
+    }
+    if (canBatch) {
+      const size_t nSeq = step.sequences.size();
+      std::vector<metal::MetalBuffer> convIn, convOut, convCap, recIn, recOut, recCap, endCodes;
+      std::vector<uint32_t> capSpecs;
+      convIn.reserve(nSeq);
+      convOut.reserve(nSeq);
+      convCap.reserve(nSeq);
+      recIn.reserve(nSeq);
+      recOut.reserve(nSeq);
+      recCap.reserve(nSeq);
+      endCodes.reserve(nSeq);
+      capSpecs.reserve(nSeq);
+      for (const QwenTargetPrefillSequence &sequence : step.sequences) {
+        convIn.push_back(sequence.convolutionIn[layer]);
+        convOut.push_back(sequence.convolutionOut[layer]);
+        recIn.push_back(sequence.recurrentIn[layer]);
+        recOut.push_back(sequence.recurrentOut[layer]);
+        uint32_t spec = 0u;
+        if (!sequence.stateCaptures.empty()) {
+          const QwenTargetStateCapture &cap = sequence.stateCaptures[0];
+          spec |= (cap.row & GDN_BATCH_CAPTURE_ROW_MASK);
+          if (cap.row < sequence.rows && !cap.convolution.empty()) {
+            spec |= GDN_BATCH_HAS_CONV_CAP;
+            convCap.push_back(cap.convolution[layer]);
+          } else {
+            convCap.push_back(sequence.convolutionOut[layer]);
+          }
+          recCap.push_back(cap.recurrent[layer]);
+        } else {
+          convCap.push_back(sequence.convolutionOut[layer]);
+          recCap.push_back(sequence.recurrentOut[layer]);
+        }
+        if (!sequence.endCodes.empty()) {
+          spec |= GDN_BATCH_HAS_END_CODES;
+          endCodes.push_back(sequence.endCodes[layer]);
+        } else {
+          endCodes.push_back(sequence.recurrentOut[layer]);
+        }
+        capSpecs.push_back(spec);
+      }
+      const auto u16All = [&](const metal::MetalBuffer &buffer, uint32_t width) {
+        return rowsOf<uint16_t>(buffer, 0, step.rows, width);
       };
-      const auto f32 = [&](const metal::MetalBuffer &buffer, uint32_t width) {
-        return rowsOf<float>(buffer, sequence.rowBegin, sequence.rows, width);
+      const auto f32All = [&](const metal::MetalBuffer &buffer, uint32_t width) {
+        return rowsOf<float>(buffer, 0, step.rows, width);
       };
-      std::vector<ops::GdnPrefillCapture> captures;
-      captures.reserve(sequence.stateCaptures.size() + 1);
-      for (const QwenTargetStateCapture &capture : sequence.stateCaptures)
-        captures.push_back({capture.row, capture.convolution[layer], capture.recurrent[layer]});
-      if (!sequence.endCodes.empty())
-        captures.push_back({sequence.rows, {}, sequence.endCodes[layer]});
-      ops::GDN::addPrefill(
-          step.graph, backend_,
-          {u16(b.gdnPacked, geometry_.packedGdnWidth), mixer.convolutionWeights, sequence.convolutionIn[layer],
-           sequence.convolutionOut[layer], u16(b.gdnQueries, geometry_.gdnKeyWidth()),
-           u16(b.gdnKeys, geometry_.gdnKeyWidth()), u16(b.gdnValues, geometry_.attentionWidth), mixer.decay,
-           mixer.timeBias, f32(b.gdnDecay, geometry_.gdnValueHeads), u16(b.gdnBeta, geometry_.gdnValueHeads),
-           sequence.recurrentIn[layer], sequence.recurrentOut[layer], u16(b.recurrent, geometry_.attentionWidth),
-           mixer.mixerNorm, u16(b.gdnHidden, geometry_.attentionWidth), b.gdnFlaScratch},
-          geometry_.gdnShape(), sequence.rows, geometry_.stateLayout.format, mixer.outputHeadOrder, captures,
-          geometry_.stateLayout.cachedCodes);
+      ops::GDN::addPrefillBatch(
+          step.graph,
+          {u16All(b.gdnPacked, geometry_.packedGdnWidth), mixer.convolutionWeights, convIn, convOut, convCap,
+           u16All(b.gdnQueries, geometry_.gdnKeyWidth()), u16All(b.gdnKeys, geometry_.gdnKeyWidth()),
+           u16All(b.gdnValues, geometry_.attentionWidth), mixer.decay, mixer.timeBias,
+           f32All(b.gdnDecay, geometry_.gdnValueHeads), u16All(b.gdnBeta, geometry_.gdnValueHeads),
+           recIn, recOut, recCap, endCodes, capSpecs, u16All(b.recurrent, geometry_.attentionWidth),
+           mixer.mixerNorm, u16All(b.gdnHidden, geometry_.attentionWidth), b.laneRows},
+          geometry_.gdnShape(), static_cast<uint32_t>(nSeq), step.rows, maxSeqRows,
+          geometry_.stateLayout.format, mixer.outputHeadOrder, geometry_.stateLayout.cachedCodes);
+    } else {
+      for (const QwenTargetPrefillSequence &sequence : step.sequences) {
+        const auto u16 = [&](const metal::MetalBuffer &buffer, uint32_t width) {
+          return rowsOf<uint16_t>(buffer, sequence.rowBegin, sequence.rows, width);
+        };
+        const auto f32 = [&](const metal::MetalBuffer &buffer, uint32_t width) {
+          return rowsOf<float>(buffer, sequence.rowBegin, sequence.rows, width);
+        };
+        std::vector<ops::GdnPrefillCapture> captures;
+        captures.reserve(sequence.stateCaptures.size() + 1);
+        for (const QwenTargetStateCapture &capture : sequence.stateCaptures)
+          captures.push_back({capture.row, capture.convolution[layer], capture.recurrent[layer]});
+        if (!sequence.endCodes.empty())
+          captures.push_back({sequence.rows, {}, sequence.endCodes[layer]});
+        ops::GDN::addPrefill(
+            step.graph, backend_,
+            {u16(b.gdnPacked, geometry_.packedGdnWidth), mixer.convolutionWeights, sequence.convolutionIn[layer],
+             sequence.convolutionOut[layer], u16(b.gdnQueries, geometry_.gdnKeyWidth()),
+             u16(b.gdnKeys, geometry_.gdnKeyWidth()), u16(b.gdnValues, geometry_.attentionWidth), mixer.decay,
+             mixer.timeBias, f32(b.gdnDecay, geometry_.gdnValueHeads), u16(b.gdnBeta, geometry_.gdnValueHeads),
+             sequence.recurrentIn[layer], sequence.recurrentOut[layer], u16(b.recurrent, geometry_.attentionWidth),
+             mixer.mixerNorm, u16(b.gdnHidden, geometry_.attentionWidth), b.gdnFlaScratch},
+            geometry_.gdnShape(), sequence.rows, geometry_.stateLayout.format, mixer.outputHeadOrder, captures,
+            geometry_.stateLayout.cachedCodes);
+      }
     }
   }
   linear.add(step.graph,
@@ -443,8 +508,11 @@ void QwenTarget::addHead(metal::CommandGraph &graph, const ops::Linear &linear, 
     // Each pass's views hold its plan's storage rows, which a step's row
     // tensors hold (decodeStorageRows): the first 64 rows and the tile of the
     // rest, at most 96 rows at five and six lanes and 128 at seven and eight.
-    for (uint32_t first = 0; first < rows; first += ops::kMaximumDecodeTileRows) {
-      const ops::LinearPlan plan = linear.plan(head, std::min(rows - first, ops::kMaximumDecodeTileRows));
+    const uint32_t passStep = linear.singlePassHead(head, ops::kMaximumMatrixRows)
+                                  ? ops::kMaximumMatrixRows
+                                  : ops::kMaximumDecodeTileRows;
+    for (uint32_t first = 0; first < rows; first += passStep) {
+      const ops::LinearPlan plan = linear.plan(head, std::min(rows - first, passStep));
       linear.add(graph,
                  {.input = rowsOf<uint16_t>(input, first, plan.storageRows(), geometry_.hiddenSize),
                   .output = rowsOf<float>(logits, first, plan.storageRows(), geometry_.vocabularySize),

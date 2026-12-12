@@ -8,17 +8,21 @@ using namespace metal;
 
 // A dispatch's sequences (SplashAttentionParams) are in tile order: the one
 // that holds the dispatch's tile `tile` is the last whose first tile is at
-// most it. A sequence's place among them names its page table among the
-// dispatch's bindings (SPLASH_LANE_BINDING) and its entry of the command's
-// layout. The lookup is seven selects over every entry, not a loop to
-// params.sequences: a tile whose sequence such a loop found ran its page loop
-// up to a quarter slower (the 64-fused-row tiles of two KV heads).
+// most it. Fast path for 1-tile-per-sequence decode (1 load); binary search
+// (<= 9 steps up to 384 lanes) for multi-tile prefill/verify.
 inline uint splash_attention_sequence_of_tile(constant SplashAttentionParams &params, uint tile) {
-  uint sequence = 0;
-#pragma unroll
-  for (uint s = 1; s < SPLASH_MAXIMUM_BATCH_WIDTH; ++s)
-    sequence = s < params.sequences && tile >= params.sequence[s].first_tile ? s : sequence;
-  return sequence;
+  const uint n = min(params.sequences, uint(SPLASH_MAXIMUM_BATCH_WIDTH));
+  if (n <= 1) return 0;
+  if (tile < n && params.sequence[tile].first_tile == tile &&
+      (tile + 1 >= n || params.sequence[tile + 1].first_tile > tile))
+    return tile;
+  uint lo = 0, hi = n;
+  while (lo + 1 < hi) {
+    const uint mid = (lo + hi) >> 1;
+    if (tile >= params.sequence[mid].first_tile) lo = mid;
+    else hi = mid;
+  }
+  return lo;
 }
 
 // Whether a sequence's row bound, staging and pages, and the layer the

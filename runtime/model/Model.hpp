@@ -721,7 +721,10 @@ struct ExecutionLimits final {
   // unit's plan stores fewer than 16 rows (one or two rows on the column
   // tile, three to eight split: a lone lane's short step, a head's short last
   // pass), which keeps bf16 activations.
-  [[nodiscard]] static constexpr uint32_t stepRows(uint32_t lanes) noexcept { return lanes * targetVerifyRows; }
+  [[nodiscard]] static constexpr uint32_t stepRows(uint32_t lanes) noexcept {
+    const uint32_t product = lanes * targetVerifyRows;
+    return product < prefillTokenBudget ? product : prefillTokenBudget;
+  }
   static constexpr uint32_t draftQueryRows = SPLASH_DRAFT_QUERY_ROWS;
   static constexpr uint32_t draftProposalTokens = SPLASH_DRAFT_PROPOSAL_TOKENS;
   // The most rows of a lane's verify block, which every target kernel takes.

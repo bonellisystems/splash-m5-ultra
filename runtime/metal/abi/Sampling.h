@@ -56,17 +56,18 @@ struct TargetSamplingParams {
   float top_p[SPLASH_MAXIMUM_BATCH_WIDTH];
   float min_p[SPLASH_MAXIMUM_BATCH_WIDTH];
   // Lanes that sample; the others take the argmax.
-  uint32_t sampling_mask;
-  uint32_t constrained_mask;
+  uint32_t sampling_mask[SPLASH_LANE_MASK_WORDS];
+  uint32_t constrained_mask[SPLASH_LANE_MASK_WORDS];
   // Lanes that ignore end-of-sequence: they never select a stop token.
-  uint32_t exclude_stop_mask;
+  uint32_t exclude_stop_mask[SPLASH_LANE_MASK_WORDS];
   uint32_t stop_tokens[SPLASH_STOP_TOKENS];
   // Whether the rows are a decode step's verify rows, whose sampled rows test
   // the children their draft drew (SPLASH_SAMPLING_UNIFORMS).
   uint32_t trees;
 };
 
-static_assert(sizeof(TargetSamplingParams) == 44 + 16 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(TargetSamplingParams) ==
+                  32 + 12 * SPLASH_LANE_MASK_WORDS + 16 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Target sampling parameters are the same size on both sides");
 
 // The selection of each lane's first token after its prompt from its one row
@@ -159,20 +160,24 @@ static_assert(sizeof(SamplingPenaltyParams) == 8 + 24 * SPLASH_MAXIMUM_BATCH_WID
 // the vocabulary) keeps it, so the lane still fails. A lane whose row is 0 and
 // whose end does not wait proposes its end tokens as a host chain of its tree
 // (DraftTreeParams), so acceptance keeps them all.
+#define SPLASH_THINKING_CUTOFF_CHUNK 32u
+
 struct ThinkingCutoffParams {
   uint32_t vocabulary;
   uint32_t waiting_mask;
   uint32_t mask_words;
   uint32_t mask_row;
-  uint32_t row[SPLASH_MAXIMUM_BATCH_WIDTH];
-  uint32_t count[SPLASH_MAXIMUM_BATCH_WIDTH];
+  uint32_t lane_offset;
+  uint32_t row[SPLASH_THINKING_CUTOFF_CHUNK];
+  uint32_t count[SPLASH_THINKING_CUTOFF_CHUNK];
   // The token that closes thinking, the last of the lane's end.
-  uint32_t close[SPLASH_MAXIMUM_BATCH_WIDTH];
-  uint32_t also_ends[SPLASH_MAXIMUM_BATCH_WIDTH];
-  uint32_t tokens[SPLASH_MAXIMUM_BATCH_WIDTH][SPLASH_TARGET_VERIFY_ROWS];
+  uint32_t close[SPLASH_THINKING_CUTOFF_CHUNK];
+  uint32_t also_ends[SPLASH_THINKING_CUTOFF_CHUNK];
+  uint32_t tokens[SPLASH_THINKING_CUTOFF_CHUNK][SPLASH_TARGET_VERIFY_ROWS];
 };
 
-static_assert(sizeof(ThinkingCutoffParams) == 16 + (16 + 4 * SPLASH_TARGET_VERIFY_ROWS) * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(ThinkingCutoffParams) ==
+                  20 + (16 + 4 * SPLASH_TARGET_VERIFY_ROWS) * SPLASH_THINKING_CUTOFF_CHUNK,
               "Thinking cutoff parameters are the same size on both sides");
 
 // The batched selector and acceptance kernels' grids cover exactly the
@@ -195,9 +200,12 @@ struct SelectorBatchParams {
   uint32_t leading;
   uint32_t trailing;
   uint32_t shards;
+  // 0 = legacy [lane * 8 + pos + 1] layout over all 7 proposals;
+  // 1..7 = packed [lane * active_positions + pos] layout over first active_positions proposals.
+  uint32_t active_positions;
 };
 
-static_assert(sizeof(SelectorBatchParams) == 28 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(SelectorBatchParams) == 32 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Draft selector parameters are the same size on both sides");
 
 // The most tokens a host chain proposes: a verify block's rows after its
@@ -319,7 +327,7 @@ struct VerifyRowsParams {
 // The threads that lay a cycle's rows out (draft_verify_rows): a thread for
 // each of the most lanes' verify block rows, so that every candidate row and
 // every row of a step has one.
-#define SPLASH_VERIFY_ROWS_THREADS (SPLASH_MAXIMUM_BATCH_WIDTH * SPLASH_TARGET_VERIFY_ROWS)
+#define SPLASH_VERIFY_ROWS_THREADS 512u
 
 static_assert(sizeof(VerifyRowsParams) == 16, "Verify rows parameters are 16 bytes on both sides");
 

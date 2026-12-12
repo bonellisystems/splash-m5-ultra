@@ -58,9 +58,14 @@ inline float block_residual_mix_output(BlockResidualMixRow<Current> mix, uint q,
 // The lane of a decode step's row `row` (its entry of the step's layout, of
 // `sequences` lanes), or SPLASH_MAXIMUM_BATCH_WIDTH for a row of no lane.
 inline uint block_residual_mix_lane(device const SplashLaneRows *layout, uint sequences, uint row) {
-  for (uint s = 0; s < min(sequences, SPLASH_MAXIMUM_BATCH_WIDTH); ++s) {
-    const SplashLaneRows rows = layout[s];
-    if (row >= rows.first && row - rows.first < rows.rows) return s;
+  const uint n = min(sequences, uint(SPLASH_MAXIMUM_BATCH_WIDTH));
+  uint lo = 0, hi = n;
+  while (lo < hi) {
+    const uint mid = (lo + hi) >> 1;
+    const SplashLaneRows rows = layout[mid];
+    if (row < rows.first) hi = mid;
+    else if (row - rows.first < rows.rows) return mid;
+    else lo = mid + 1;
   }
   return SPLASH_MAXIMUM_BATCH_WIDTH;
 }

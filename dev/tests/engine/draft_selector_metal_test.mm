@@ -1170,30 +1170,26 @@ DrawnTree drawTree(Random &random, uint32_t rows, uint32_t anchor) {
 // expected tokens. Expected tokens count a lane's anchor 1 and each other row
 // its estimate, in double.
 double bestAssignment(const std::vector<DrawnTree> &trees, uint32_t rows, uint32_t cap, float floor) {
-  const uint32_t lanes = static_cast<uint32_t>(trees.size());
-  std::vector<uint32_t> kept(lanes, 1);
-  double best = 0.0;
-  for (bool more = true; more;) {
-    double expected = 0.0;
-    uint32_t total = 0;
-    for (uint32_t lane = 0; lane < lanes; ++lane) {
-      for (uint32_t row = 0; row < kept[lane]; ++row)
-        expected += row ? trees[lane].estimates[row] : 1.0;
-      total += kept[lane];
+  std::vector<double> dp(rows + 1, -1.0);
+  dp[0] = 0.0;
+  for (const DrawnTree &tree : trees) {
+    const uint32_t limit = std::min<uint32_t>(cap, static_cast<uint32_t>(tree.tokens.size()));
+    uint32_t maxKeep = 1;
+    while (maxKeep < limit && tree.estimates[maxKeep] >= floor)
+      ++maxKeep;
+    std::vector<double> next(rows + 1, -1.0);
+    double gain = 0.0;
+    for (uint32_t k = 1; k <= maxKeep; ++k) {
+      gain += k == 1 ? 1.0 : tree.estimates[k - 1];
+      for (uint32_t used = k; used <= rows; ++used)
+        if (dp[used - k] >= 0.0)
+          next[used] = std::max(next[used], dp[used - k] + gain);
     }
-    if (total <= rows)
-      best = std::max(best, expected);
-    more = false;
-    for (uint32_t lane = 0; lane < lanes && !more; ++lane) {
-      if (kept[lane] < std::min<uint32_t>(cap, static_cast<uint32_t>(trees[lane].tokens.size())) &&
-          trees[lane].estimates[kept[lane]] >= floor) {
-        ++kept[lane];
-        more = true;
-      } else {
-        kept[lane] = 1;
-      }
-    }
+    dp.swap(next);
   }
+  double best = 0.0;
+  for (const double v : dp)
+    best = std::max(best, v);
   return best;
 }
 
@@ -1626,7 +1622,7 @@ int main(int argc, char **argv) {
     invalidRequests(backend);
     bufferExtents(backend);
     shardLaw();
-    for (uint32_t lanes = 1; lanes <= kLanes; ++lanes)
+    for (const uint32_t lanes : {1U, 2U, 3U, 4U, 8U, 16U, 32U, 64U, 128U, 256U, kLanes})
       chainCase(backend, 248320, lanes, kShards);
     // Every shard count, over rows of many chunks a shard, of fewer columns
     // than a shard's threads and of an odd count.

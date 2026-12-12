@@ -487,6 +487,30 @@ struct BackendAsyncState {
     bool stopping = false;
     // MetalBackend::setWaitInterrupt's predicate.
     std::function<bool()> waitInterrupt;
+    mutable std::mutex spillMutex;
+    std::vector<__strong id<MTLBuffer>> spillPool;
+
+    id<MTLBuffer> acquireSpillBuffer(NSUInteger minBytes) {
+        std::lock_guard lock(spillMutex);
+        for (auto it = spillPool.begin(); it != spillPool.end(); ++it) {
+            if ((*it).length >= minBytes) {
+                id<MTLBuffer> buf = *it;
+                spillPool.erase(it);
+                return buf;
+            }
+        }
+        const NSUInteger allocBytes = std::max<NSUInteger>(minBytes, 2u * 1024u * 1024u);
+        return [device newBufferWithLength:allocBytes options:MTLResourceStorageModeShared];
+    }
+
+    void releaseSpillBuffers(std::vector<__strong id<MTLBuffer>> &buffers) {
+        if (buffers.empty()) return;
+        std::lock_guard lock(spillMutex);
+        for (id<MTLBuffer> buf : buffers) {
+            if (spillPool.size() < 8) spillPool.push_back(buf);
+        }
+        buffers.clear();
+    }
 
     void sampleDeviceMemory() const noexcept {
         if (!device) return;
@@ -917,6 +941,7 @@ struct HostStepSpin {
 struct CommandTicket::State {
     std::shared_ptr<BackendAsyncState> backend;
     std::vector<std::shared_ptr<MetalAllocation>> retainedAllocations;
+    std::vector<__strong id<MTLBuffer>> spillBuffers;
     CommandCompletion completion;
     mutable std::mutex mutex;
     std::condition_variable condition;
@@ -989,6 +1014,9 @@ struct CommandTicket::State {
             }
         }
 
+        if (backend) {
+            backend->releaseSpillBuffers(spillBuffers);
+        }
         finish(timing, std::move(error), host.empty() && failed && commandOutOfMemory(failed.error));
     }
 
@@ -1122,6 +1150,7 @@ struct MetalBackend::Impl {
         std::vector<PreparedDispatch> dispatches;
         std::vector<PreparedTable> tables;
         std::vector<std::shared_ptr<MetalAllocation>> retainedAllocations;
+    std::vector<__strong id<MTLBuffer>> spillBuffers;
     };
 
     // What EncoderResidency keeps between the commands it serves: the count
@@ -1661,10 +1690,9 @@ struct MetalBackend::Impl {
             // An address table takes its entry as bytes do; its buffers are
             // checked as bindings are, and resolved, once per command.
             if (const std::vector<MetalBuffer> *source = dispatch.addresses.buffers.get()) {
-                if (source->empty() || source->size() * sizeof(uint64_t) > kBytesArgumentLimit) {
+                if (source->empty()) {
                     std::ostringstream message;
-                    message << "compute dispatch '" << dispatch.pipelineName << "' reaches " << source->size()
-                            << " addresses; a table holds 1 to " << kBytesArgumentLimit / sizeof(uint64_t);
+                    message << "compute dispatch '" << dispatch.pipelineName << "' reaches 0 addresses";
                     throw MetalBackendError(message.str());
                 }
                 size_t tableIndex = command.tables.size();
@@ -2148,6 +2176,25 @@ struct MetalBackend::Impl {
                     NSUInteger offsets[kBufferArgumentEntries];
                     EncoderResidency encoderResidency(encoderStamps, tables);
                     __unsafe_unretained id<MTLComputePipelineState> currentPipeline = nil;
+                    id<MTLBuffer> currentSpill = nil;
+                    NSUInteger spillOffset = 0;
+                    const auto bindBytesOrSpill = [&](const void *data, size_t sizeBytes, uint32_t argIndex) {
+                        if (sizeBytes <= kBytesArgumentLimit) {
+                            [encoder setBytes:data length:sizeBytes atIndex:argIndex];
+                            return;
+                        }
+                        NSUInteger aligned = (spillOffset + 15u) & ~NSUInteger{15u};
+                        if (!currentSpill || aligned + sizeBytes > currentSpill.length) {
+                            currentSpill = asyncState->acquireSpillBuffer(sizeBytes);
+                            if (!currentSpill)
+                                failEncoding("unable to allocate Metal parameter spill buffer");
+                            ticketState->spillBuffers.push_back(currentSpill);
+                            aligned = 0;
+                        }
+                        std::memcpy(static_cast<std::byte *>(currentSpill.contents) + aligned, data, sizeBytes);
+                        spillOffset = aligned + sizeBytes;
+                        [encoder setBuffer:currentSpill offset:aligned atIndex:argIndex];
+                    };
                     for (size_t index = 0; index < dispatches.size(); ++index) {
                         encodeSteps(index);
                         const PreparedDispatch &item = dispatches[index];
@@ -2190,16 +2237,14 @@ struct MetalBackend::Impl {
                             }
                         }
                         for (const BytesBinding &binding : dispatch.bytes) {
-                            [encoder setBytes:binding.data
-                                       length:binding.sizeBytes
-                                      atIndex:binding.index];
+                            bindBytesOrSpill(binding.data, binding.sizeBytes, binding.index);
                         }
                         if (item.table != PreparedDispatch::kNoTable) {
                             encoderResidency.listed(item.table, dispatch.addresses.writes);
                             const PreparedTable &table = tables[item.table];
-                            [encoder setBytes:table.addresses.data()
-                                       length:table.addresses.size() * sizeof(uint64_t)
-                                      atIndex:dispatch.addresses.index];
+                            bindBytesOrSpill(table.addresses.data(),
+                                             table.addresses.size() * sizeof(uint64_t),
+                                             dispatch.addresses.index);
                         }
                         const IndirectGrid &grid = dispatch.indirectThreadgroups;
                         if (grid.buffer) {
