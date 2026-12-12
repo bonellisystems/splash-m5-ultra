@@ -141,7 +141,9 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
 
 ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWeights &hyper,
                                           metal::MetalBuffer output, bool combines,
-                                          const ops::Projection *next) const {
+                                          const ops::Projection *next,
+                                          const metal::MetalBuffer &externalQ8Codes,
+                                          const metal::MetalBuffer &externalQ8Scales) const {
   const Qwen4Scratch &h = step.scratch;
   const ops::LinearScratch scratch = step.buffers.linearScratch;
   const ops::Linear &linear = this->linear(step);
@@ -158,6 +160,30 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
     ops::HyperConnection::addNorm(step.graph, h.streams, hyper.norm, hyper.inject, h.normalized, h.weights, hs,
                                   step.rows, combines ? h.branch : metal::MetalBuffer{});
   }
+  const ops::LinearInput nextInput = next ? linear.plan(*next, step.rows).input() : ops::LinearInput::Plain;
+  const bool upInt8 = upPlan.configuration().tile == ops::LinearTile::GgufPrefillInt8 && !hyper.up.rotation;
+  const bool canFuseHmix =
+      nextInput == ops::LinearInput::Plain && linear.canFuseHyperUpMix(upPlan, hyper.up, hs.hidden, hs.streams);
+  const bool nextNeedsInt8 =
+      next && !next->rotation && linear.plan(*next, step.rows).configuration().tile == ops::LinearTile::GgufPrefillInt8;
+  const bool fuseExternalQ8 = !step.decode && canFuseHmix && upInt8 && externalQ8Codes && externalQ8Scales &&
+                              upPlan.storageRows() == step.rows && hs.hidden % GGUF_PREFILL_INT8_GROUP == 0;
+  const uint64_t hiddenCodesBytes = uint64_t{step.rows} * hs.hidden;
+  const uint64_t lowCodesBytes = uint64_t{step.rows} * hs.rank;
+  const uint64_t hiddenScalesBytes =
+      uint64_t{hs.hidden / GGUF_PREFILL_INT8_GROUP} * upPlan.storageRows() * sizeof(float) * 2u;
+  const uint64_t lowScalesBytes =
+      uint64_t{hs.rank / GGUF_PREFILL_INT8_GROUP} * upPlan.storageRows() * sizeof(float) * 2u;
+  const bool fuseNextQ8 = !step.decode && !fuseExternalQ8 && canFuseHmix && upInt8 && nextNeedsInt8 &&
+                          linear.plan(*next, step.rows).storageRows() == upPlan.storageRows() &&
+                          hs.hidden % GGUF_PREFILL_INT8_GROUP == 0 &&
+                          scratch.input.sizeBytes() >= hiddenCodesBytes + lowCodesBytes &&
+                          scratch.sums.sizeBytes() >= hiddenScalesBytes + lowScalesBytes;
+  ops::LinearScratch upScratch = scratch;
+  if (fuseNextQ8) {
+    upScratch.input = backend_.view(scratch.input, hiddenCodesBytes, lowCodesBytes);
+    upScratch.sums = backend_.view(scratch.sums, hiddenScalesBytes, lowScalesBytes);
+  }
   // The down projection's plan runs the low step as its epilogue where its
   // tile takes it and the up projection reads the low rows plain: the low
   // step of its own took 1.0 us a mix at 16 rows on a 16-core M5 Pro, its
@@ -169,25 +195,44 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
              hyper.down, lowInDown ? linear.plan(hyper.down, step.rows, ops::LinearEpilogue::HyperLow) : downPlan);
   ops::PreparedInput prepared{};
   if (!lowInDown) {
-    if (upPlan.configuration().tile == ops::LinearTile::GgufPrefillInt8 && !hyper.up.rotation &&
-        hs.rank % GGUF_PREFILL_INT8_GROUP == 0) {
-      prepared = ops::HyperConnection::addLowPrefillInt8(step.graph, h.low, hs, step.rows, scratch, upPlan.storageRows());
+    if (upInt8 && hs.rank % GGUF_PREFILL_INT8_GROUP == 0) {
+      prepared = ops::HyperConnection::addLowPrefillInt8(step.graph, h.low, hs, step.rows, upScratch, upPlan.storageRows());
     } else {
-      prepared = ops::HyperConnection::addLow(step.graph, h.low, hs, step.rows, scratch, upPlan.input());
+      prepared = ops::HyperConnection::addLow(step.graph, h.low, hs, step.rows, upScratch, upPlan.input());
     }
   }
-  const ops::LinearInput nextInput = next ? linear.plan(*next, step.rows).input() : ops::LinearInput::Plain;
-  if (nextInput == ops::LinearInput::Plain && linear.canFuseHyperUpMix(upPlan, hyper.up, hs.hidden, hs.streams)) {
+  if (canFuseHmix) {
+    if (fuseExternalQ8) {
+      linear.addHyperUpMix(step.graph,
+                           {.input = h.low,
+                            .output = std::move(output),
+                            .residual = h.normalized,
+                            .scratch = upScratch,
+                            .prepared = std::move(prepared)},
+                           hyper.up, upPlan, hs.hidden, hs.streams, externalQ8Codes, externalQ8Scales);
+      return {};
+    }
+    if (fuseNextQ8) {
+      metal::MetalBuffer outCopy = output;
+      linear.addHyperUpMix(step.graph,
+                           {.input = h.low,
+                            .output = std::move(output),
+                            .residual = h.normalized,
+                            .scratch = upScratch,
+                            .prepared = std::move(prepared)},
+                           hyper.up, upPlan, hs.hidden, hs.streams, scratch.input, scratch.sums);
+      return {std::move(outCopy), ops::LinearInput::PrefillInt8};
+    }
     linear.addHyperUpMix(step.graph,
                          {.input = h.low,
                           .output = std::move(output),
                           .residual = h.normalized,
-                          .scratch = scratch,
+                          .scratch = upScratch,
                           .prepared = std::move(prepared)},
                          hyper.up, upPlan, hs.hidden, hs.streams);
     return {};
   }
-  linear.add(step.graph, {.input = h.low, .output = h.gate, .scratch = scratch, .prepared = std::move(prepared)},
+  linear.add(step.graph, {.input = h.low, .output = h.gate, .scratch = upScratch, .prepared = std::move(prepared)},
              hyper.up, upPlan);
   return ops::HyperConnection::addMix(step.graph, h.normalized, h.gate, std::move(output), hs, step.rows, scratch,
                                       nextInput);
@@ -226,8 +271,11 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
     const ops::NgramShape ps = ngramShape(geometry_);
     const ops::Linear &linear = this->linear(step);
     addPleGather(step.graph, h, rows * geometry_.pleHeads());
-    linear.addProjection(step.graph, h.pleRows, ple.key, h.gate, rows, b.linearScratch);
-    linear.addProjection(step.graph, h.pleRows, ple.value, h.pleValue, rows, b.linearScratch);
+    const ops::PreparedInput plePrepared = linear.add(
+        step.graph, {.input = h.pleRows, .output = h.gate, .scratch = b.linearScratch}, ple.key,
+        linear.plan(ple.key, rows));
+    linear.add(step.graph, {.input = h.pleRows, .output = h.pleValue, .scratch = b.linearScratch, .prepared = plePrepared},
+               ple.value, linear.plan(ple.value, rows));
     ops::NgramEmbedding::addGate(step.graph, h.gate, h.pleValue, h.streams, ple.keyNorm, ple.queryNorm,
                                  ple.convolutionNorm, h.pleGated, h.pleConvolution, ps, rows);
     // Every sequence's rows after its history in one dispatch, by the step's
@@ -270,7 +318,20 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
                           step.decode ? addDecodeQsa(step, *layer.indexer) : addPrefillQsa(step, *layer.indexer));
       },
       layer.mixer);
-  addMix(step, layer.ffnHyper, b.normalized, true);
+  const ops::LinearPlan ffnUpPlan = linear(step).plan(layer.ffnHyper.up, rows);
+  const bool fuseFfnMoeQ8 = !step.decode && step.moe && step.moe->configuration().int8Passes &&
+                            b.moe.inputCodes && b.moe.inputScales && ffnUpPlan.storageRows() == rows &&
+                            linear(step).canFuseHyperUpMix(ffnUpPlan, layer.ffnHyper.up, geometry_.hiddenSize,
+                                                           geometry_.hyperConnections) &&
+                            ffnUpPlan.configuration().tile == ops::LinearTile::GgufPrefillInt8 &&
+                            !layer.ffnHyper.up.rotation;
+  if (fuseFfnMoeQ8) {
+    addMix(step, layer.ffnHyper, b.normalized, true, nullptr, b.moe.inputCodes, b.moe.inputScales);
+    step.ffn.inputPrepared = true;
+  } else {
+    addMix(step, layer.ffnHyper, b.normalized, true);
+    step.ffn.inputPrepared = false;
+  }
   ops::MoE::addRouting(step.graph, step.ffn, layer.ffn, *step.moe);
 }
 

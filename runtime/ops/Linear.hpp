@@ -449,7 +449,8 @@ public:
                             const LinearPlan &plan, const metal::MetalBuffer &argmaxValues,
                             const metal::MetalBuffer &argmaxIndices) const;
   void addHyperUpMix(metal::CommandGraph &graph, const LinearBuffers &buffers, const Projection &projection,
-                     const LinearPlan &plan, uint32_t hidden, uint32_t streams) const;
+                     const LinearPlan &plan, uint32_t hidden, uint32_t streams,
+                     const metal::MetalBuffer &outCodes = {}, const metal::MetalBuffer &outScales = {}) const;
   // Returns what the scratch table describes after the dispatch.
   PreparedInput add(metal::CommandGraph &graph, LinearBuffers buffers,
                     const Projection &projection, const LinearPlan &plan,

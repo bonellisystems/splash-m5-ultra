@@ -288,6 +288,86 @@ QUANT_PREFILL_INT8_FORMATS(GGUF_PREFILL_INT8_HMIX_FORMATS)
 #undef GGUF_PREFILL_INT8_HMIX_FORMATS
 #undef GGUF_PREFILL_INT8_HMIX_KERNEL
 
+// Fused hyper.up + hyper_connection_mix + inline int8 activation quantization:
+// each 64-column tile is exactly one GGUF_PREFILL_INT8_GROUP, eliminating all 80+ post-hmix
+// gguf_prefill_int8_quantize dispatches across prefill and decode with 0-bit diff.
+#define GGUF_PREFILL_INT8_HMIX_Q8_KERNEL(F, f, tag, TileRows)                                                           \
+  kernel void gguf_prefill_int8_##tag##_##f##_hmix_q8(                                                                  \
+      device const char *codes [[buffer(0)]], device const float2 *scales [[buffer(1)]],                                \
+      device const uchar *w0 [[buffer(2)]], device const uchar *w1 [[buffer(3)]],                                       \
+      device const uchar *meta [[buffer(4)]], device bfloat *output [[buffer(5)]],                                      \
+      device const bfloat *aux [[buffer(6)]], device char *out_codes [[buffer(7)]],                                     \
+      device float2 *out_scales [[buffer(8)]], constant GgufPrefillInt8Params &p [[buffer(9)]],                         \
+      uint2 tid [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],                            \
+      ushort simd_group [[simdgroup_index_in_threadgroup]]) {                                                           \
+    threadgroup bfloat hmix_tg[TileRows * GGUF_TILE_COLUMNS];                                                           \
+    const uint row_tiles = (p.rows + (TileRows - 1u)) / TileRows;                                                       \
+    const uint at = tid.y * GGUF_PREFILL_INT8_WALK + tid.x;                                                             \
+    if (at >= p.column_tiles * row_tiles) return;                                                                       \
+    const uint2 tile = prefill_int8_walk(at, uint2(p.column_tiles, row_tiles));                                         \
+    const uint tile_row0 = tile.y * TileRows;                                                                           \
+    const uint tile_col0 = tile.x * GGUF_TILE_COLUMNS;                                                                  \
+    const uint row_q = simd_group >> 1, col_h = simd_group & 1;                                                         \
+    const uint row_base = tile_row0 + row_q * 32u;                                                                      \
+    const uint hidden = p.out_stride;                                                                                   \
+    const uint stream_width = 4u * hidden;                                                                              \
+    const uint d_base = tile_col0 + col_h * kInt8FragN;                                                                 \
+    if (row_base < p.rows) {                                                                                            \
+      const PrefillInt8Shape shape{p.input_size, p.rows, p.storage_rows, hidden, 0u, p.plane_input_size};               \
+      float4 mix_sum[kInt8RowFrags][4];                                                                                 \
+      _Pragma("unroll")                                                                                                 \
+      for (int i = 0; i < kInt8RowFrags; ++i)                                                                           \
+        _Pragma("unroll")                                                                                               \
+        for (int q = 0; q < 4; ++q) mix_sum[i][q] = float4(0.0f);                                                       \
+      for (uint s = 0; s < 4u; ++s) {                                                                                   \
+        const uint s_off = s * hidden;                                                                                  \
+        prefill_int8_tile_sg<F, true>(                                                                                  \
+            codes, scales, w0, w1, meta, shape, int(row_base), int(s_off + d_base), lane, 1.0f,                         \
+            [&](int i, int q, int m, int n_s, float4 v4) __attribute__((always_inline)) {                               \
+              const float4 nrm = float4(*reinterpret_cast<device const bfloat4 *>(aux + ulong(m) * stream_width + n_s));\
+              const float4 g = float4(bfloat4(v4));                                                                     \
+              const float4 sig =                                                                                        \
+                  float4(splash_sigmoid(g.x), splash_sigmoid(g.y), splash_sigmoid(g.z), splash_sigmoid(g.w));           \
+              const float4 acc = mix_sum[i][q] + nrm * sig;                                                             \
+              if (s == 3u) {                                                                                            \
+                const bfloat4 out4 = bfloat4(acc * 0.25f);                                                              \
+                const uint col_out = uint(n_s) - s_off;                                                                 \
+                *reinterpret_cast<device bfloat4 *>(output + ulong(m) * hidden + col_out) = out4;                       \
+                *reinterpret_cast<threadgroup bfloat4 *>(hmix_tg + uint(m - int(tile_row0)) * GGUF_TILE_COLUMNS +       \
+                                                         (col_out - tile_col0)) = out4;                                 \
+              } else {                                                                                                  \
+                mix_sum[i][q] = acc;                                                                                    \
+              }                                                                                                         \
+            });                                                                                                         \
+      }                                                                                                                 \
+    }                                                                                                                   \
+    threadgroup_barrier(mem_flags::mem_threadgroup);                                                                    \
+    const uint live_rows = min(p.rows - tile_row0, TileRows);                                                           \
+    constexpr uint kSGs = TileRows / 16u;                                                                               \
+    for (uint r = simd_group; r < live_rows; r += kSGs) {                                                               \
+      const threadgroup bfloat *row_bf = hmix_tg + r * GGUF_TILE_COLUMNS;                                               \
+      const bfloat b0 = row_bf[lane], b1 = row_bf[32u + lane];                                                          \
+      const float x0 = float(b0), x1 = float(b1);                                                                       \
+      const Int8Block blk = int8_activation_block(simd_max(max(fabs(x0), fabs(x1))));                                   \
+      const int q0 = int8_activation_code(x0, blk.inverse), q1 = int8_activation_code(x1, blk.inverse);                 \
+      const uint gr = tile_row0 + r;                                                                                    \
+      const ulong at = ulong(gr) * hidden + tile_col0;                                                                  \
+      prefill_int8_store_group_split32(out_codes + at, q0, q1, lane);                                                   \
+      const int sum = simd_sum(q0 + q1);                                                                                \
+      const bool finite = simd_all(!int8_activation_not_finite(b0) && !int8_activation_not_finite(b1));                  \
+      if (lane == 0u) {                                                                                                 \
+        ((device uint2 *)out_scales)[ulong(tile.x) * p.storage_rows + gr] =                                             \
+            uint2(int8_activation_bits(blk.scale, finite), int8_activation_bits(blk.scale * float(sum), finite));       \
+      }                                                                                                                 \
+    }                                                                                                                   \
+  }
+#define GGUF_PREFILL_INT8_HMIX_Q8_FORMATS(F, f)                                                                         \
+  GGUF_PREFILL_INT8_HMIX_Q8_KERNEL(F, f, m64, 64u)                                                                      \
+  GGUF_PREFILL_INT8_HMIX_Q8_KERNEL(F, f, m128, 128u)
+QUANT_PREFILL_INT8_FORMATS(GGUF_PREFILL_INT8_HMIX_Q8_FORMATS)
+#undef GGUF_PREFILL_INT8_HMIX_Q8_FORMATS
+#undef GGUF_PREFILL_INT8_HMIX_Q8_KERNEL
+
 // Fused Target Greedy Argmax LM head: reduces 64 columns per tile in-register via two simd_shuffle_xors
 // and updates SPLASH_TARGET_SAMPLING_SHARDS lock-free ordered-float atomic_ulong slots (0-bit diff to FP32 argmax),
 // eliminating multi-GB FP32 logit DRAM writes and decode_sample_argmax_sharded reads.

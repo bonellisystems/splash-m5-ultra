@@ -341,7 +341,8 @@ void addInt8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, const
   const MoeScratch &scratch = buffers.scratch;
   const uint32_t rows = plan.rows(), hidden = shape.hiddenSize, intermediate = shape.expertIntermediateSize;
   const uint32_t routes = rows * shape.routesPerToken();
-  addGgufPrefillInt8Quantize(graph, buffers.input, scratch.inputCodes, scratch.inputScales, hidden, rows, rows);
+  if (!buffers.inputPrepared)
+    addGgufPrefillInt8Quantize(graph, buffers.input, scratch.inputCodes, scratch.inputScales, hidden, rows, rows);
   if (hidden % 512 == 0) {
     graph.add("moe_gather_int8_512",
               {scratch.inputCodes, scratch.inputScales, scratch.groupedRoutes, scratch.tileDescriptors,

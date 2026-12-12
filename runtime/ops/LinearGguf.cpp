@@ -814,7 +814,8 @@ bool Linear::canFuseHyperUpMix(const LinearPlan &plan, const Projection &p, uint
 }
 
 void Linear::addHyperUpMix(metal::CommandGraph &graph, const LinearBuffers &b, const Projection &p,
-                           const LinearPlan &plan, uint32_t hidden, uint32_t streams) const {
+                           const LinearPlan &plan, uint32_t hidden, uint32_t streams,
+                           const metal::MetalBuffer &outCodes, const metal::MetalBuffer &outScales) const {
   const LinearWorkload w = plan.workload();
   const QuantizedSegment &s = p.blocks().segments.front();
   const uint32_t k = w.matrix.inputSize;
@@ -841,7 +842,18 @@ void Linear::addHyperUpMix(metal::CommandGraph &graph, const LinearBuffers &b, c
       addGgufPrefillInt8Quantize(graph, b.input, b.scratch.input, b.scratch.sums, k, w.rows, storage);
     const bool useM128 = calibration_.cores >= 64 && w.rows >= 512;
     const uint32_t rowTiles = useM128 ? (w.rows + 127u) / 128u : (w.rows + 63u) / 64u;
-    graph.add(std::string(useM128 ? "gguf_prefill_int8_m128_" : "gguf_prefill_int8_m64_") + s.name() + "_hmix",
+    const std::string base = std::string(useM128 ? "gguf_prefill_int8_m128_" : "gguf_prefill_int8_m64_") + s.name();
+    if (outCodes && outScales && hidden % GGUF_PREFILL_INT8_GROUP == 0) {
+      graph.add(base + "_hmix_q8",
+                {b.scratch.input, b.scratch.sums, s.plane0, s.plane1Slot(), s.meta, b.output, b.residual, outCodes,
+                 outScales},
+                GgufPrefillInt8Params{k, w.rows, storage, hidden, 0u, k, columnTiles},
+                {GGUF_PREFILL_INT8_WALK, (columnTiles * rowTiles + GGUF_PREFILL_INT8_WALK - 1) / GGUF_PREFILL_INT8_WALK,
+                 1},
+                {useM128 ? 256u : 128u, 1, 1});
+      return;
+    }
+    graph.add(base + "_hmix",
               {b.scratch.input, b.scratch.sums, s.plane0, s.plane1Slot(), s.meta, b.output, b.residual},
               GgufPrefillInt8Params{k, w.rows, storage, hidden, 0u, k, columnTiles},
               {GGUF_PREFILL_INT8_WALK, (columnTiles * rowTiles + GGUF_PREFILL_INT8_WALK - 1) / GGUF_PREFILL_INT8_WALK,

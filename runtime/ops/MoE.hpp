@@ -478,6 +478,9 @@ struct MoeBuffers final {
   // prompt chunk has no lanes: every row routes.
   uint32_t lanes = 0;
   metal::MetalBuffer laneRows;
+  // When true, scratch.inputCodes and scratch.inputScales already hold the int8 quantization of `input`
+  // (written inline by gguf_prefill_int8_*_hmix_q8).
+  bool inputPrepared = false;
 };
 
 // What a MoE block's combine reads (kernels/shared/moe.metal moe_combine):
