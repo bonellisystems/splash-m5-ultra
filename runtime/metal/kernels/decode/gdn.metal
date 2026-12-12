@@ -42,7 +42,7 @@ constant uint kDecodeSimdgroups = 8;
 
 // The k, v and gates of one value head's rows a lane folds into its state,
 // up to Rows of them: a step's pending rows, or the rows a fold alone folds.
-template <uint HeadDim, uint Rows> struct GdnPendingShared {
+template <uint HeadDim, uint Rows> struct alignas(16) GdnPendingShared {
   bfloat keys[Rows * HeadDim];
   bfloat values[Rows * HeadDim];
   float decay[Rows];
@@ -302,6 +302,43 @@ inline void gdn_fold_rows(thread float (&state)[RowsInFlight][4],
   }
 }
 
+inline float gdn_half_sum(float x) {
+  x += simd_shuffle_xor(x, 1u);
+  x += simd_shuffle_xor(x, 2u);
+  x += simd_shuffle_xor(x, 4u);
+  x += simd_shuffle_xor(x, 8u);
+  return x;
+}
+
+template <uint HeadDim, uint Rows, uint HalfRowsInFlight>
+inline void gdn_fold_rows_bf8(thread float4 (&state_lo)[HalfRowsInFlight],
+                              thread float4 (&state_hi)[HalfRowsInFlight],
+                              threadgroup const GdnPendingShared<HeadDim, Rows> &pending,
+                              uint rows, thread const uint (&value_dim)[HalfRowsInFlight],
+                              uint h_lane) {
+  for (uint token = 0; token < rows; ++token) {
+    const float d = pending.decay[token];
+    const float b = float(pending.beta[token]);
+    const uint4 ku = *reinterpret_cast<threadgroup const uint4 *>(pending.keys + token * HeadDim + h_lane * 8u);
+    const float4 klo = float4(as_type<bfloat4>(ku.xy));
+    const float4 khi = float4(as_type<bfloat4>(ku.zw));
+    float memory[HalfRowsInFlight];
+#pragma unroll
+    for (uint r = 0; r < HalfRowsInFlight; ++r) {
+      state_lo[r] *= d;
+      state_hi[r] *= d;
+      const float4 p = state_lo[r] * klo + state_hi[r] * khi;
+      memory[r] = gdn_half_sum((p.x + p.y) + (p.z + p.w));
+    }
+#pragma unroll
+    for (uint r = 0; r < HalfRowsInFlight; ++r) {
+      const float delta = (float(pending.values[token * HeadDim + value_dim[r]]) - memory[r]) * b;
+      state_lo[r] = fma(klo, delta, state_lo[r]);
+      state_hi[r] = fma(khi, delta, state_hi[r]);
+    }
+  }
+}
+
 // Delta-rule recurrence over 128 state rows, four fp32 columns per lane.
 // RowsInFlight rows advance together to overlap their reductions and
 // arithmetic. The pending rows advance the incoming state to the committed
@@ -329,6 +366,121 @@ inline void gdn_decode_scan(device const State *state_in,
                     Batches % RowsInFlight == 0,
                 "rows in flight tile the slice");
   const uint dv_base = Slices > 1 ? slice * RowsPerSlice : 0u;
+  if constexpr (is_same<State, bfloat>::value && HeadDim == 128u && Rows <= 16u && (Batches % 2u == 0u)) {
+    // 16-lane half-warp 128-bit uint4 (bfloat8) path: doubles memory transaction width to 16B/lane,
+    // processes 2 rows in parallel per simdgroup, and halves batch iterations / reduction depth.
+    constexpr uint HalfRows = (Batches % (2u * RowsInFlight) == 0u) ? RowsInFlight : (Batches / 2u);
+    constexpr uint Step = 2u * HalfRows;
+    const uint hw = lane >> 4u;
+    const uint hl = lane & 15u;
+    const auto base8 = [&](uint batch, uint r) {
+      const uint value_dim = dv_base + (batch + r * 2u + hw) * kDecodeSimdgroups + simd_group;
+      return (ulong(value_head) * HeadDim + value_dim) * HeadDim + hl * 8u;
+    };
+    threadgroup const float *transformed = reinterpret_cast<threadgroup const float *>(shared.queries);
+    float4 state_lo[HalfRows], state_hi[HalfRows];
+#pragma unroll
+    for (uint r = 0; r < HalfRows; ++r) {
+      const uint4 raw = *reinterpret_cast<device const uint4 *>(state_in + base8(0, r));
+      state_lo[r] = float4(as_type<bfloat4>(raw.xy));
+      state_hi[r] = float4(as_type<bfloat4>(raw.zw));
+    }
+    for (uint batch = 0; batch < Batches; batch += Step) {
+      uint value_dim[HalfRows];
+#pragma unroll
+      for (uint r = 0; r < HalfRows; ++r)
+        value_dim[r] = dv_base + (batch + r * 2u + hw) * kDecodeSimdgroups + simd_group;
+      if (pending)
+        gdn_fold_rows_bf8<HeadDim, Rows, HalfRows>(state_lo, state_hi, shared.pending, pending, value_dim, hl);
+      float4 up_lo[HalfRows], up_hi[HalfRows];
+      if (batch + Step < Batches) {
+#pragma unroll
+        for (uint r = 0; r < HalfRows; ++r) {
+          const uint4 raw = *reinterpret_cast<device const uint4 *>(state_in + base8(batch + Step, r));
+          up_lo[r] = float4(as_type<bfloat4>(raw.xy));
+          up_hi[r] = float4(as_type<bfloat4>(raw.zw));
+        }
+      }
+#pragma unroll
+      for (uint r = 0; r < HalfRows; ++r) {
+        const bfloat4 blo = bfloat4(state_lo[r]);
+        const bfloat4 bhi = bfloat4(state_hi[r]);
+        *reinterpret_cast<device uint4 *>(state_out + base8(batch, r)) =
+            uint4(as_type<uint2>(blo), as_type<uint2>(bhi));
+      }
+      constexpr bool kValuesOnce = Rows == 16u;
+      float lane_values[HalfRows];
+      if constexpr (Tree && kValuesOnce) {
+#pragma unroll
+        for (uint r = 0; r < HalfRows; ++r)
+          lane_values[r] = float(shared.values[value_dim[r] * Rows + (hl % Rows)]);
+      }
+      for (uint token = 0; token < Rows; ++token) {
+        if (token == rows) break;
+        float result[HalfRows];
+        if constexpr (Tree) {
+          threadgroup const float4 *q4 =
+              reinterpret_cast<threadgroup const float4 *>(transformed + token * HeadDim + hl * 8u);
+          const float4 qlo = q4[0], qhi = q4[1];
+          const uint row = hl % Rows;
+          const bool on_path = hl < Rows && ((shared.paths[token] >> row) & 1u);
+          const float coefficient = shared.coefficients[token * Rows + row];
+#pragma unroll
+          for (uint r = 0; r < HalfRows; ++r) {
+            const float path_term = on_path
+                                        ? coefficient * (kValuesOnce ? lane_values[r]
+                                                                     : float(shared.values[value_dim[r] * Rows + row]))
+                                        : 0.0f;
+            const float4 p = state_lo[r] * qlo + state_hi[r] * qhi;
+            result[r] = gdn_half_sum(path_term + (p.x + p.y) + (p.z + p.w));
+          }
+        } else {
+          const float d = shared.decay[token];
+          const float b = float(shared.beta[token]);
+          const uint4 ku = *reinterpret_cast<threadgroup const uint4 *>(shared.keys + token * HeadDim + hl * 8u);
+          const uint4 qu = *reinterpret_cast<threadgroup const uint4 *>(shared.queries + token * HeadDim + hl * 8u);
+          const float4 klo = float4(as_type<bfloat4>(ku.xy));
+          const float4 khi = float4(as_type<bfloat4>(ku.zw));
+          const float4 qlo = float4(as_type<bfloat4>(qu.xy));
+          const float4 qhi = float4(as_type<bfloat4>(qu.zw));
+          float memory[HalfRows];
+#pragma unroll
+          for (uint r = 0; r < HalfRows; ++r) {
+            state_lo[r] *= d;
+            state_hi[r] *= d;
+            const float4 p = state_lo[r] * klo + state_hi[r] * khi;
+            memory[r] = gdn_half_sum((p.x + p.y) + (p.z + p.w));
+          }
+#pragma unroll
+          for (uint r = 0; r < HalfRows; ++r) {
+            const float delta = (float(shared.values[value_dim[r] * Rows + token]) - memory[r]) * b;
+            state_lo[r] = fma(klo, delta, state_lo[r]);
+            state_hi[r] = fma(khi, delta, state_hi[r]);
+            const float4 p = state_lo[r] * qlo + state_hi[r] * qhi;
+            result[r] = gdn_half_sum((p.x + p.y) + (p.z + p.w));
+          }
+        }
+        if (hl == 0u) {
+          if constexpr (Slices > 1) {
+            const ulong row_base = (ulong(token) * ValueHeads + out_head) * HeadDim;
+#pragma unroll
+            for (uint r = 0; r < HalfRows; ++r) direct_hidden[row_base + value_dim[r]] = bfloat(result[r]);
+          } else {
+#pragma unroll
+            for (uint r = 0; r < HalfRows; ++r) shared.rows[token * HeadDim + value_dim[r]] = bfloat(result[r]);
+          }
+        }
+      }
+      if (batch + Step < Batches) {
+#pragma unroll
+        for (uint r = 0; r < HalfRows; ++r) {
+          state_lo[r] = up_lo[r];
+          state_hi[r] = up_hi[r];
+        }
+      }
+    }
+    return;
+  }
   const auto base = [&](uint batch, uint r) {
     const uint value_dim = dv_base + (batch + r) * kDecodeSimdgroups + simd_group;
     return (ulong(value_head) * HeadDim + value_dim) * HeadDim + lane * 4;
