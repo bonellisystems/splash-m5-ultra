@@ -139,7 +139,7 @@ inline SplashSparseList splash_sparse_list(device const uint *lists, device cons
 #define SPARSE_SPLIT_BODY(Heads, Group, HeadDim, CacheElement, Located,       \
                           Int8Q, Locations, LocationPages, Places)             \
     constexpr uint Rows = SPLASH_ATTENTION_TILE_ROWS;                          \
-    threadgroup SplashSparseScratch<CacheElement, Rows * Group, HeadDim>       \
+    threadgroup SplashSparseScratch<CacheElement, Rows * Group, HeadDim, Int8Q> \
         scratch;                                                               \
     if (group.y >= params.tiles)                                               \
       return;                                                                  \
