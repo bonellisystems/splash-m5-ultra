@@ -50,8 +50,8 @@
 #define BLOCK_INDEXER_SCORE_ROWS 8u
 #define BLOCK_INDEXER_SCORE_BLOCKS 32u
 #define BLOCK_INDEXER_SCORE_THREADS 256u
-// The select kernel's threads, a threadgroup per row.
-#define BLOCK_INDEXER_SELECT_THREADS 1024u
+// The select kernel's threads, a threadgroup per row (256 = 8 SGs for 4x TG occupancy and cheaper barriers).
+#define BLOCK_INDEXER_SELECT_THREADS 256u
 // How far past a row's own tail block the block lists of the tile that holds
 // it read its bitmap (attention_block_lists, metal/abi/PagedAttention.h): a
 // tile of at most SPLASH_ATTENTION_BLOCK_ROW_BITS rows lists up to its last

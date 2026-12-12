@@ -41,20 +41,17 @@ inline void gdn_fla_stage1_phase(
   threadgroup half *A_h = KV_stage;
   threadgroup half *Tmp_h = KV_stage + C * C;
 
-  // Load K[64, 128] ONCE into KV_stage & compute K @ K^T into registers acc_kk.
-  for (uint idx = tid * 4u; idx < C * D; idx += Threads * 4u) {
-    const uint t = idx / D, d = idx % D;
-    reinterpret_cast<threadgroup half4 *>(KV_stage + idx)[0] =
-        half4(float4(reinterpret_cast<device const bfloat4 *>(k + (ulong(start + t) * KeyHeads + kh) * D + d)[0]));
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
+  // Compute K @ K^T directly from device bfloat (zero 16 KiB KV_stage copy, zero initial barrier, zero bf16->half loss).
+  constexpr int kStride = int(KeyHeads * D);
+  tensor<device bfloat, dextents<int, 2>, tensor_inline> tK_dev(
+      const_cast<device bfloat *>(k + (ulong(start) * KeyHeads + kh) * D), dextents<int, 2>{int(D), int(C)},
+      array<int, 2>{1, kStride});
   tensor<threadgroup half, dextents<int, 2>, tensor_inline> tKV(KV_stage, dextents<int, 2>{int(D), int(C)},
                                                                 array<int, 2>{1, int(D)});
   constexpr auto desc_kk = matmul2d_descriptor(C, C, D, false, true, false, matmul2d_descriptor::mode::multiply);
   matmul2d<desc_kk, execution_simdgroups<4>> op_kk;
-  auto acc_kk = op_kk.template get_destination_cooperative_tensor<decltype(tKV), decltype(tKV), float>();
-  op_kk.run(tKV, tKV, acc_kk);
+  auto acc_kk = op_kk.template get_destination_cooperative_tensor<decltype(tK_dev), decltype(tK_dev), float>();
+  op_kk.run(tK_dev, tK_dev, acc_kk);
 
   tensor<threadgroup half, dextents<int, 2>, tensor_inline> tT(T_h, dextents<int, 2>{int(C), int(C)},
                                                                array<int, 2>{1, int(C)});

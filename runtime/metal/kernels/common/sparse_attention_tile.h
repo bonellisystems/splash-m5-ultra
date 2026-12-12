@@ -194,6 +194,8 @@ inline void splash_sparse_softmax_lane(
   static_assert(LanesPerRow == 2 || LanesPerRow == 4, "a row's lanes shuffle as a pair or a quad");
   const uint fused_row = lane_index / LanesPerRow;
   const uint column = lane_index % LanesPerRow * TokensPerLane;
+  // Pre-multiply score_scale by log2(e) to use native 1-cycle fast::exp2.
+  const float log2_scale = score_scale * 1.4426950408889634f;
   const uint row = min(fused_row / QueryHeadsPerKVHead, active_rows - 1);
   const uint causal_end = first_position + row + 1;
   // Of a tree's block, the row's path, through a list only its rows in
@@ -207,11 +209,18 @@ inline void splash_sparse_softmax_lane(
     if (entry == SplashSparseNoEntry || !((entry >> row) & 1u))
       continue;
     const uint first = (entry >> SPLASH_ATTENTION_BLOCK_ROW_BITS) * SplashSparseBlockTokens;
+    if (!tree.rows) {
+      const uint bm = (first + SplashSparseBlockTokens <= causal_end)
+                          ? ((1u << SplashSparseBlockTokens) - 1u)
+                          : (first < causal_end ? ((1u << (causal_end - first)) - 1u) : 0u);
+      allowed |= bm << (slot * SplashSparseBlockTokens);
+    } else {
 #pragma unroll
-    for (uint t = 0; t < SplashSparseBlockTokens; ++t)
-      if (first + t < causal_end &&
-          (first + t < anchor || ((ancestors >> min(first + t - anchor, 31u)) & 1u)))
-        allowed |= 1u << (slot * SplashSparseBlockTokens + t);
+      for (uint t = 0; t < SplashSparseBlockTokens; ++t)
+        if (first + t < causal_end &&
+            (first + t < anchor || ((ancestors >> min(first + t - anchor, 31u)) & 1u)))
+          allowed |= 1u << (slot * SplashSparseBlockTokens + t);
+    }
   }
   threadgroup const vec<Score, 4> *scores4 =
       reinterpret_cast<threadgroup const vec<Score, 4> *>(scores + fused_row * Tokens + column);
@@ -221,8 +230,8 @@ inline void splash_sparse_softmax_lane(
     low *= ks4[0];
     high *= ks4[1];
   }
-  low *= score_scale;
-  high *= score_scale;
+  low *= log2_scale;
+  high *= log2_scale;
   float score[TokensPerLane] = {
       (allowed & 1u) ? low.x : -INFINITY,   (allowed & 2u) ? low.y : -INFINITY,
       (allowed & 4u) ? low.z : -INFINITY,   (allowed & 8u) ? low.w : -INFINITY,
@@ -234,7 +243,7 @@ inline void splash_sparse_softmax_lane(
   for (uint j = 0; j < TokensPerLane; ++j)
     local_max = max(local_max, score[j]);
   local_max = max(local_max, simd_shuffle_xor(local_max, 1));
-  if (LanesPerRow == 4)
+  if constexpr (LanesPerRow == 4)
     local_max = max(local_max, simd_shuffle_xor(local_max, 2));
   const float previous_max = row_max[fused_row];
   const float next_max = max(previous_max, local_max);
@@ -242,16 +251,16 @@ inline void splash_sparse_softmax_lane(
   float local_sum = 0.0f;
 #pragma unroll
   for (uint j = 0; j < TokensPerLane; ++j) {
-    probability[j] = (allowed >> j) & 1u ? fast::exp(score[j] - next_max) : 0.0f;
+    probability[j] = (allowed >> j) & 1u ? fast::exp2(score[j] - next_max) : 0.0f;
     local_sum += probability[j];
   }
   local_sum += simd_shuffle_xor(local_sum, 1);
-  if (LanesPerRow == 4)
+  if constexpr (LanesPerRow == 4)
     local_sum += simd_shuffle_xor(local_sum, 2);
   if (column == 0) {
     const float scale = next_max == -INFINITY || next_max == previous_max
                             ? 1.0f
-                            : fast::exp(previous_max - next_max);
+                            : fast::exp2(previous_max - next_max);
     previous_scale[fused_row] = scale;
     row_sum[fused_row] = row_sum[fused_row] * scale + local_sum;
     row_max[fused_row] = next_max;
@@ -301,8 +310,9 @@ inline void splash_sparse_softmax_lane_interior(
     low *= ks4[0];
     high *= ks4[1];
   }
-  low *= score_scale;
-  high *= score_scale;
+  const float log2_scale = score_scale * 1.4426950408889634f;
+  low *= log2_scale;
+  high *= log2_scale;
   float4 m = max(low, high);
   float local_max = max(max(m.x, m.y), max(m.z, m.w));
   local_max = max(local_max, simd_shuffle_xor(local_max, 1));
@@ -310,8 +320,8 @@ inline void splash_sparse_softmax_lane_interior(
     local_max = max(local_max, simd_shuffle_xor(local_max, 2));
   const float previous_max = row_max[fused_row];
   const float next_max = max(previous_max, local_max);
-  float4 plo = fast::exp(low - next_max);
-  float4 phi = fast::exp(high - next_max);
+  float4 plo = fast::exp2(low - next_max);
+  float4 phi = fast::exp2(high - next_max);
   float local_sum = 0.0f;
   local_sum += plo.x; local_sum += plo.y; local_sum += plo.z; local_sum += plo.w;
   local_sum += phi.x; local_sum += phi.y; local_sum += phi.z; local_sum += phi.w;
@@ -321,7 +331,7 @@ inline void splash_sparse_softmax_lane_interior(
   if (column == 0) {
     const float scale = next_max == -INFINITY || next_max == previous_max
                             ? 1.0f
-                            : fast::exp(previous_max - next_max);
+                            : fast::exp2(previous_max - next_max);
     previous_scale[fused_row] = scale;
     row_sum[fused_row] = row_sum[fused_row] * scale + local_sum;
     row_max[fused_row] = next_max;
@@ -375,7 +385,7 @@ inline void splash_sparse_attention_tile(
   constexpr uint AllRows = (1u << RowsPerTile) - 1u;
   const uint active_mask = (1u << active_rows) - 1u;
   constexpr uint PageBlocks = SplashKvPageTokens / SplashSparseBlockTokens;
-  constexpr bool DirectCapable = !Quantized && Blocks == PageBlocks;
+  constexpr bool DirectCapable = (Blocks == PageBlocks);
   static_assert(RowsPerTile <= SPLASH_ATTENTION_BLOCK_ROW_BITS, "an entry has a bit per row");
   static_assert(!Int8Queries || (Quantized && M == 64 && N == 32), "INT8 sparse queries require int8 KV with M=64, N=32");
   const uint per_split = splash_sparse_split_entries(count, splits);
@@ -488,8 +498,15 @@ inline void splash_sparse_attention_tile(
     if constexpr (DirectCapable) {
       if (scratch.contiguous != 0u) {
         // All Blocks=8 slots form one contiguous 32-token KV page: consume
-        // device K and V directly with zero TGEM gather copies and 1 fewer barrier.
+        // device K and V directly (for both BF16 and INT8 KV) with zero TGEM
+        // gather copies and 1 fewer barrier.
         const SplashKvPageTensors<CacheElement> tensors = addressing.page(scratch.pages[0]);
+        if constexpr (Quantized) {
+          if (thread_index < N) {
+            scratch.key_scales[thread_index] = tensors.key_scales[thread_index];
+            scratch.value_scales[thread_index] = tensors.value_scales[thread_index];
+          }
+        }
         auto kt = tensor(tensors.keys, extents<int, D, N>(), array<int, 2>{1, D});
         auto step_scores = qk.template get_destination_cooperative_tensor<
             decltype(q0), decltype(kt), Score>();
@@ -589,7 +606,9 @@ inline void splash_sparse_attention_tile(
                        array<int, 2>{1, D});
   running.store(target.slice<D, M>(0, 0));
   if (thread_index < M) {
-    statistics[(slot * M + thread_index) * 2] = scratch.row_max[thread_index];
+    // Convert log2-scaled row_max back to natural-log units for splash_attention_combine_splits.
+    const float m_log2 = scratch.row_max[thread_index];
+    statistics[(slot * M + thread_index) * 2] = (m_log2 == -INFINITY) ? -INFINITY : (m_log2 * 0.6931471805599453f);
     statistics[(slot * M + thread_index) * 2 + 1] = scratch.row_sum[thread_index];
   }
 }

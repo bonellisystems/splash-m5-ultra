@@ -120,10 +120,16 @@ void BlockIndexer::addSelect(metal::CommandGraph &graph, metal::MetalBuffer quer
   for (uint32_t offset = 0; offset < sequence.rows; offset += scoreRows) {
     params.row_offset = offset;
     params.rows = std::min(scoreRows, sequence.rows - offset);
-    graph.add("block_indexer_score", {queries, sequence.indexTable, scores}, params,
-              {(blocks + BLOCK_INDEXER_SCORE_BLOCKS - 1) / BLOCK_INDEXER_SCORE_BLOCKS,
-               (params.rows + BLOCK_INDEXER_SCORE_ROWS - 1) / BLOCK_INDEXER_SCORE_ROWS, 1},
-              {BLOCK_INDEXER_SCORE_THREADS, 1, 1});
+    if (params.rows >= 64u) {
+      graph.add("block_indexer_score_wide", {queries, sequence.indexTable, scores}, params,
+                {(blocks + BLOCK_INDEXER_SCORE_BLOCKS - 1) / BLOCK_INDEXER_SCORE_BLOCKS, (params.rows + 63u) / 64u, 1},
+                {BLOCK_INDEXER_SCORE_THREADS, 1, 1});
+    } else {
+      graph.add("block_indexer_score", {queries, sequence.indexTable, scores}, params,
+                {(blocks + BLOCK_INDEXER_SCORE_BLOCKS - 1) / BLOCK_INDEXER_SCORE_BLOCKS,
+                 (params.rows + BLOCK_INDEXER_SCORE_ROWS - 1) / BLOCK_INDEXER_SCORE_ROWS, 1},
+                {BLOCK_INDEXER_SCORE_THREADS, 1, 1});
+    }
     graph.add("block_indexer_select", {scores, mask}, params, {params.rows, 1, 1},
               {BLOCK_INDEXER_SELECT_THREADS, 1, 1});
   }

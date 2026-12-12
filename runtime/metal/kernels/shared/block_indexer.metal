@@ -362,6 +362,74 @@ inline void indexer_load_index(threadgroup IndexerScoreTile &tile, device const 
   }
 }
 
+struct IndexerWideScoreTile {
+  alignas(16) bfloat k_tg[kScoreBlocks * kDimension];
+  alignas(16) float red[8][4u * kHeads * kScoreBlocks];
+};
+
+// Wide 64-row x 32-block prefill score tile: loads 32 pooled block keys (8 KiB) ONCE across 64 query rows
+// (8x DRAM reduction on index keys vs kScoreRows=8), reads queries directly from device memory (zero tile.q copy),
+// and reduces 4 heads per simdgroup without threadgroup-wide barriers.
+kernel void block_indexer_score_wide(device const bfloat *queries [[buffer(0)]],
+                                     device const SplashKvPage *index_table [[buffer(1)]],
+                                     device float *scores [[buffer(2)]],
+                                     constant BlockIndexerSequenceParams &p [[buffer(3)]],
+                                     uint2 group [[threadgroup_position_in_grid]],
+                                     uint tid [[thread_index_in_threadgroup]],
+                                     uint lane [[thread_index_in_simdgroup]],
+                                     uint sg [[simdgroup_index_in_threadgroup]]) {
+  constexpr uint kWideRows = 64u;
+  constexpr uint kRowsPerPass = 4u;
+  constexpr uint kM = kRowsPerPass * kHeads; // 16
+  constexpr uint kN = kScoreBlocks;          // 32
+  threadgroup IndexerWideScoreTile tile;
+  const uint row0 = group.y * kWideRows, block0 = group.x * kN;
+  if (row0 >= p.rows) return;
+  const uint last = min(p.rows, row0 + kWideRows);
+  const uint complete = (p.first_position + p.row_offset + last) / kBlock;
+  if (block0 >= complete || complete <= p.top_blocks) return;
+  for (uint chunk = tid; chunk < kN * kScoreChunks; chunk += kScoreThreads) {
+    const uint block = block0 + chunk / kScoreChunks;
+    uint4 data = 0;
+    if (block < complete)
+      data = reinterpret_cast<device const uint4 *>(
+          indexer_block_key(index_table, p.index_offset, block))[chunk % kScoreChunks];
+    reinterpret_cast<threadgroup uint4 *>(tile.k_tg)[chunk] = data;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> tK(tile.k_tg, dextents<int, 2>{int(kDimension), int(kN)},
+                                                                 array<int, 2>{1, int(kDimension)});
+  tensor<threadgroup float, dextents<int, 2>, tensor_inline> tR(tile.red[sg], dextents<int, 2>{int(kN), int(kM)},
+                                                                array<int, 2>{1, int(kN)});
+  constexpr auto desc =
+      matmul2d_descriptor(kM, kN, kDimension, false, true, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<desc, execution_simdgroup> op;
+  const float inv_sqrt_d = 1.0f / sqrt(float(kDimension));
+  for (uint pass = 0u; pass < 2u; ++pass) {
+    const uint r0 = row0 + (pass * 8u + sg) * kRowsPerPass;
+    if (r0 >= p.rows) continue;
+    const uint safe_r0 = min(r0, p.rows - kRowsPerPass);
+    auto tQ = tensor(const_cast<device bfloat *>(queries + (ulong(p.row_offset) + safe_r0) * kHeads * kDimension),
+                     extents<int, kDimension, kM>(), array<int, 2>{1, int(kDimension)});
+    auto dots = op.template get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
+    op.run(tQ, tK, dots);
+    dots.store(tR);
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (block0 + lane < complete) {
+#pragma unroll
+      for (uint r = 0u; r < kRowsPerPass; ++r) {
+        const uint row_out = safe_r0 + r;
+        if (row_out < r0 || row_out >= p.rows) continue;
+        float sc = 0.0f;
+#pragma unroll
+        for (uint h = 0u; h < kHeads; ++h) sc += max(tile.red[sg][(r * kHeads + h) * kN + lane], 0.0f);
+        scores[ulong(row_out) * p.score_stride + block0 + lane] = sc * inv_sqrt_d;
+      }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+  }
+}
+
 // Threadgroup per tile of kScoreRows rows of a prompt sequence's batch by
 // kScoreBlocks blocks: each row's scores of the tile's complete blocks, in
 // the score scratch's rows from the batch's first; a tile past the batch's
