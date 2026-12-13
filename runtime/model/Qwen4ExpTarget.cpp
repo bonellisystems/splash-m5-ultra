@@ -156,6 +156,12 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
     downPrepared = ops::HyperConnection::addNormPrefillInt8(
         step.graph, h.streams, hyper.norm, hyper.inject, h.normalized, h.weights, hs, step.rows, scratch,
         downPlan.storageRows(), combines ? h.branch : metal::MetalBuffer{});
+  } else if (ops::Linear::isPlain8Projection(hyper.down) &&
+             hs.streams == HYPER_CONNECTION_MAXIMUM_STREAMS &&
+             hyper_connection_norm_compiled(hs.hidden)) {
+    downPrepared = ops::HyperConnection::addNormPlain8(
+        step.graph, h.streams, hyper.norm, hyper.inject, h.normalized, h.weights, hs, step.rows, scratch,
+        combines ? h.branch : metal::MetalBuffer{});
   } else {
     ops::HyperConnection::addNorm(step.graph, h.streams, hyper.norm, hyper.inject, h.normalized, h.weights, hs,
                                   step.rows, combines ? h.branch : metal::MetalBuffer{});

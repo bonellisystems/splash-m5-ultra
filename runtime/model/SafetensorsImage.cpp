@@ -671,7 +671,7 @@ private:
   // compressed-tensors' (floatQuantized) is the one their tensor types state.
   std::optional<TensorRows> quantized(const std::string &module, uint64_t rows, uint64_t columns,
                                       uint64_t experts = 1) const {
-    if (experts == 1 && checkpoint_.find(module + ".weight_scale")) return floatQuantized(module, rows, columns);
+    if (checkpoint_.find(module + ".weight_scale")) return floatQuantized(module, rows, columns, experts);
     if (experts > 1 && checkpoint_.find(module + "_weight")) return releaseExperts(module, rows, columns, experts);
     const SourceTensor &codes = checkpoint_.require(module + ".weight");
     const SourceTensor *scales = checkpoint_.find(module + ".scales");
@@ -744,7 +744,7 @@ private:
   // columns] with an F32 or BF16 weight_scale g, the tensor's or (the
   // channel strategy of compressed-tensors) each row's. Input scales, which
   // scale activations, play no part in weights-only kernels.
-  TensorRows floatQuantized(const std::string &module, uint64_t rows, uint64_t columns) const {
+  TensorRows floatQuantized(const std::string &module, uint64_t rows, uint64_t columns, uint64_t experts = 1) const {
     const bool packed = checkpoint_.find(module + ".weight_packed") != nullptr;
     const std::string codes = module + (packed ? ".weight_packed" : ".weight");
     const SourceTensor &weight = checkpoint_.require(codes);
@@ -752,25 +752,37 @@ private:
     const SourceTensor *scale = nullptr;
     bool perRow = false;
     uint32_t format;
-    if (weight.dtype == "U8") {
+    if (weight.dtype == "U8" && experts == 1) {
       format = nvfp4Form(columns);
       require(codes, {"U8"}, {rows, columns / 2});
       source.scales = &require(module + ".weight_scale", {"F8_E4M3"}, {rows, columns / 16});
       scale = &scalar(module + (packed ? ".weight_global_scale" : ".weight_scale_2"), {"F32"});
-    } else if (weight.dtype == "F8_E4M3" && !packed) {
+    } else if (weight.dtype == "F8_E4M3" && !packed && experts == 1) {
       format = GGUF_FMT_FP8;
       require(codes, {"F8_E4M3"}, {rows, columns});
       perRow = checkpoint_.require(module + ".weight_scale").shape == std::vector<uint64_t>{rows, 1};
       scale = perRow ? &require(module + ".weight_scale", {"F32", "BF16"}, {rows, 1})
                      : &scalar(module + ".weight_scale", {"F32", "BF16"});
+    } else if (weight.dtype == "I8" && !packed) {
+      format = GGUF_FMT_PLAIN8;
+      std::vector<uint64_t> wShape{rows, columns};
+      std::vector<uint64_t> sShape{rows, 1};
+      if (experts > 1) {
+        wShape.insert(wShape.begin(), experts);
+        sShape.insert(sShape.begin(), experts);
+      }
+      require(codes, {"I8"}, wShape);
+      perRow = true;
+      scale = &require(module + ".weight_scale", {"F32", "BF16"}, sShape);
     } else {
-      throw WeightStoreError(codes + " is " + weight.dtype + "; Splash loads NVFP4 (U8 codes) and FP8 (F8_E4M3 "
-                             "values) as Model Optimizer and compressed-tensors store them");
+      throw WeightStoreError(codes + " is " + weight.dtype + "; Splash loads NVFP4 (U8 codes), FP8 (F8_E4M3 "
+                             "values) and PLAIN8 (I8 values)");
     }
     requireWholeBlocks(module, format, columns);
-    TensorRows result{module, kQuantFormats[format].ggml_type, 0, rows, ggufRowBytes(kQuantFormats[format], columns),
-                      {}, weight.file, source};
-    result.scale = {scale->file, scale->offset, scale->bytes, perRow ? 1 : rows, scale->dtype == "BF16", packed};
+    TensorRows result{module, kQuantFormats[format].ggml_type, 0, experts * rows,
+                      ggufRowBytes(kQuantFormats[format], columns), {}, weight.file, source};
+    result.scale = {scale->file, scale->offset, scale->bytes, perRow ? 1 : experts * rows, scale->dtype == "BF16",
+                    packed};
     return result;
   }
 

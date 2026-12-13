@@ -607,6 +607,19 @@ QUANT_AFFINE_GROUPS(2) QUANT_AFFINE_GROUPS(3) QUANT_AFFINE_GROUPS(4) QUANT_AFFIN
 QUANT_AFFINE_GROUPS(8)
 #undef QUANT_AFFINE_GROUPS
 
+// PLAIN8: per-channel symmetric INT8; dedicated full-K NAX kernels in plain8.metal consume contiguous row-major
+// plane0 [N][K] int8_t + meta [N] float scales directly. This stub satisfies QUANT_FORMATS static_asserts.
+struct FmtPlain8 {
+  QUANT_FORMAT(GGUF_FMT_PLAIN8, QuantInt8, 0, 32 * MetaGroups, false);
+  struct Payload { uint4 a; uint4 b; }; typedef uint2 Chunk; typedef float Meta; typedef float Scale;
+  static Payload load(device uchar *p0, device uchar *) { return {*((device uint4 *)p0), *((device uint4 *)(p0 + 16))}; }
+  static Meta loadMeta(device uchar *m) { return *((device float *)m); }
+  static Chunk chunk(Payload w, ushort c) { const uint4 h = c < 2 ? w.a : w.b; return (c & 1) ? h.zw : h.xy; }
+  static Chunk loadChunk(device uchar *p0, device uchar *, ushort c) { return *((device uint2 *)(p0 + 8 * c)); }
+  static uint2 values(Chunk q) { return q; }
+  static QuantCoef coef(Meta g, ushort) { return {float2(g)}; }
+};
+
 #undef QUANT_FORMAT
 
 // Every format as X(format type, kernel name token), the token being its kQuantFormats name: the formats of the
@@ -621,7 +634,7 @@ QUANT_AFFINE_GROUPS(8)
   X(FmtAF8G32, af8g32) X(FmtAF8G64, af8g64) X(FmtAF8G128, af8g128) X(FmtNVFP4, nvfp4) X(FmtFP8, fp8)            \
   X(FmtQ50, q50) X(FmtQ51, q51) X(FmtBF16, bf16) X(FmtQ20, q20) X(FmtNVFP464, nvfp464) X(FmtMXFP8, mxfp8)      \
   X(FmtBF1664, bf1664)
-#define QUANT_FORMATS(X) QUANT_REGISTER_FORMATS(X) X(FmtF16, f16) X(FmtF1664, f1664)
+#define QUANT_FORMATS(X) QUANT_REGISTER_FORMATS(X) X(FmtF16, f16) X(FmtF1664, f1664) X(FmtPlain8, plain8)
 
 // Runs body(F()) with the format type of run-time format id `format` (GGUF_FMT_*), for kernels whose tiles pick
 // their tensor, and so its format, at run time: any format (quant_format_switch), or one of the register tile's

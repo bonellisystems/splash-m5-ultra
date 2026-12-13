@@ -196,6 +196,16 @@ static inline void gguf_repack_group(device const uchar *row, uint fmt, uint G, 
       if (j == 0) for (uint i = 0; i < f.meta_bytes; ++i) meta[i] = blk[i];
       break;
     }
+    case GGUF_FMT_PLAIN8: {
+      // Contiguous row-major [N][K] int8_t in plane0 + per-row float scale at stride (G / 8) floats in meta_plane
+      // so dense projections, resident experts, streamed experts, and moe_gguf_planes all address identically.
+      device const uint4 *src4 = (device const uint4 *)(blk + QUANT_PLAIN8_VALUES + 32u * j);
+      device uint4 *dst4 = (device uint4 *)(plane0 + (ulong(n) * G + g) * 32u);
+      dst4[0] = src4[0];
+      dst4[1] = src4[1];
+      if (g == 0u) ((device float *)meta_plane)[ulong(n) * (G / 8u)] = *((device const float *)blk);
+      break;
+    }
     case GGUF_FMT_BF16: case GGUF_FMT_F16: case GGUF_FMT_BF1664: case GGUF_FMT_F1664: {
       // 256 values (64 in the 64-element forms), stored in linear element order [0..31] within each group
       // so Apple10 NAX matmul2d can consume plane0 directly from device memory without staging; no scale: g = 1

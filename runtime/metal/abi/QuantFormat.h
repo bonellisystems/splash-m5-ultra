@@ -140,7 +140,8 @@
 #define GGUF_FMT_MXFP8 45u
 #define GGUF_FMT_BF1664 46u
 #define GGUF_FMT_F1664 47u
-#define GGUF_FMT_COUNT 48u
+#define GGUF_FMT_PLAIN8 48u
+#define GGUF_FMT_COUNT 49u
 
 // The tensor type an image descriptor names for an MLX affine format: no GGUF
 // type is of this form.
@@ -155,6 +156,9 @@
 // "F164"), whose native blocks are 64 of a GGUF tensor's 16-bit values.
 #define QUANT_BF1664_TYPE 0x42463634u
 #define QUANT_F1664_TYPE 0x46313634u
+// Per-channel symmetric INT8 ("PLN8"): contiguous row-major [N][K] int8_t in plane0 + [N] float scales in meta.
+#define QUANT_PLAIN8_TYPE 0x504C4E38u
+#define QUANT_PLAIN8_VALUES 4u
 // Byte offsets in NVFP4's native block (its scales at 0) and FP8's (its g at 0).
 #define QUANT_NVFP4_G 16u
 #define QUANT_NVFP4_CODES 20u
@@ -227,6 +231,8 @@ QUANT_CONSTANT QuantFormat kQuantFormats[GGUF_FMT_COUNT] = {
     // BF16's and F16's forms of 64-element blocks; meta: g, which the repack writes.
     {QUANT_BF1664_TYPE, 64, 128, 64, 0, 4, 2, "bf1664"},
     {QUANT_F1664_TYPE, 64, 128, 64, 0, 4, 2, "f1664"},
+    // Per-channel symmetric INT8: native block {float scale, int8_t[256]}; plane0 stores row-major [N][K] int8_t.
+    {QUANT_PLAIN8_TYPE, 256, 260, 32, 0, 4, 8, "plain8"},
 };
 
 // The format that stores a GGUF tensor type (or a loader's);
@@ -258,7 +264,7 @@ inline constexpr uint32_t quant_affine_bits(uint32_t format) { return (kQuantFor
 inline constexpr bool quant_loader_format(uint32_t format) {
   return quant_affine_format(format) || format == GGUF_FMT_NVFP4 || format == GGUF_FMT_NVFP464 ||
          format == GGUF_FMT_FP8 || format == GGUF_FMT_MXFP8 || format == GGUF_FMT_BF1664 ||
-         format == GGUF_FMT_F1664;
+         format == GGUF_FMT_F1664 || format == GGUF_FMT_PLAIN8;
 }
 // The format of a 16-bit float tensor's planes (GGUF_FMT_BF16 or
 // GGUF_FMT_F16) of `columns` inputs: its own, or its form of 64-element
@@ -272,8 +278,9 @@ inline constexpr uint32_t quant_float16_form(uint32_t format, uint64_t columns) 
 // every format's but F16's (either form), whose 11-bit significands bf16 does
 // not hold. An id no format names, as a float segment's, is none.
 inline constexpr bool quant_register_format(uint32_t format) {
-  return format < GGUF_FMT_COUNT && format != GGUF_FMT_F16 && format != GGUF_FMT_F1664;
+  return format < GGUF_FMT_COUNT && format != GGUF_FMT_F16 && format != GGUF_FMT_F1664 && format != GGUF_FMT_PLAIN8;
 }
+inline constexpr bool quant_plain8_format(uint32_t format) { return format == GGUF_FMT_PLAIN8; }
 // Whether the int8 decode tiles (kernels/shared/gguf_linear.metal
 // gguf_decode_int8_*) take a format: PQ2_0, whose two-bit codes q stand for
 // q - 1, exact in int8, with one d per 128-input block.

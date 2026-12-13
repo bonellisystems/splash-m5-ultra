@@ -118,6 +118,41 @@ PreparedInput HyperConnection::addNormPrefillInt8(metal::CommandGraph &graph, me
   return {std::move(normalized), LinearInput::PrefillInt8};
 }
 
+PreparedInput HyperConnection::addNormPlain8(metal::CommandGraph &graph, metal::MetalBuffer streams,
+                                             const NormWeights &norm, metal::MetalBuffer inject,
+                                             metal::MetalBuffer normalized, metal::MetalBuffer weights,
+                                             HyperShape shape, uint32_t rows, LinearScratch scratch,
+                                             metal::MetalBuffer branch) {
+  requireShape(shape);
+  if (shape.streams != HYPER_CONNECTION_MAXIMUM_STREAMS || !hyper_connection_norm_compiled(shape.hidden))
+    throw std::invalid_argument("no hyper-connection norm kernel for the shape");
+  if (!norm.float32) throw std::invalid_argument("the hyper-connection norm is not F32");
+  const bool injects = static_cast<bool>(inject), combines = static_cast<bool>(branch);
+  requireBytes(streams, streamBytes(shape, rows), "hyper-connection streams");
+  requireBytes(norm.buffer, norm.bytes(shape.width()), "hyper-connection norm");
+  requireBytes(normalized, bfloat16Bytes(rows, shape.width()), "hyper-connection normalized");
+  requireBytes(scratch.input, uint64_t{rows} * shape.width(), "plain8 hyper codes");
+  requireBytes(scratch.sums, uint64_t{rows} * shape.streams * sizeof(float), "plain8 hyper scales");
+  if (injects)
+    requireBytes(inject, uint64_t{shape.streams} * shape.width() * sizeof(float), "hyper-connection injection");
+  if (injects || combines) requireBytes(weights, weightBytes(shape, rows), "hyper-connection weight");
+  if (combines) requireBytes(branch, bfloat16Bytes(rows, shape.hidden), "hyper-connection branch");
+  std::vector<metal::MetalBuffer> bindings{std::move(streams),
+                                           norm.buffer,
+                                           injects ? inject : norm.buffer,
+                                           normalized,
+                                           injects || combines ? weights : norm.buffer,
+                                           combines ? branch : norm.buffer,
+                                           scratch.input,
+                                           scratch.sums};
+  const bool quarters = injects && rows <= HYPER_CONNECTION_NORM_QUARTER_ROWS;
+  const std::string kernel = std::string(combines ? "hyper_connection_combine_norm_" : "hyper_connection_norm_") +
+                             (quarters ? "quarters_plain8_" : "loaded_plain8_") + std::to_string(shape.hidden);
+  graph.add(kernel, std::move(bindings), hyperParams(shape, rows, injects), {rows, 1, 1},
+            {quarters ? HYPER_CONNECTION_NORM_QUARTER_THREADS : kThreads, 1, 1});
+  return {std::move(normalized), LinearInput::PrefillInt8};
+}
+
 PreparedInput HyperConnection::addLow(metal::CommandGraph &graph, metal::MetalBuffer low, HyperShape shape,
                                       uint32_t rows, LinearScratch scratch, LinearInput layout) {
   requireShape(shape);

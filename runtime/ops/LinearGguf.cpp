@@ -5,6 +5,8 @@
 
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Gguf.h"
+#include "metal/abi/HyperConnection.h"
+#include "metal/abi/Plain8.h"
 #include "ops/BufferExtent.hpp"
 #include "ops/KernelSelection.hpp"
 
@@ -170,7 +172,7 @@ void LinearPlan::requireConfiguration() const {
   const bool decodeTiles = workload_.rows <= kMaximumStagedRows;
   if (c.spread && c.tile != LinearTile::GgufStaged)
     throw std::invalid_argument("only the staged block tile spreads its walks");
-  if (workload_.epilogue == LinearEpilogue::HyperLow && c.tile != LinearTile::GgufColumn &&
+  if (workload_.epilogue == LinearEpilogue::HyperLow && !plain8_ && c.tile != LinearTile::GgufColumn &&
       c.tile != LinearTile::GgufMatrix)
     throw std::invalid_argument("only the column and matrix block tiles run the hyper-connection low step");
   if (c.oneGateUpPass && ((c.tile != LinearTile::GgufStaged && c.tile != LinearTile::GgufColumn) ||
@@ -299,6 +301,131 @@ LinearScratchSize Linear::ggufDecodeScratchSize(LinearWorkload w, const UnitForm
   for (const LinearConfig &config : decodeConfigurations(calibration_, int8Activations_, step_, selected, unit))
     size.include(LinearPlan(w, config).scratchSize());
   return size;
+}
+
+bool Linear::isPlain8Projection(const Projection &p) noexcept {
+  if (p.rotation) return false;
+  bool anyQuantized = false;
+  for (const QuantizedSegment &s : p.blocks().segments) {
+    if (s.isFloat()) continue;
+    if (!quant_plain8_format(s.formatId)) return false;
+    anyQuantized = true;
+  }
+  return anyQuantized;
+}
+
+PreparedInput Linear::addPlain8(metal::CommandGraph &graph, const LinearBuffers &b, const Projection &p,
+                                const LinearPlan &plan, const Projection *gate) const {
+  const LinearWorkload w = plan.workload();
+  const auto [n, k] = w.matrix;
+  requireSegments(p, w.matrix);
+  if (gate) requireSegments(*gate, w.matrix);
+  // Use 4-quarter activation scales on hyper.down (K=8192, 4 HC streams) at all row counts,
+  // AND on out_proj/o_proj (K=4096) in B1/decode split mode (rows <= 32, zero cost since splits=4 aligns with quarters!).
+  const bool useS4 = (k >= 8192u && k % 1024u == 0u) || (w.rows <= 32u && k >= 4096u && k % 1024u == 0u);
+  requireBytes(b.scratch.input, uint64_t{w.rows} * k, "plain8 scratch codes");
+  requireBytes(b.scratch.sums, uint64_t{w.rows} * (useS4 ? 4u : 1u) * sizeof(float), "plain8 scratch scales");
+
+  const std::vector<QuantizedSegment> &segments = p.blocks().segments;
+  if (std::any_of(segments.begin(), segments.end(), [](const QuantizedSegment &s) { return s.isFloat(); }))
+    addGgufFloatSegments(graph, b, p, plan);
+
+  if (b.prepared.layout != LinearInput::PrefillInt8 || !b.prepared.source.sameView(b.input)) {
+    if (useS4) {
+      graph.add("plain8_quantize_rows_s4", {b.input, b.scratch.input, b.scratch.sums}, Plain8QuantParams{k, w.rows},
+                {w.rows, 1, 1}, {128, 1, 1});
+    } else if (k == 256u) {
+      graph.add("plain8_quantize_rows_k256", {b.input, b.scratch.input, b.scratch.sums}, Plain8QuantParams{k, w.rows},
+                {(w.rows + 3u) / 4u, 1, 1}, {128, 1, 1});
+    } else {
+      graph.add("plain8_quantize_rows", {b.input, b.scratch.input, b.scratch.sums}, Plain8QuantParams{k, w.rows},
+                {w.rows, 1, 1}, {128, 1, 1});
+    }
+  }
+
+  const auto dispatchSegment = [&](const QuantizedSegment &s, uint32_t planeInputs, LinearEpilogue ep,
+                                   const metal::MetalBuffer &output, const metal::MetalBuffer &aux) {
+    const uint32_t cols64 = s.outputSize / 64u;
+    const uint32_t pK = planeInputs ? planeInputs : k;
+    if (plan.destination() == FloatOutput::Float32) {
+      const uint32_t bm = w.rows <= 32u ? 16u : w.rows <= 128u ? 64u : 128u;
+      const uint32_t rowTiles = (w.rows + bm - 1u) / bm;
+      const metal::DispatchSize grid =
+          bm >= 64u ? metal::DispatchSize{16u, (cols64 * rowTiles + 15u) / 16u, 1u}
+                    : metal::DispatchSize{cols64, rowTiles, 1u};
+      graph.add("plain8_gemm_" + std::to_string(bm) + "x64_f32",
+                {b.scratch.input, b.scratch.sums, s.plane0, s.meta, output},
+                Plain8GemmParams{k, w.rows, n, s.columnOffset, pK, s.outputSize, 1u, 0u}, grid, {128, 1, 1});
+      return;
+    }
+    const char epChar = epilogueSuffix(ep);
+    uint32_t splits = 1u;
+    if (w.rows <= 32u && n <= 2048u && k >= 2048u && s.outputSize <= 2048u && b.scratch.partials) {
+      if (s.outputSize <= 512u && (k / 256u) % 8u == 0u)
+        splits = 8u;
+      else if (s.outputSize <= 2048u && (k / 256u) % 4u == 0u)
+        splits = 4u;
+      if (splits > 1u && b.scratch.partials.sizeBytes() < uint64_t{splits} * w.rows * n * sizeof(float)) splits = 1u;
+    }
+    if (splits > 1u) {
+      const uint32_t rowTiles = (w.rows + 15u) / 16u;
+      graph.add("plain8_gemm_16x64_split",
+                {b.scratch.input, b.scratch.sums, s.plane0, s.meta, b.scratch.partials},
+                Plain8GemmParams{k, w.rows, n, s.columnOffset, pK, s.outputSize, splits,
+                                 HYPER_CONNECTION_MAXIMUM_STREAMS},
+                {cols64, rowTiles, splits}, {128, 1, 1});
+      const uint32_t cols4 = s.outputSize / 4u;
+      graph.add(std::string("plain8_split_reduce_") + epChar, {b.scratch.partials, output, aux},
+                Plain8SplitReduceParams{w.rows, n, s.columnOffset, s.outputSize, splits,
+                                        HYPER_CONNECTION_MAXIMUM_STREAMS},
+                {(cols4 + 63u) / 64u, (w.rows + 3u) / 4u, 1u}, {64, 4, 1});
+      return;
+    }
+    if (useS4) {
+      // Occupancy-aware BM for 4-quarter NAX (hyper.down N=256, out_proj/o_proj N=2048):
+      // keep >= 160 TGs across 80 cores!
+      const uint32_t bm = w.rows <= 32u ? 16u
+                          : (cols64 * ((w.rows + 63u) / 64u) >= 160u) ? 64u
+                          : (cols64 * ((w.rows + 31u) / 32u) >= 120u) ? 32u
+                                                                      : 16u;
+      const uint32_t rowTiles = (w.rows + bm - 1u) / bm;
+      const metal::DispatchSize grid =
+          bm >= 32u ? metal::DispatchSize{16u, (cols64 * rowTiles + 15u) / 16u, 1u}
+                    : metal::DispatchSize{cols64, rowTiles, 1u};
+      graph.add("plain8_gemm_s4_" + std::to_string(bm) + "x64_" + epChar,
+                {b.scratch.input, b.scratch.sums, s.plane0, s.meta, output, aux},
+                Plain8GemmParams{k, w.rows, n, s.columnOffset, pK, s.outputSize, 1u, HYPER_CONNECTION_MAXIMUM_STREAMS},
+                grid, {128, 1, 1});
+      return;
+    }
+    const uint32_t bm = w.rows <= 32u ? 16u
+                        : (cols64 * ((w.rows + 127u) / 128u) >= 160u) ? 128u
+                        : (cols64 * ((w.rows + 63u) / 64u) >= 160u) ? 64u
+                                                                    : 32u;
+    const uint32_t rowTiles = (w.rows + bm - 1u) / bm;
+    const metal::DispatchSize grid =
+        bm >= 32u ? metal::DispatchSize{16u, (cols64 * rowTiles + 15u) / 16u, 1u}
+                  : metal::DispatchSize{cols64, rowTiles, 1u};
+    graph.add("plain8_gemm_" + std::to_string(bm) + "x64_" + epChar,
+              {b.scratch.input, b.scratch.sums, s.plane0, s.meta, output, aux},
+              Plain8GemmParams{k, w.rows, n, s.columnOffset, pK, s.outputSize, 1u, HYPER_CONNECTION_MAXIMUM_STREAMS},
+              grid, {128, 1, 1});
+  };
+
+  if (w.epilogue == LinearEpilogue::GateUp) {
+    if (!gate || segments.size() != 1 || gate->blocks().segments.size() != 1)
+      throw std::invalid_argument("plain8 gate/up takes single tensors");
+    dispatchSegment(gate->blocks().segments.front(), gate->planeInputs(), LinearEpilogue::None, b.gateScratch,
+                    b.gateScratch);
+    dispatchSegment(segments.front(), p.planeInputs(), LinearEpilogue::UpWithGate, b.output, b.gateScratch);
+    return {b.input, LinearInput::PrefillInt8};
+  }
+  const metal::MetalBuffer &aux = epilogueInput(b, w.epilogue);
+  for (const QuantizedSegment &s : segments) {
+    if (s.isFloat()) continue;
+    dispatchSegment(s, p.planeInputs(), w.epilogue, b.output, aux);
+  }
+  return {b.input, LinearInput::PrefillInt8};
 }
 
 void Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b,
@@ -782,8 +909,11 @@ void Linear::addGgufFloatSegments(metal::CommandGraph &graph, const LinearBuffer
 }
 
 bool Linear::takesHyperLow(const LinearPlan &plan, const Projection &p) noexcept {
-  const LinearTile tile = plan.configuration().tile;
   const std::vector<QuantizedSegment> &segments = p.blocks().segments;
+  if (isPlain8Projection(p) && plan.destination() == FloatOutput::BFloat16 &&
+      std::none_of(segments.begin(), segments.end(), [](const QuantizedSegment &s) { return s.isFloat(); }))
+    return true;
+  const LinearTile tile = plan.configuration().tile;
   return (tile == LinearTile::GgufColumn || tile == LinearTile::GgufMatrix) &&
          plan.destination() == FloatOutput::BFloat16 &&
          std::none_of(segments.begin(), segments.end(), [](const QuantizedSegment &s) { return s.isFloat(); });
@@ -800,6 +930,7 @@ bool Linear::canFuseHyperUpMix(const LinearPlan &plan, const Projection &p, uint
     return false;
   if (segments.front().outputSize != streams * hidden)
     return false;
+  if (quant_plain8_format(segments.front().formatId)) return true;
   const LinearConfig c = plan.configuration();
   if (c.tile == LinearTile::GgufMatrix && c.splits == 1 && calibration_.projection.matrixSplits &&
       (plan.workload().rows <= 8 || plan.workload().rows > 32u))
@@ -820,6 +951,26 @@ void Linear::addHyperUpMix(metal::CommandGraph &graph, const LinearBuffers &b, c
   const QuantizedSegment &s = p.blocks().segments.front();
   const uint32_t k = w.matrix.inputSize;
   const uint32_t columnTiles = hidden / GGUF_TILE_COLUMNS;
+  if (quant_plain8_format(s.formatId)) {
+    if (b.prepared.layout != LinearInput::PrefillInt8 || !b.prepared.source.sameView(b.input)) {
+      if (k == 256u) {
+        graph.add("plain8_quantize_rows_k256", {b.input, b.scratch.input, b.scratch.sums}, Plain8QuantParams{k, w.rows},
+                  {(w.rows + 3u) / 4u, 1, 1}, {128, 1, 1});
+      } else {
+        graph.add("plain8_quantize_rows", {b.input, b.scratch.input, b.scratch.sums}, Plain8QuantParams{k, w.rows},
+                  {w.rows, 1, 1}, {128, 1, 1});
+      }
+    }
+    const uint32_t bm = w.rows <= 32u ? 16u : 32u;
+    const uint32_t rowTiles = (w.rows + bm - 1u) / bm;
+    const metal::DispatchSize grid =
+        bm >= 32u ? metal::DispatchSize{16u, (columnTiles * rowTiles + 15u) / 16u, 1u}
+                  : metal::DispatchSize{columnTiles, rowTiles, 1u};
+    graph.add("plain8_hmix_" + std::to_string(bm) + "x64",
+              {b.scratch.input, b.scratch.sums, s.plane0, s.meta, b.output, b.residual},
+              Plain8GemmParams{k, w.rows, hidden, 0u, k, hidden, 1u, streams}, grid, {128, 1, 1});
+    return;
+  }
   if (plan.configuration().tile == LinearTile::GgufMatrix) {
     const uint32_t storage = matrixStorageRows(w.rows);
     const MatrixRowGroups groups =
@@ -877,7 +1028,9 @@ FloatTile Linear::ggufFloatTile(uint32_t rows, uint32_t outputSize, uint32_t for
 bool Linear::canFusePrefillInt8Argmax(const Projection &p, uint32_t rows) const noexcept {
   if (calibration_.cores < 64 || !rows || p.rotation || p.blocks().segments.size() != 1) return false;
   const QuantizedSegment &s = p.blocks().segments.front();
-  if (!quant_prefill_int8_format(s.formatId) || s.columnOffset != 0) return false;
+  if (s.columnOffset != 0) return false;
+  if (quant_plain8_format(s.formatId) && p.destination == FloatOutput::Float32 && s.outputSize >= 2048u) return true;
+  if (!quant_prefill_int8_format(s.formatId)) return false;
   const LinearPlan pl = plan(p, rows);
   return pl.configuration().tile == LinearTile::GgufPrefillInt8 && pl.destination() == FloatOutput::Float32 &&
          rows >= 256u && s.outputSize >= 2048u;
@@ -889,11 +1042,33 @@ void Linear::addPrefillInt8Argmax(metal::CommandGraph &graph, const LinearBuffer
   const LinearWorkload w = plan.workload();
   const auto [n, k] = w.matrix;
   const QuantizedSegment &s = p.blocks().segments.front();
+  const uint32_t totalSlots = w.rows * SPLASH_TARGET_SAMPLING_SHARDS;
+  const uint32_t slotGroups = (totalSlots + 255u) / 256u;
+  if (quant_plain8_format(s.formatId)) {
+    if (b.prepared.layout != LinearInput::PrefillInt8 || !b.prepared.source.sameView(b.input)) {
+      graph.add("plain8_quantize_rows", {b.input, b.scratch.input, b.scratch.sums}, Plain8QuantParams{k, w.rows},
+                {w.rows, 1, 1}, {128, 1, 1});
+    }
+    graph.add("gguf_prefill_int8_argmax_init", {b.output}, totalSlots, {slotGroups, 1, 1}, {256, 1, 1});
+    const uint32_t columnTiles = s.outputSize / 64u;
+    const bool wide = w.rows > 64u;
+    const uint32_t bm = wide ? 128u : 16u;
+    const uint32_t rowTiles = (w.rows + bm - 1u) / bm;
+    const metal::DispatchSize grid =
+        wide ? metal::DispatchSize{16u, (columnTiles * rowTiles + 15u) / 16u, 1u}
+             : metal::DispatchSize{columnTiles, rowTiles, 1u};
+    graph.add("plain8_gemm_" + std::to_string(bm) + "x64_argmax",
+              {b.scratch.input, b.scratch.sums, s.plane0, s.meta, b.output},
+              Plain8GemmParams{k, w.rows, n, s.columnOffset, p.planeInputs() ? p.planeInputs() : k, s.outputSize, 1u,
+                               SPLASH_TARGET_SAMPLING_SHARDS},
+              grid, {128, 1, 1});
+    graph.add("gguf_prefill_int8_argmax_unpack", {b.output, argmaxValues, argmaxIndices}, totalSlots,
+              {slotGroups, 1, 1}, {256, 1, 1});
+    return;
+  }
   const uint32_t storage = plan.storageRows();
   if (b.prepared.layout != LinearInput::PrefillInt8 || !b.prepared.source.sameView(b.input))
     addGgufPrefillInt8Quantize(graph, b.input, b.scratch.input, b.scratch.sums, k, w.rows, storage);
-  const uint32_t totalSlots = w.rows * SPLASH_TARGET_SAMPLING_SHARDS;
-  const uint32_t slotGroups = (totalSlots + 255u) / 256u;
   // b.output (buffers.logits) holds packed 64-bit ordered-float/index slots (rows * 16 * 8 bytes).
   graph.add("gguf_prefill_int8_argmax_init", {b.output}, totalSlots, {slotGroups, 1, 1}, {256, 1, 1});
   const uint32_t columnTiles = s.outputSize / GGUF_TILE_COLUMNS;

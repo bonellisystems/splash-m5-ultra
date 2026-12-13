@@ -3,6 +3,7 @@
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/Gguf.h"
 #include "metal/abi/MoE.h"
+#include "metal/abi/Plain8.h"
 #include "ops/BufferExtent.hpp"
 #include "ops/LaneBindings.hpp"
 
@@ -264,6 +265,22 @@ namespace {
 
 bool isBf16Format(uint32_t fmt) noexcept { return fmt == GGUF_FMT_BF16 || fmt == GGUF_FMT_BF1664; }
 
+bool isPlain8Experts(const MoeShape &shape, const BlockMoeWeights &weights) noexcept {
+  const CompiledMoeRouting *routing = shape.compiledRouting();
+  if (!routing || !routing->activationSuffix.empty()) return false;
+  for (const BlockExpertProjection *p : {&weights.gate, &weights.up, &weights.down}) {
+    if (!quant_plain8_format(p->routed.formatId)) return false;
+    if (shape.sharedSlices && !quant_plain8_format(p->shared.formatId)) return false;
+  }
+  return true;
+}
+
+bool usePlain8Narrow(const MoePlan &plan, const BlockMoeWeights &weights) noexcept {
+  const MoeShape shape = plan.shape();
+  return !weights.stream && isPlain8Experts(shape, weights) && plan.narrow() &&
+         shape.expertIntermediateSize <= 512u && plan.rows() <= 16u;
+}
+
 bool hasMixedFormats(const MoeShape shape, const BlockMoeWeights &weights) noexcept {
   return shape.sharedSlices > 0 &&
          (weights.gate.routed.formatId != weights.gate.shared.formatId ||
@@ -291,10 +308,13 @@ bool useInt8FusedGateUpQ8(const MoePlan &plan, const BlockMoeWeights &weights) n
 
 MoeGroupParams groupParams(const MoePlan &plan, const BlockMoeWeights &weights) {
   const MoeShape shape = plan.shape();
+  const bool plain8 = !weights.stream && isPlain8Experts(shape, weights);
+  const bool plain8M128 = plain8 && plan.rows() >= 2048u && plan.tileRows() == 64u;
   const bool int8M128 = plan.configuration().int8Passes && plan.tileRows() == 128;
   const bool int8M128Fused = useInt8FusedGateUpQ8(plan, weights) && int8M128;
   const uint32_t gateUpCols =
-      int8M128Fused ? (shape.expertIntermediateSize / GGUF_TILE_COLUMNS) * 2u
+      plain8 ? shape.expertIntermediateSize / GGUF_TILE_COLUMNS
+      : int8M128Fused ? (shape.expertIntermediateSize / GGUF_TILE_COLUMNS) * 2u
       : (plan.configuration().int8Passes || useBf16DirectExperts(plan, weights))
           ? shape.expertIntermediateSize / GGUF_TILE_COLUMNS
           : shape.expertIntermediateSize / GGUF_STAGED_COLUMNS;
@@ -302,7 +322,7 @@ MoeGroupParams groupParams(const MoePlan &plan, const BlockMoeWeights &weights) 
       int8M128 ? (shape.hiddenSize / GGUF_TILE_COLUMNS) * 2u : shape.hiddenSize / GGUF_TILE_COLUMNS;
   return {plan.rows(),
           shape.expertsPerToken,
-          plan.tileRows(),
+          plain8M128 ? 128u : plan.tileRows(),
           shape.experts,
           gateUpCols,
           downCols,
@@ -494,6 +514,106 @@ void addInt8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, const
        scratch.groupedCodes, scratch.groupedScales, scratch.expertOutput, downGrid);
 }
 
+void addPlain8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, const BlockMoeWeights &weights,
+                      const MoePlan &plan, const MoeGroupParams &group) {
+  const MoeShape shape = plan.shape();
+  const MoeScratch &scratch = buffers.scratch;
+  const uint32_t rows = plan.rows(), hidden = shape.hiddenSize, intermediate = shape.expertIntermediateSize;
+  const uint32_t routes = rows * shape.routesPerToken();
+  const uint32_t tiles = plan.maximumTiles();
+  const uint32_t floorSlots = weights.chunks.floorSlots(), chunkSlots = weights.chunks.chunkSlots();
+  const metal::IndirectGrid gateUpGrid{scratch.tileCount, offsetof(MoeTileCount, gate_up_grid)};
+  const metal::IndirectGrid downGrid{scratch.tileCount, offsetof(MoeTileCount, down_grid)};
+  const auto sharedOrSlots = [&](const BlockExpertProjection &p) -> std::pair<metal::MetalBuffer, metal::MetalBuffer> {
+    if (shape.sharedSlices) return {p.shared.plane0, p.shared.meta};
+    return {weights.slotTable, weights.slotTable};
+  };
+  const auto [gateSw0, gateSmeta] = sharedOrSlots(weights.gate);
+  const auto [upSw0, upSmeta] = sharedOrSlots(weights.up);
+  const auto [downSw0, downSmeta] = sharedOrSlots(weights.down);
+
+  if (usePlain8Narrow(plan, weights)) {
+    // Narrow B1 verify mode (rows <= 16): parallel 8-col-tile zero-gather gate+up (~240 TGs across 80 cores!),
+    // 100% disjoint scratch ping-pong (expertIntermediate <-> expertOutput) with 4-group down quantize!
+    graph.add("plain8_quantize_rows_packed", {buffers.input, scratch.expertIntermediate},
+              Plain8QuantParams{hidden, rows}, {rows, 1, 1}, {128, 1, 1});
+    const Plain8MoeNarrowParams np{
+        {hidden, intermediate, shape.experts, floorSlots, chunkSlots, MOE_TILES_ALL, routes, shape.sharedSlices},
+        rows,
+        shape.routesPerToken()};
+    graph.add("plain8_moe_narrow_gate_up_m16",
+              {scratch.expertIntermediate, scratch.groupedRoutes, scratch.tileDescriptors, scratch.tileCount, gateSw0,
+               gateSmeta, upSw0, upSmeta, scratch.expertOutput, weights.slotTable, weights.expertScales},
+              np, {group.gate_up_columns, tiles, 1u}, gateUpGrid, {128, 1, 1});
+    graph.addresses(weights.chunks.planes());
+    graph.add("plain8_quantize_rows_g4_packed", {scratch.expertOutput, scratch.expertIntermediate},
+              Plain8QuantParams{intermediate, routes}, {routes, 1, 1}, {128, 1, 1});
+    graph.add("plain8_moe_down_g4_m16",
+              {scratch.expertIntermediate, scratch.tileDescriptors, scratch.tileCount, downSw0, downSmeta,
+               scratch.expertOutput, weights.slotTable, weights.expertScales},
+              Plain8MoeParams{intermediate, hidden, shape.experts, floorSlots, chunkSlots, MOE_TILES_ALL, routes,
+                              shape.sharedSlices},
+              {group.down_columns, tiles, 1u}, downGrid, {128, 1, 1});
+    graph.addresses(weights.chunks.planes());
+    return;
+  }
+
+  // General grouped path (B32..B256 decode & prefill): gather packed int8 codes/scales, gate_up, 4-group quantize, down.
+  graph.add("plain8_quantize_rows_packed", {buffers.input, scratch.expertOutput}, Plain8QuantParams{hidden, rows},
+            {rows, 1, 1}, {128, 1, 1});
+  graph.add("plain8_moe_gather",
+            {scratch.expertOutput, scratch.groupedRoutes, scratch.tileDescriptors, scratch.tileCount,
+             scratch.groupedInput},
+            Plain8MoeGatherParams{hidden, shape.routesPerToken(), rows, routes},
+            {tiles, (hidden + 511u) / 512u, 1u}, {256, 1, 1});
+  if (group.tile_rows == 128u) {
+    // M=128 single-accumulator prefill path: 209 TOPS, 2x fewer expert weight loads on 8K prefill!
+    graph.add("plain8_moe_gate_m128",
+              {scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount, gateSw0, gateSmeta,
+               scratch.expertIntermediate, weights.slotTable, weights.expertScales},
+              Plain8MoeParams{hidden, intermediate, shape.experts, floorSlots, chunkSlots, MOE_TILES_ALL, routes,
+                              shape.sharedSlices},
+              {group.gate_up_columns, tiles, 1u}, gateUpGrid, {128, 1, 1});
+    graph.addresses(weights.chunks.planes());
+    graph.add("plain8_moe_up_m128",
+              {scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount, upSw0, upSmeta,
+               scratch.expertIntermediate, weights.slotTable, weights.expertScales},
+              Plain8MoeParams{hidden, intermediate, shape.experts, floorSlots, chunkSlots, MOE_TILES_ALL, routes,
+                              shape.sharedSlices},
+              {group.gate_up_columns, tiles, 1u}, gateUpGrid, {128, 1, 1});
+    graph.addresses(weights.chunks.planes());
+    graph.add("plain8_quantize_rows_packed", {scratch.expertIntermediate, scratch.groupedInput},
+              Plain8QuantParams{intermediate, routes}, {routes, 1, 1}, {128, 1, 1});
+    graph.add("plain8_moe_down_m128",
+              {scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount, downSw0, downSmeta,
+               scratch.expertOutput, weights.slotTable, weights.expertScales},
+              Plain8MoeParams{intermediate, hidden, shape.experts, floorSlots, chunkSlots, MOE_TILES_ALL, routes,
+                              shape.sharedSlices},
+              {group.down_columns, tiles, 1u}, downGrid, {128, 1, 1});
+    graph.addresses(weights.chunks.planes());
+    return;
+  }
+
+  const uint32_t bm = plan.tileRows() <= 16u ? 16u : plan.tileRows() <= 32u ? 32u : 64u;
+  const std::string suffix = "_m" + std::to_string(bm);
+  graph.add("plain8_moe_gate_up" + suffix,
+            {scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount, gateSw0, gateSmeta, upSw0, upSmeta,
+             scratch.expertIntermediate, weights.slotTable, weights.expertScales},
+            Plain8MoeParams{hidden, intermediate, shape.experts, floorSlots, chunkSlots, MOE_TILES_ALL, routes,
+                            shape.sharedSlices},
+            {group.gate_up_columns, tiles, 1u}, gateUpGrid, {128, 1, 1});
+  graph.addresses(weights.chunks.planes());
+  graph.add("plain8_quantize_rows_packed", {scratch.expertIntermediate, scratch.groupedInput},
+            Plain8QuantParams{intermediate, routes}, {routes, 1, 1}, {128, 1, 1});
+  graph.add("plain8_moe_down" + suffix,
+            {scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount, downSw0, downSmeta, scratch.expertOutput,
+             weights.slotTable, weights.expertScales},
+            Plain8MoeParams{intermediate, hidden, shape.experts, floorSlots, chunkSlots, MOE_TILES_ALL, routes,
+                            shape.sharedSlices},
+            {group.down_columns, tiles, 1u}, downGrid, {128, 1, 1});
+  graph.addresses(weights.chunks.planes());
+}
+
 // The combine, or with `convolution` the combine running a verify step's
 // convolution of its rows (MoeCombineConvolution).
 void addCombine(metal::CommandGraph &graph, const MoeBuffers &buffers, const MoePlan &plan,
@@ -613,6 +733,8 @@ void MoE::addRouted(metal::CommandGraph &graph, const MoeBuffers &buffers,
   const MoeGroupParams group = groupParams(plan, weights);
   if (weights.stream) {
     addExperts(graph, buffers, weights, weights.loadSlotTable, plan, group, MOE_TILES_LOADED);
+  } else if (isPlain8Experts(plan.shape(), weights)) {
+    addPlain8Experts(graph, buffers, weights, plan, group);
   } else if (plan.configuration().int8Passes) {
     addInt8Experts(graph, buffers, weights, plan);
   } else {

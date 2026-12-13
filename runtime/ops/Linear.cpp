@@ -174,16 +174,16 @@ uint64_t LinearPlan::gateScratchBytes() const noexcept {
   // Gate/up runs as a gate pass into the gate scratch and an up-with-gate
   // pass, but in one pass (LinearConfig::oneGateUpPass).
   const bool needed = workload_.epilogue == LinearEpilogue::UpWithGate ||
-                      (workload_.epilogue == LinearEpilogue::GateUp && !config_.oneGateUpPass);
+                      (workload_.epilogue == LinearEpilogue::GateUp && (!config_.oneGateUpPass || plain8_));
   return needed ? uint64_t{storageRows()} * workload_.matrix.outputSize * 2 : 0;
 }
 
-LinearPlan::LinearPlan(LinearWorkload w, LinearConfig config, FloatOutput destination)
-    : workload_(w), config_(config), destination_(destination) {
+LinearPlan::LinearPlan(LinearWorkload w, LinearConfig config, FloatOutput destination, bool plain8)
+    : workload_(w), config_(config), destination_(destination), plain8_(plain8) {
   validate(w);
-  // Decode tiles and plain int8 prefill tiles have fp32 instances.
+  // Decode tiles, plain int8 prefill tiles, and PLAIN8 projections have fp32 instances.
   if (destination == FloatOutput::Float32 &&
-      (config.tile == LinearTile::GgufPrefill || w.epilogue != LinearEpilogue::None))
+      ((config.tile == LinearTile::GgufPrefill && !plain8) || w.epilogue != LinearEpilogue::None))
     throw std::invalid_argument("an fp32 destination takes a plain projection on the decode or int8 prefill tiles");
   // Kernel names follow the segment formats (LinearGguf.cpp).
   requireConfiguration();
@@ -228,10 +228,11 @@ LinearPlan Linear::plan(LinearWorkload w, const Projection &p, const Projection 
   std::array<UnitFormats, 2> tensors{};
   const bool pair = w.epilogue == LinearEpilogue::GateUp && gate;
   if (pair) tensors = {unitFormats(std::span(&projections[0], 1)), unitFormats(std::span(&projections[1], 1))};
+  const bool plain8 = isPlain8Projection(p) && (!gate || isPlain8Projection(*gate));
   LinearPlan plan(w,
                   selectProjection(calibration_, int8Activations_, step_, selected, unitFormats(projections),
                                    pair ? std::span<const UnitFormats>(tensors) : std::span<const UnitFormats>{}),
-                  p.destination);
+                  p.destination, plain8);
   plan.rotated_ = static_cast<bool>(p.rotation);
   if (const LinearConfig &config = plan.configuration(); taken_ && config.tile == LinearTile::GgufPrefillInt8)
     Int8PathsTaken::mark(taken_->prefillTile);
@@ -246,7 +247,7 @@ LinearPlan Linear::plan(const Projection &p, uint32_t rows, LinearEpilogue epilo
   if (!chunkRows || chunkRows == rows) return plan(w, p, gate);
   if (rows > chunkRows) throw std::invalid_argument("a plan of a chunk's rows takes rows of its chunk");
   const LinearPlan chunk = plan({w.matrix, chunkRows, epilogue}, p, gate);
-  LinearPlan part(w, chunk.configuration(), chunk.destination());
+  LinearPlan part(w, chunk.configuration(), chunk.destination(), chunk.plain8_);
   part.rotated_ = chunk.rotated_;
   return part;
 }
@@ -282,10 +283,17 @@ LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) cons
                                                     selectedWorkload(most, shape.planOutputs), unitFormats(shape)))
                       .scratchSize());
   }
+  if (shape.plain8Formats) {
+    const uint64_t splitPartials =
+        shape.outputSize <= 2048u ? 8ull * std::min(rows, 32u) * shape.outputSize * sizeof(float) : 0ull;
+    bound.include(
+        LinearScratchSize{uint64_t{rows} * shape.inputSize, uint64_t{rows} * 4u * sizeof(float), splitPartials, 0});
+  }
   return bound;
 }
 
 bool Linear::singlePassHead(const Projection &p, uint32_t rows) const noexcept {
+  if (isPlain8Projection(p)) return true;
   if (rows <= kMaximumDecodeTileRows) return true;
   if (step_ != StepKind::Decode) return false;
   const LinearWorkload w{{p.outputSize, p.inputSize}, rows, LinearEpilogue::None};
@@ -321,6 +329,9 @@ PreparedInput Linear::add(metal::CommandGraph &graph, LinearBuffers b,
   requireBytes(b.scratch.partials, scratch.partials, "projection partials");
   requireBytes(b.scratch.counters, scratch.counters, "projection counters");
   if (p.rotation) requireBytes(b.scratch.rotated, rotatedBytes(k, rows), "projection rotated input");
+  if (isPlain8Projection(p) && (!gate || isPlain8Projection(*gate))) {
+    return addPlain8(graph, b, p, selected, gate);
+  }
   addGguf(graph, b, p, selected, gate);
   // A rotated projection's plan prepares its table, if any, from the rotated
   // rows, which no other plan reads. The int8 prefill tile leaves its codes

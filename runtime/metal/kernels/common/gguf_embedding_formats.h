@@ -309,6 +309,14 @@ struct GgufEmbedFP8 {
     return float(quant_e4m3_pair(block[Values + dim % Weights]).x) * (256.0f * as_type<float>(gguf_u32(block, G)));
   }
 };
+// PLAIN8: {float g, int8_t values[256]}; value = g * int8(values[i]).
+struct GgufEmbedPlain8 {
+  enum : uint { Weights = 256, Bytes = 260, G = 0, Values = QUANT_PLAIN8_VALUES };
+  __attribute__((always_inline)) static float decode(device const uchar *block, uint dim) {
+#pragma clang fp reassociate(off)
+    return float(as_type<char>(block[Values + dim % Weights])) * as_type<float>(gguf_u32(block, G));
+  }
+};
 // The loader's mxfp8 block: uchar e | uchar values[32], E4M3 values under the group's E8M0 exponent e; value =
 // (e4m3 / 2^8) 2^(e - 119), as the projections' coefficient scales it (quant_mxfp8_scale).
 struct GgufEmbedMXFP8 {
@@ -401,7 +409,7 @@ GGUF_EMBED_AFFINE(8)
   X(af4g32, GgufEmbedAF4G32) X(af4g64, GgufEmbedAF4G64) X(af4g128, GgufEmbedAF4G128)                               \
   X(af5g32, GgufEmbedAF5G32) X(af5g64, GgufEmbedAF5G64) X(af5g128, GgufEmbedAF5G128)                               \
   X(af6g32, GgufEmbedAF6G32) X(af6g64, GgufEmbedAF6G64) X(af6g128, GgufEmbedAF6G128)                               \
-  X(af8g32, GgufEmbedAF8G32) X(af8g64, GgufEmbedAF8G64) X(af8g128, GgufEmbedAF8G128)
+  X(af8g32, GgufEmbedAF8G32) X(af8g64, GgufEmbedAF8G64) X(af8g128, GgufEmbedAF8G128) X(plain8, GgufEmbedPlain8)
 #define GGUF_EMBEDDING_FORMATS(X)                                                                                  \
   GGUF_QUANTIZED_EMBEDDING_FORMATS(X) X(bf16, GgufEmbedBF16) X(f16, GgufEmbedF16) X(bf1664, GgufEmbedBF16)         \
   X(f1664, GgufEmbedF16)

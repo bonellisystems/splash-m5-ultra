@@ -335,7 +335,8 @@ public:
 
 private:
   friend class Linear;
-  LinearPlan(LinearWorkload workload, LinearConfig config, FloatOutput destination = FloatOutput::BFloat16);
+  LinearPlan(LinearWorkload workload, LinearConfig config, FloatOutput destination = FloatOutput::BFloat16,
+             bool plain8 = false);
   // Throws unless the tile takes the workload and the splits (LinearGguf.cpp).
   void requireConfiguration() const;
   LinearWorkload workload_;
@@ -343,6 +344,8 @@ private:
   FloatOutput destination_;
   // The plan's projection multiplies the rotated input (InputRotation).
   bool rotated_ = false;
+  // The plan's projection runs the native full-K per-channel INT8 (PLAIN8) path.
+  bool plain8_ = false;
 };
 
 // The plan defines which fields are used and how much scratch they require.
@@ -434,6 +437,7 @@ public:
   // HyperLow workload as it plans the plain one, so its sums are the plain
   // plan's bit for bit.
   [[nodiscard]] static bool takesHyperLow(const LinearPlan &plan, const Projection &projection) noexcept;
+  [[nodiscard]] static bool isPlain8Projection(const Projection &projection) noexcept;
   // Whether hyper.up (rank -> streams * hidden) can fuse hyper_connection_mix directly in prefill,
   // eliminating the [rows, streams * hidden] gate tensor DRAM round-trip.
   [[nodiscard]] bool canFuseHyperUpMix(const LinearPlan &plan, const Projection &projection, uint32_t hidden,
@@ -492,6 +496,9 @@ private:
   void addGguf(metal::CommandGraph &graph, const LinearBuffers &buffers,
                const Projection &projection, const LinearPlan &plan,
                const Projection *gate) const;
+  PreparedInput addPlain8(metal::CommandGraph &graph, const LinearBuffers &buffers,
+                          const Projection &projection, const LinearPlan &plan,
+                          const Projection *gate) const;
   void addGgufStaged(metal::CommandGraph &graph, const LinearBuffers &buffers,
                      const Projection &projection, const LinearPlan &plan,
                      const Projection *gate) const;

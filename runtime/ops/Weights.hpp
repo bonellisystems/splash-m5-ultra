@@ -82,6 +82,8 @@ struct ProjectionShape final {
   // The output columns its plans are selected for, those of one of the
   // tensors side by side it holds (Projection::sideBySide); 0 for its own.
   uint32_t planOutputs = 0;
+  // Every quantized segment is GGUF_FMT_PLAIN8 (native full-K per-channel INT8).
+  bool plain8Formats = false;
   auto operator<=>(const ProjectionShape &) const = default;
 };
 
@@ -182,7 +184,7 @@ public:
 
   [[nodiscard]] const BlockWeights &blocks() const noexcept { return weights_; }
   [[nodiscard]] ProjectionShape shape() const noexcept {
-    bool registerFormats = true, prefillInt8Formats = true, decodeInt8Formats = true;
+    bool registerFormats = true, prefillInt8Formats = true, decodeInt8Formats = true, plain8Formats = true;
     FormatClassifier classes;
     // The quantized segments' weights and the bytes of their native blocks.
     uint64_t weights = 0, bytes = 0;
@@ -191,6 +193,7 @@ public:
       if (s.isFloat()) continue;
       prefillInt8Formats &= quant_prefill_int8_format(s.formatId);
       decodeInt8Formats &= quant_decode_int8_format(s.formatId);
+      plain8Formats &= quant_plain8_format(s.formatId);
       classes.add(s.formatId);
       const uint64_t n = uint64_t{s.outputSize} * s.inputSize;
       weights += n;
@@ -204,7 +207,8 @@ public:
             weights ? uint32_t(128 * bytes / weights) : 0,
             weights && prefillInt8Formats,
             weights && decodeInt8Formats,
-            planOutputs_};
+            planOutputs_,
+            weights && plain8Formats};
   }
 
   // Two or three projections of one input, each one unrotated tensor of one

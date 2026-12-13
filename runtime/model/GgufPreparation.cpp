@@ -109,9 +109,10 @@ struct StoredBlock final {
 };
 StoredBlock storedBlock(uint32_t id, const QuantFormat &format) {
   const bool affine = quant_affine_format(id), nvfp4 = id == GGUF_FMT_NVFP4 || id == GGUF_FMT_NVFP464;
+  const bool scaled8 = id == GGUF_FMT_FP8 || id == GGUF_FMT_PLAIN8;
   // An NVFP4 block's meta unit is its scales, then g (a float).
-  return {format.block_bytes - (affine ? 4 : nvfp4 ? format.meta_bytes : id == GGUF_FMT_FP8 ? QUANT_FP8_VALUES : 1),
-          affine ? 2u : nvfp4 ? format.meta_bytes - 4 : id == GGUF_FMT_FP8 ? 0u : 1u};
+  return {format.block_bytes - (affine ? 4 : nvfp4 ? format.meta_bytes : scaled8 ? QUANT_FP8_VALUES : 1),
+          affine ? 2u : nvfp4 ? format.meta_bytes - 4 : scaled8 ? 0u : 1u};
 }
 
 // Native bytes [column, column + span) of `count` source rows of a quantized
@@ -154,7 +155,7 @@ void readSafetensorsRows(const gguf::TensorRows &rows, uint64_t start, uint64_t 
         std::memcpy(out, scales.data() + scaleBytes * b, scaleBytes);
         std::memcpy(out + scaleBytes, &scale, 4);
         std::memcpy(out + scaleBytes + 4, in, codes);
-      } else if (id == GGUF_FMT_FP8) {
+      } else if (id == GGUF_FMT_FP8 || id == GGUF_FMT_PLAIN8) {
         std::memcpy(out, &scale, 4);
         std::memcpy(out + QUANT_FP8_VALUES, in, codes);
       } else if (id == GGUF_FMT_MXFP8) {

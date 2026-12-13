@@ -492,6 +492,317 @@ HYPER_CONNECTION_NORM_WIDTHS(HYPER_NORM_Q8_PAIR)
 #undef HYPER_NORM_Q8_PAIR
 #undef HYPER_NORM_Q8_KERNEL
 
+// Fused hyper-connection norm (+ optional combine) + per-stream symmetric INT8 quantization for PLAIN8 hyper.down.
+// Emits contiguous row-major [rows, 4*hidden] int8_t codes and [rows, 4] float per-stream scales directly from
+// registers, eliminating 81 separate plain8_quantize_rows dispatches and 41.6 GB of DRAM reads at 32K prefill
+// while preserving independent per-stream dynamic range across all 4 HyperConnection streams.
+template <uint kNormHidden, bool kCombines>
+inline void hyper_norm_loaded_plain8_row(device float *streams, device const float *norm, device const float *inject,
+                                         device bfloat *normalized, device float *weights, device const bfloat *branch,
+                                         device int8_t *codes, device float *scales,
+                                         constant HyperConnectionParams &p, uint row, uint tid, uint lane, uint sg,
+                                         threadgroup float *scratch, threadgroup uint *fin_tg) {
+  if (row >= p.rows) return;
+  const uint width = kStreams * kNormHidden;
+  device float *x = streams + ulong(row) * width;
+  device bfloat *out = normalized + ulong(row) * width;
+  device int8_t *out_c = codes + ulong(row) * width;
+  if constexpr (kNormHidden % (kRowThreads * 4u) == 0u) {
+    constexpr uint kVecs = kNormHidden / (kRowThreads * 4u);
+    float4 xs[kStreams][kVecs];
+    for (uint s = 0; s < kStreams; ++s) {
+      for (uint v = 0; v < kVecs; ++v) {
+        const uint c = s * kNormHidden + (tid + v * kRowThreads) * 4u;
+        xs[s][v] = *reinterpret_cast<device const float4 *>(x + c);
+      }
+    }
+    if constexpr (kCombines) {
+      float4 b[kVecs];
+      float w[kStreams];
+      for (uint v = 0; v < kVecs; ++v) {
+        const uint c = (tid + v * kRowThreads) * 4u;
+        b[v] = float4(*reinterpret_cast<device const bfloat4 *>(branch + ulong(row) * kNormHidden + c));
+      }
+      for (uint s = 0; s < kStreams; ++s) w[s] = weights[row * kStreams + s];
+      for (uint s = 0; s < kStreams; ++s) {
+        for (uint v = 0; v < kVecs; ++v) {
+          const uint c = s * kNormHidden + (tid + v * kRowThreads) * 4u;
+          xs[s][v] = xs[s][v] + b[v] * w[s];
+          *reinterpret_cast<device float4 *>(x + c) = xs[s][v];
+        }
+      }
+    }
+    float sums[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint s = 0; s < kStreams; ++s)
+      for (uint v = 0; v < kVecs; ++v) {
+        const float4 sq = xs[s][v] * xs[s][v];
+        sums[s] += (sq.x + sq.y) + (sq.z + sq.w);
+      }
+    reduce_streams(sums, kStreams, scratch, lane, sg);
+    float scale[kStreams];
+    for (uint s = 0; s < kStreams; ++s) scale[s] = rsqrt(sums[s] / kNormHidden + kRmsEpsilon);
+    float dots[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint s = 0; s < kStreams; ++s) {
+      float4 xf[kVecs];
+      float smax = 0.0f;
+      uint fin = 1u;
+      for (uint v = 0; v < kVecs; ++v) {
+        const uint c = s * kNormHidden + (tid + v * kRowThreads) * 4u;
+        const float4 n4 = *reinterpret_cast<device const float4 *>(norm + c);
+        const float4 v4 = xs[s][v] * scale[s] * n4;
+        const bfloat4 bf4 = bfloat4(v4);
+        *reinterpret_cast<device bfloat4 *>(out + c) = bf4;
+        if (p.inject) {
+          for (uint j = 0; j < kStreams; ++j) {
+            const float4 wj = *reinterpret_cast<device const float4 *>(inject + ulong(j) * width + c);
+            const float4 prod = wj * v4;
+            dots[j] += (prod.x + prod.y) + (prod.z + prod.w);
+          }
+        }
+        xf[v] = float4(bf4);
+        if (!isfinite(xf[v].x) || !isfinite(xf[v].y) || !isfinite(xf[v].z) || !isfinite(xf[v].w)) fin = 0u;
+        smax = max(smax, max(max(fabs(xf[v].x), fabs(xf[v].y)), max(fabs(xf[v].z), fabs(xf[v].w))));
+      }
+      smax = simd_max(smax);
+      fin = simd_and(fin);
+      if (lane == 0u) {
+        scratch[s * kSimdgroups + sg] = smax;
+        fin_tg[s * kSimdgroups + sg] = fin;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      float row_max = 0.0f;
+      uint row_fin = 1u;
+      for (uint g = 0; g < kSimdgroups; ++g) {
+        row_max = max(row_max, scratch[s * kSimdgroups + g]);
+        row_fin &= fin_tg[s * kSimdgroups + g];
+      }
+      const float sc = row_fin ? (row_max / 127.0f) : NAN;
+      const float inv = (row_fin && row_max > 0.0f) ? (127.0f / row_max) : 0.0f;
+      if (tid == 0u) scales[ulong(row) * kStreams + s] = sc;
+      for (uint v = 0; v < kVecs; ++v) {
+        const uint c = s * kNormHidden + (tid + v * kRowThreads) * 4u;
+        const float4 q = clamp(rint(xf[v] * inv), float4(-127.0f), float4(127.0f));
+        *reinterpret_cast<device char4 *>(out_c + c) = char4(int(q.x), int(q.y), int(q.z), int(q.w));
+      }
+    }
+    if (!p.inject) return;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    reduce_streams(dots, kStreams, scratch, lane, sg);
+    if (tid < kStreams) weights[row * kStreams + tid] = 2.0f * splash_sigmoid(dots[tid] / kStreams);
+    return;
+  }
+  constexpr uint kVecs = kNormHidden / (kRowThreads * 2u);
+  float2 xs[kStreams][kVecs];
+  for (uint s = 0; s < kStreams; ++s) {
+    for (uint v = 0; v < kVecs; ++v) {
+      const uint c = s * kNormHidden + (tid + v * kRowThreads) * 2u;
+      xs[s][v] = *reinterpret_cast<device const float2 *>(x + c);
+    }
+  }
+  if constexpr (kCombines) {
+    float2 b[kVecs];
+    float w[kStreams];
+    for (uint v = 0; v < kVecs; ++v) {
+      const uint c = (tid + v * kRowThreads) * 2u;
+      b[v] = float2(*reinterpret_cast<device const bfloat2 *>(branch + ulong(row) * kNormHidden + c));
+    }
+    for (uint s = 0; s < kStreams; ++s) w[s] = weights[row * kStreams + s];
+    for (uint s = 0; s < kStreams; ++s) {
+      for (uint v = 0; v < kVecs; ++v) {
+        const uint c = s * kNormHidden + (tid + v * kRowThreads) * 2u;
+        xs[s][v] = xs[s][v] + b[v] * w[s];
+        *reinterpret_cast<device float2 *>(x + c) = xs[s][v];
+      }
+    }
+  }
+  float sums[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f};
+  for (uint s = 0; s < kStreams; ++s)
+    for (uint v = 0; v < kVecs; ++v) sums[s] += xs[s][v].x * xs[s][v].x + xs[s][v].y * xs[s][v].y;
+  reduce_streams(sums, kStreams, scratch, lane, sg);
+  float scale[kStreams];
+  for (uint s = 0; s < kStreams; ++s) scale[s] = rsqrt(sums[s] / kNormHidden + kRmsEpsilon);
+  float dots[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f};
+  for (uint s = 0; s < kStreams; ++s) {
+    float2 xf[kVecs];
+    float smax = 0.0f;
+    uint fin = 1u;
+    for (uint v = 0; v < kVecs; ++v) {
+      const uint c = s * kNormHidden + (tid + v * kRowThreads) * 2u;
+      const float2 n2 = *reinterpret_cast<device const float2 *>(norm + c);
+      const float2 v2 = xs[s][v] * scale[s] * n2;
+      const bfloat2 bf2 = bfloat2(v2);
+      *reinterpret_cast<device bfloat2 *>(out + c) = bf2;
+      if (p.inject) {
+        for (uint j = 0; j < kStreams; ++j) {
+          const float2 wj = *reinterpret_cast<device const float2 *>(inject + ulong(j) * width + c);
+          dots[j] += wj.x * v2.x + wj.y * v2.y;
+        }
+      }
+      xf[v] = float2(bf2);
+      if (!isfinite(xf[v].x) || !isfinite(xf[v].y)) fin = 0u;
+      smax = max(smax, max(fabs(xf[v].x), fabs(xf[v].y)));
+    }
+    smax = simd_max(smax);
+    fin = simd_and(fin);
+    if (lane == 0u) {
+      scratch[sg] = smax;
+      fin_tg[sg] = fin;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float row_max = 0.0f;
+    uint row_fin = 1u;
+    for (uint g = 0; g < kSimdgroups; ++g) {
+      row_max = max(row_max, scratch[g]);
+      row_fin &= fin_tg[g];
+    }
+    const float sc = row_fin ? (row_max / 127.0f) : NAN;
+    const float inv = (row_fin && row_max > 0.0f) ? (127.0f / row_max) : 0.0f;
+    if (tid == 0u) scales[ulong(row) * kStreams + s] = sc;
+    for (uint v = 0; v < kVecs; ++v) {
+      const uint c = s * kNormHidden + (tid + v * kRowThreads) * 2u;
+      const float2 q = clamp(rint(xf[v] * inv), float2(-127.0f), float2(127.0f));
+      *reinterpret_cast<device char2 *>(out_c + c) = char2(int(q.x), int(q.y));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+  }
+  if (!p.inject) return;
+  reduce_streams(dots, kStreams, scratch, lane, sg);
+  if (tid < kStreams) weights[row * kStreams + tid] = 2.0f * splash_sigmoid(dots[tid] / kStreams);
+}
+
+#define HYPER_NORM_PLAIN8_KERNEL(name, hidden, combines)                                                        \
+  kernel void name##_loaded_plain8_##hidden(                                                                    \
+      device float *streams [[buffer(0)]], device const float *norm [[buffer(1)]],                              \
+      device const float *inject [[buffer(2)]], device bfloat *normalized [[buffer(3)]],                        \
+      device float *weights [[buffer(4)]], device const bfloat *branch [[buffer(5)]],                           \
+      device int8_t *codes [[buffer(6)]], device float *scales [[buffer(7)]],                                   \
+      constant HyperConnectionParams &p [[buffer(8)]],                                                          \
+      uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                      \
+      uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {                    \
+    threadgroup float scratch[kSimdgroups * kStreams];                                                          \
+    threadgroup uint fin_tg[kSimdgroups * kStreams];                                                            \
+    hyper_norm_loaded_plain8_row<hidden, combines>(streams, norm, inject, normalized, weights, branch, codes,   \
+                                                   scales, p, row, tid, lane, sg, scratch, fin_tg);             \
+  }                                                                                                             \
+  kernel void name##_quarters_plain8_##hidden(                                                                  \
+      device float *streams [[buffer(0)]], device const float *norm [[buffer(1)]],                              \
+      device const float *inject [[buffer(2)]], device bfloat *normalized [[buffer(3)]],                        \
+      device float *weights [[buffer(4)]], device const bfloat *branch [[buffer(5)]],                           \
+      device int8_t *codes [[buffer(6)]], device float *scales [[buffer(7)]],                                   \
+      constant HyperConnectionParams &p [[buffer(8)]],                                                          \
+      uint row [[threadgroup_position_in_grid]], uint thread_id [[thread_index_in_threadgroup]],                \
+      uint lane [[thread_index_in_simdgroup]], uint simdgroup [[simdgroup_index_in_threadgroup]]) {             \
+    threadgroup float scratch[kStreams * kSimdgroups];                                                          \
+    threadgroup float rms_scales[kStreams];                                                                     \
+    threadgroup uint fin_tg[kStreams * kSimdgroups];                                                            \
+    constexpr uint kNormValues = hidden / kRowThreads;                                                          \
+    if (row >= p.rows) return;                                                                                  \
+    const uint q = thread_id / kRowThreads, tid = thread_id % kRowThreads;                                      \
+    const uint width = kStreams * hidden;                                                                       \
+    device float *x = streams + ulong(row) * width;                                                             \
+    float mine[kNormValues];                                                                                    \
+    for (uint i = 0; i < kNormValues; ++i) mine[i] = x[q * hidden + tid + i * kRowThreads];                     \
+    if constexpr (combines) {                                                                                   \
+      float b[kNormValues];                                                                                     \
+      for (uint i = 0; i < kNormValues; ++i) b[i] = float(branch[ulong(row) * hidden + tid + i * kRowThreads]); \
+      const float w = weights[row * kStreams + q];                                                              \
+      for (uint i = 0; i < kNormValues; ++i) {                                                                  \
+        mine[i] = hyper_combined(mine[i], b[i], w);                                                             \
+        x[q * hidden + tid + i * kRowThreads] = mine[i];                                                        \
+      }                                                                                                         \
+    }                                                                                                           \
+    float sum = 0.0f;                                                                                           \
+    for (uint i = 0; i < kNormValues; ++i) sum += mine[i] * mine[i];                                            \
+    sum = simd_sum(sum);                                                                                        \
+    if (lane == 0) scratch[simdgroup] = sum;                                                                    \
+    if constexpr (combines) threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);            \
+    else threadgroup_barrier(mem_flags::mem_threadgroup);                                                       \
+    if (tid == 0) {                                                                                             \
+      float total = 0.0f;                                                                                       \
+      for (uint g = 0; g < kSimdgroups; ++g) total += scratch[q * kSimdgroups + g];                             \
+      rms_scales[q] = rsqrt(total / hidden + kRmsEpsilon);                                                      \
+    }                                                                                                           \
+    threadgroup_barrier(mem_flags::mem_threadgroup);                                                            \
+    device bfloat *out = normalized + ulong(row) * width;                                                       \
+    device int8_t *out_c = codes + ulong(row) * width;                                                          \
+    float own_bf[kNormValues];                                                                                  \
+    float smax = 0.0f;                                                                                          \
+    uint fin = 1u;                                                                                              \
+    float dot = 0.0f;                                                                                           \
+    if (!p.inject) {                                                                                            \
+      for (uint i = 0; i < kNormValues; ++i) {                                                                  \
+        const uint c = q * hidden + tid + i * kRowThreads;                                                      \
+        const bfloat bv = bfloat(mine[i] * rms_scales[q] * norm[c]);                                            \
+        out[c] = bv;                                                                                            \
+        const float xf = float(bv);                                                                             \
+        own_bf[i] = xf;                                                                                         \
+        if (!isfinite(xf)) fin = 0u;                                                                            \
+        smax = max(smax, fabs(xf));                                                                             \
+      }                                                                                                         \
+    } else {                                                                                                    \
+      device const float *w = inject + ulong(q) * width;                                                        \
+      for (uint s = 0; s < kStreams; ++s) {                                                                     \
+        const float sc = rms_scales[s];                                                                         \
+        float xv[kNormValues], ns[kNormValues], ws[kNormValues];                                                \
+        for (uint i = 0; i < kNormValues; ++i) {                                                                \
+          const uint c = s * hidden + tid + i * kRowThreads;                                                    \
+          xv[i] = x[c];                                                                                         \
+          ns[i] = norm[c];                                                                                      \
+          ws[i] = w[c];                                                                                         \
+        }                                                                                                       \
+        for (uint i = 0; i < kNormValues; ++i) {                                                                \
+          const uint c = s * hidden + tid + i * kRowThreads;                                                    \
+          const float v = xv[i] * sc * ns[i];                                                                   \
+          if (s == q) {                                                                                         \
+            const bfloat bv = bfloat(v);                                                                        \
+            out[c] = bv;                                                                                        \
+            const float xf = float(bv);                                                                         \
+            own_bf[i] = xf;                                                                                     \
+            if (!isfinite(xf)) fin = 0u;                                                                        \
+            smax = max(smax, fabs(xf));                                                                         \
+          }                                                                                                     \
+          dot += ws[i] * v;                                                                                     \
+        }                                                                                                       \
+      }                                                                                                         \
+    }                                                                                                           \
+    smax = simd_max(smax);                                                                                      \
+    fin = simd_and(fin);                                                                                        \
+    threadgroup_barrier(mem_flags::mem_threadgroup);                                                            \
+    if (lane == 0) {                                                                                            \
+      scratch[simdgroup] = smax;                                                                                \
+      fin_tg[simdgroup] = fin;                                                                                  \
+    }                                                                                                           \
+    threadgroup_barrier(mem_flags::mem_threadgroup);                                                            \
+    float row_max = 0.0f;                                                                                       \
+    uint row_fin = 1u;                                                                                          \
+    for (uint g = 0; g < kSimdgroups; ++g) {                                                                    \
+      row_max = max(row_max, scratch[q * kSimdgroups + g]);                                                     \
+      row_fin &= fin_tg[q * kSimdgroups + g];                                                                   \
+    }                                                                                                           \
+    const float qsc = row_fin ? (row_max / 127.0f) : NAN;                                                       \
+    const float qinv = (row_fin && row_max > 0.0f) ? (127.0f / row_max) : 0.0f;                                 \
+    if (tid == 0) scales[ulong(row) * kStreams + q] = qsc;                                                      \
+    for (uint i = 0; i < kNormValues; ++i) {                                                                    \
+      const uint c = q * hidden + tid + i * kRowThreads;                                                        \
+      out_c[c] = int8_t(int(clamp(rint(own_bf[i] * qinv), -127.0f, 127.0f)));                                   \
+    }                                                                                                           \
+    if (!p.inject) return;                                                                                      \
+    dot = simd_sum(dot);                                                                                        \
+    threadgroup_barrier(mem_flags::mem_threadgroup);                                                            \
+    if (lane == 0) scratch[simdgroup] = dot;                                                                    \
+    threadgroup_barrier(mem_flags::mem_threadgroup);                                                            \
+    if (tid != 0) return;                                                                                       \
+    float total = 0.0f;                                                                                         \
+    for (uint g = 0; g < kSimdgroups; ++g) total += scratch[q * kSimdgroups + g];                               \
+    weights[row * kStreams + q] = 2.0f * splash_sigmoid(total / kStreams);                                      \
+  }
+#define HYPER_NORM_PLAIN8_PAIR(hidden)                                                                          \
+  HYPER_NORM_PLAIN8_KERNEL(hyper_connection_norm, hidden, false)                                                \
+  HYPER_NORM_PLAIN8_KERNEL(hyper_connection_combine_norm, hidden, true)
+HYPER_CONNECTION_NORM_WIDTHS(HYPER_NORM_PLAIN8_PAIR)
+#undef HYPER_NORM_PLAIN8_PAIR
+#undef HYPER_NORM_PLAIN8_KERNEL
+
 // Fused hyper_connection_low + prefill int8 quantization: 4 simdgroups (128 threads) per row.
 kernel void hyper_connection_low_q8(device bfloat *low [[buffer(0)]], device char *codes [[buffer(1)]],
                                     device float2 *scales [[buffer(2)]],
