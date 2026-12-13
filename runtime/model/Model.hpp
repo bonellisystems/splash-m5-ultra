@@ -304,7 +304,7 @@ struct DispatchDraftCaptureSpan final {
 };
 
 struct DispatchDraftCapturePlan final {
-  std::array<DispatchDraftCaptureSpan, 4> values{};
+  std::array<DispatchDraftCaptureSpan, 8> values{};
   uint32_t count = 0;
 
   [[nodiscard]] uint32_t size() const noexcept { return count; }

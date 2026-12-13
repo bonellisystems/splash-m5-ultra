@@ -46,7 +46,7 @@
 // lanes cost each a lane state, its arenas' share and, past four, context
 // where memory is short; a start says what they cost (RuntimeResources).
 #define SPLASH_DEFAULT_LANES 4u
-#define SPLASH_PREFILL_TOKEN_BUDGET 4096u
+#define SPLASH_PREFILL_TOKEN_BUDGET 8192u
 #define SPLASH_DRAFT_SLIDING_WINDOW 2048u
 #define SPLASH_TARGET_KV_BLOCK_TOKENS 32u
 // Attention runs a sequence's rows in tiles of this many, each over at most

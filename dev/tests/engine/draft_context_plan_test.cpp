@@ -110,15 +110,18 @@ void testFinalFullBlockBound() {
 
 void testBenchmarkWorkIncludesRecoveryPoints() {
   const uint32_t interval = engine::kPrefillCheckpointTokens;
+  const uint32_t chunk = model::ExecutionLimits::prefillTokenBudget;
   using benchmark::expectedDraftContextRows;
-  // No checkpoint lies within one prefill chunk of an end: not 8192 before
-  // the 10K prompt's replay boundary at 9984, nor 12288 before the 14K
-  // prompt's at 14080.
-  require(expectedDraftContextRows(10000, interval) == 4112,
-          "10K cold benchmark omitted rolling recovery windows");
-  require(expectedDraftContextRows(14096, interval, 9984) == 2064,
-          "4K suffix benchmark planned a checkpoint within a chunk of an end");
-  require(expectedDraftContextRows(14096, interval) == 6160,
+  // No checkpoint lies within one prefill chunk of an end:
+  // two chunks + 1808 spans one rolling checkpoint, two chunks + 1808 + interval spans two.
+  const uint32_t onePoint = 2 * chunk + 1808;
+  const uint32_t oneReplay = (onePoint - 1) / kv::kPageTokens * kv::kPageTokens;
+  const uint32_t twoPoints = onePoint + interval;
+  require(expectedDraftContextRows(onePoint, interval) == 4112,
+          "cold benchmark omitted rolling recovery windows");
+  require(expectedDraftContextRows(twoPoints, interval, oneReplay) == 2064,
+          "suffix benchmark planned a checkpoint within a chunk of an end");
+  require(expectedDraftContextRows(twoPoints, interval) == 6160,
           "partial-hit benchmark confused cold work with restored work");
   require(expectedDraftContextRows(10000, 0) == 2064 &&
               expectedDraftContextRows(2048, interval) == 2048 &&
@@ -300,8 +303,9 @@ void testRestoresDraftStateFlag() {
 }
 
 void testInvalidInputs() {
-  const auto plan = activePlan(0, 4096);
-  rejects([&] { (void)draftCaptureSpansForDispatch(plan, 0, 2049); },
+  const uint32_t chunk = model::ExecutionLimits::prefillTokenBudget;
+  const auto plan = activePlan(0, chunk + 1);
+  rejects([&] { (void)draftCaptureSpansForDispatch(plan, 0, chunk + 1); },
           "invalid target-prefill dispatch range", "oversized dispatch was accepted");
   rejects([] { (void)cachedPlan(0, 4096, {2048, 1024}); },
           "draft materialization boundaries are not sorted and unique",
