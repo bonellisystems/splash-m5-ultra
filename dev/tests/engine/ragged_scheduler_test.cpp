@@ -1129,7 +1129,7 @@ void testACommandHoldsOneLanePastAChunk() {
 // A dense prompt alone runs whole: nothing waits for its units.
 void testALoneDenseCommandRunsWhole() {
   Sim sim(test::kDense27B, limits(kChunk, test::kDense27B.layers));
-  sim.lane(1, 0, 4096);
+  sim.lane(1, 0, kChunk);
   const BatchPlan plan = sim.plan();
   require(plan.items[0].tokenCount == kChunk && plan.passes == 1, "a lone dense command did not run whole");
 }

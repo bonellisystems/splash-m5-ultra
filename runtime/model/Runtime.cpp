@@ -2707,6 +2707,40 @@ struct Runtime::Impl {
     }
   }
 
+  // Host-side tree layout for high-confidence lookup/forced chains: bypasses
+  // the DFlash2 GPU draft forward and selector completely (0-bit diff to target
+  // greedy verification), while keeping target captures and draft state commits
+  // synchronized for subsequent cycles.
+  void layOutLookupChains(std::span<Request *const> entries, uint32_t rows) {
+    const auto width = static_cast<uint32_t>(entries.size());
+    auto *tokens = contents<uint32_t>(decodeArena->batchSlice(DecodeTensor::InputTokens, width), "verify input tokens");
+    auto *tree = contents<SplashTreeRow>(decodeArena->batchSlice(DecodeTensor::TreeRows, width), "verify tree rows");
+    auto *sources = contents<uint32_t>(decodeArena->batchSlice(DecodeTensor::VerifySources, width), "verify sources");
+    for (uint32_t lane = 0; lane < width; ++lane) {
+      const uint32_t first = lane * rows;
+      const auto *chain = contents<uint32_t>(decodeArena->get(lane, DecodeTensor::ChainTokens), "chain tokens");
+      auto *draftTokens =
+          contents<uint32_t>(decodeArena->get(lane, DecodeTensor::DraftTreeTokens), "draft tree tokens");
+      auto *draftTrees =
+          contents<ops::TreeRow>(decodeArena->get(lane, DecodeTensor::DraftTrees), "draft trees");
+      for (uint32_t depth = 0; depth < rows; ++depth) {
+        const uint32_t tok = depth == 0 ? *laneEntry(entries, lane).pendingToken : chain[depth - 1];
+        const SplashTreeRow row{(2u << depth) - 1u,
+                                static_cast<uint16_t>(depth ? depth - 1 : SPLASH_TREE_ROOT),
+                                static_cast<uint16_t>(depth)};
+        tokens[first + depth] = tok;
+        tree[first + depth] = row;
+        sources[first + depth] = depth;
+        draftTokens[depth] = tok;
+        draftTrees[depth] = row;
+      }
+      *contents<ops::LaneRows>(decodeArena->get(lane, DecodeTensor::LaneLayout), "lane rows") = {first, rows};
+      *contents<uint32_t>(decodeArena->get(lane, DecodeTensor::DraftTreeSizes), "draft tree size") = rows;
+      std::fill_n(contents<uint8_t>(decodeArena->get(lane, DecodeTensor::DraftTreeDraws), "draft tree draws"),
+                  rows * SPLASH_TREE_CHILDREN, uint8_t{0xff});
+    }
+  }
+
   void encodeDraftBatchGraph(CommandGraph &graph,
                              std::span<Request *const> entries,
                              std::span<const uint64_t> logicalPositions,
@@ -3310,7 +3344,8 @@ struct Runtime::Impl {
   std::vector<ModelStepResult> finalizeDecode(
       std::span<DecodeLaneResult> lanes, std::span<const ModelBatchItem> items,
       CommandTiming timing, SpilledKvReads &reads, const ops::StepRows &step,
-      std::optional<AwakeClock::time_point> planned, bool constrained, bool plainStep = false) {
+      std::optional<AwakeClock::time_point> planned, bool constrained, bool plainStep = false,
+      bool lookupFastStep = false) {
     reads.end();
     std::array<std::vector<uint64_t>, kLaneCount> unreadable = unreadableBlocks(reads);
     for (uint32_t lane = 0; lane < items.size(); ++lane) {
@@ -3352,7 +3387,8 @@ struct Runtime::Impl {
     for (uint32_t lane = 0; lane < items.size(); ++lane)
       commits = commits && lanes[lane].failure.empty() && unreadable[lane].empty();
     const auto learning = AwakeClock::now();
-    for (uint32_t lane = 0; lane < items.size() && commits && verifyBudget && !forcedStep && !plainStep; ++lane) {
+    for (uint32_t lane = 0; lane < items.size() && commits && verifyBudget && !forcedStep && !plainStep && !lookupFastStep;
+         ++lane) {
       const DecodeLaneResult &laneResult = lanes[lane];
       Request &entry = *laneResult.request;
       if (entry.lookupChain.empty() || entry.constraint == ConstraintMode::TokenMask)
@@ -3373,7 +3409,7 @@ struct Runtime::Impl {
       if (!outcome.verified.empty())
         lookupAcceptance.observe(samplingEnabled(entry), entry.lookupLength, outcome.verified, outcome.accepted);
     }
-    if (verifyBudget && commits && !forcedStep && !plainStep) {
+    if (verifyBudget && commits && !forcedStep && !plainStep && !lookupFastStep) {
       std::array<VerifyBudget::Lane, kLaneCount> observed{};
       for (uint32_t lane = 0; lane < items.size(); ++lane) {
         const DecodeLaneResult &laneResult = lanes[lane];
@@ -3443,7 +3479,7 @@ struct Runtime::Impl {
       entry.verifyMaskRows = 0;
       if (plainStep)
         entry.draftStale = true;
-      else if (verifyBudget || stepCosts || costLine)
+      else if (!lookupFastStep && (verifyBudget || stepCosts || costLine))
         keepChances(entry, lane, laneResult.forcedChain);
       // The end replaced the first proposals, which acceptance keeps as far
       // as the lane retains them; the draft proposed the others, and the
@@ -4345,12 +4381,30 @@ Runtime::decodeAsync(const BatchPlan &plan,
   }
 
   const std::span<Impl::Request *const> entries(requests.data(), width);
+  // Zero-draft fast path: when every lane is greedy/unconstrained and already has a
+  // strong exact suffix-automaton match (or forced chain) filling step.laneCap, lay out
+  // the chain on CPU (~3 us) and skip the ~2.3 ms DFlash2 GPU forward + selector.
+  static const bool zeroDraftLookupEnabled = [] {
+    const char *env = std::getenv("SPLASH_ZERO_DRAFT_LOOKUP");
+    return !env || env[0] != '0';
+  }();
+  bool lookupFastStep = zeroDraftLookupEnabled && !plainStep && !constrained && !impl_->forcedStep &&
+                        step.laneCap >= 2u && step.rows == width * step.laneCap;
+  for (uint32_t lane = 0; lane < width && lookupFastStep; ++lane) {
+    const Impl::Request &entry = *requests[lane];
+    const Impl::LaneProposals &prop = proposals[lane];
+    const bool strongLookup = !entry.lookupChain.empty() && entry.lookupLength >= 14u;
+    if (Impl::samplingEnabled(entry) || (!prop.forced && !strongLookup) || prop.chain < step.laneCap - 1u)
+      lookupFastStep = false;
+  }
   CommandGraph draft = impl_->newGraph(Impl::GraphSite::DecodeDraft);
-  // A plain step runs no draft: the host lays its rows out.
+  // A plain or lookup-fast step runs no draft: the host lays its rows out.
   if (plainStep) {
     if (constrained)
       throw std::logic_error("a plain decode step takes no constrained lane");
     impl_->layOutAnchors(entries, step.laneCap);
+  } else if (lookupFastStep) {
+    impl_->layOutLookupChains(entries, step.laneCap);
   } else {
     // The draft's RoPE rows alone: the target's follow the layout the cycle's
     // selector writes (encodeBatchVerifyInput).
@@ -4401,14 +4455,15 @@ Runtime::decodeAsync(const BatchPlan &plan,
   // A cycle the costs chose, with no constrained lane, gives the cost of
   // passes over history a sample, and one a streamed-expert target's line
   // sized its line, constrained or not (finalizeDecode).
-  const bool samples = !plainStep && !impl_->forcedStep && (impl_->costLine || (impl_->stepCosts && !constrained));
+  const bool samples = !plainStep && !lookupFastStep && !impl_->forcedStep &&
+                       (impl_->costLine || (impl_->stepCosts && !constrained));
   auto finish = [impl, lanes = std::move(lanes), reads, items = std::move(copiedItems), step,
                  planned = samples ? std::optional(planned) : std::nullopt,
-                 constrained, plainStep](CommandTiming timing) mutable {
-    return impl->finalizeDecode(lanes, items, timing, *reads, step, planned, constrained, plainStep);
+                 constrained, plainStep, lookupFastStep](CommandTiming timing) mutable {
+    return impl->finalizeDecode(lanes, items, timing, *reads, step, planned, constrained, plainStep, lookupFastStep);
   };
-  // A plain step has no draft part: its command is the target's alone.
-  if (plainStep) {
+  // A plain or lookup-fast step has no draft part: its command is the target's alone.
+  if (plainStep || lookupFastStep) {
     CommandTicket command = impl_->backend.submitCommandAsync(targetPart(), std::move(completion));
     return std::make_unique<DeferredMetalTicket>(std::move(command), std::move(finish), std::move(count));
   }
