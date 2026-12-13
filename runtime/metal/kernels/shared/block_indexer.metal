@@ -615,8 +615,20 @@ inline void indexer_select_row(device const float *s, uint complete, uint words,
           atomic_fetch_add_explicit(&x.histogram[(v >> shift) & (bins - 1)], 1u, memory_order_relaxed);
       }
     } else {
-      for (uint b = tid; b < complete; b += kSelectThreads) {
-        const uint v = as_type<uint>(s[b]);
+      const uint complete4 = complete & ~3u;
+      for (uint b4 = tid * 4u; b4 < complete4; b4 += kSelectThreads * 4u) {
+        const uint4 v4 = *reinterpret_cast<device const uint4 *>(s + b4);
+        if ((v4.x & prefix_mask) == prefix)
+          atomic_fetch_add_explicit(&x.histogram[(v4.x >> shift) & (bins - 1)], 1u, memory_order_relaxed);
+        if ((v4.y & prefix_mask) == prefix)
+          atomic_fetch_add_explicit(&x.histogram[(v4.y >> shift) & (bins - 1)], 1u, memory_order_relaxed);
+        if ((v4.z & prefix_mask) == prefix)
+          atomic_fetch_add_explicit(&x.histogram[(v4.z >> shift) & (bins - 1)], 1u, memory_order_relaxed);
+        if ((v4.w & prefix_mask) == prefix)
+          atomic_fetch_add_explicit(&x.histogram[(v4.w >> shift) & (bins - 1)], 1u, memory_order_relaxed);
+      }
+      if (complete4 + tid < complete) {
+        const uint v = as_type<uint>(s[complete4 + tid]);
         if ((v & prefix_mask) == prefix)
           atomic_fetch_add_explicit(&x.histogram[(v >> shift) & (bins - 1)], 1u, memory_order_relaxed);
       }
@@ -633,8 +645,20 @@ inline void indexer_select_row(device const float *s, uint complete, uint words,
         atomic_load_explicit(&x.histogram[x.threshold[0]], memory_order_relaxed) <= kCandidates) {
       if (tid == 0) atomic_store_explicit(&x.candidate_count, 0u, memory_order_relaxed);
       threadgroup_barrier(mem_flags::mem_threadgroup);
-      for (uint b = tid; b < complete; b += kSelectThreads) {
-        const uint v = as_type<uint>(s[b]);
+      const uint complete4 = complete & ~3u;
+      for (uint b4 = tid * 4u; b4 < complete4; b4 += kSelectThreads * 4u) {
+        const uint4 v4 = *reinterpret_cast<device const uint4 *>(s + b4);
+        if ((v4.x & prefix_mask) == prefix)
+          x.candidates[atomic_fetch_add_explicit(&x.candidate_count, 1u, memory_order_relaxed)] = v4.x;
+        if ((v4.y & prefix_mask) == prefix)
+          x.candidates[atomic_fetch_add_explicit(&x.candidate_count, 1u, memory_order_relaxed)] = v4.y;
+        if ((v4.z & prefix_mask) == prefix)
+          x.candidates[atomic_fetch_add_explicit(&x.candidate_count, 1u, memory_order_relaxed)] = v4.z;
+        if ((v4.w & prefix_mask) == prefix)
+          x.candidates[atomic_fetch_add_explicit(&x.candidate_count, 1u, memory_order_relaxed)] = v4.w;
+      }
+      if (complete4 + tid < complete) {
+        const uint v = as_type<uint>(s[complete4 + tid]);
         if ((v & prefix_mask) == prefix)
           x.candidates[atomic_fetch_add_explicit(&x.candidate_count, 1u, memory_order_relaxed)] = v;
       }

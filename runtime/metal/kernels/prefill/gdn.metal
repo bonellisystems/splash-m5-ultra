@@ -251,6 +251,7 @@ inline void gdn_fla_stage2_phase(
   threadgroup half *S_hi = reinterpret_cast<threadgroup half *>(scratch);
   threadgroup half *U_tg = reinterpret_cast<threadgroup half *>(scratch) + Rows * D;
   threadgroup half *U_raw = U_tg + C * Rows;
+  threadgroup float *tail_d = reinterpret_cast<threadgroup float *>(U_raw + C * Rows);
 
   tensor<threadgroup half, dextents<int, 2>, tensor_inline> tShi(S_hi, dextents<int, 2>{int(D), int(Rows)},
                                                                  array<int, 2>{1, int(D)});
@@ -297,6 +298,7 @@ inline void gdn_fla_stage2_phase(
       auto idx = S_reg.get_multidimensional_index(i);
       S_hi[idx[1] * D + idx[0]] = half(S_reg[i]);
     }
+    if (tid < C) tail_d[tid] = TailD_in[g_base + tid];
     for (uint idx = tid * 8u; idx < C * Rows; idx += Threads * 8u) {
       const uint t = idx / Rows, r = idx % Rows;
       reinterpret_cast<threadgroup uint4 *>(U_raw + idx)[0] =
@@ -321,7 +323,7 @@ inline void gdn_fla_stage2_phase(
       const uint pos = t * Rows + r;
       const float ut = float(U_raw[pos]) - acc_ws[i];
       U_raw[pos] = half(ut);
-      U_tg[pos] = half(ut * TailD_in[g_base + t]);
+      U_tg[pos] = half(ut * tail_d[t]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint idx = tid * 8u; idx < C * Rows; idx += Threads * 8u) {
@@ -792,7 +794,7 @@ GDN_FLA_STAGE1_ENTRY(prefill_gdn_fla_stage1_vh64, 16, 64, 128)
       constant GDNFlaParams &p [[buffer(8)]],                                  \
       uint group [[threadgroup_position_in_grid]],                             \
       uint tid [[thread_index_in_threadgroup]]) {                              \
-    threadgroup uint scratch[2048];                                            \
+    threadgroup uint scratch[2112];                                            \
     gdn_fla_stage2_phase<KeyHeads, ValueHeads, HeadDim, State>(                \
         k, W, U, Gamma_in, TailD_in, state_in, state_out, S_chunks, p,         \
         scratch, group, tid);                                                  \
