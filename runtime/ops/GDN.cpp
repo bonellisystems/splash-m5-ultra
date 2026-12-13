@@ -362,7 +362,7 @@ void GDN::addPrefillBatch(metal::CommandGraph &graph, GdnPrefillBatchBuffers buf
       recCap[s] = buffers.recurrentOut[s];
     }
     if ((spec & GDN_BATCH_HAS_END_CODES) != 0) {
-      requireBytes(buffers.endCodes[s], codeBytes, "GDN end codes");
+      requireBytes(buffers.endCodes[s], capRecBytes, "GDN end codes");
       endCodes[s] = buffers.endCodes[s];
     } else {
       endCodes[s] = buffers.recurrentOut[s];

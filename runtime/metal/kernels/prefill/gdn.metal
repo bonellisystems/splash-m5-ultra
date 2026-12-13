@@ -665,7 +665,13 @@ inline void gdn_scan_prefill_phase(
         vec<State, 4>(state[c]);
   }
   if (write_end_codes) {
-    gdn_scan_store_codes<ValueHeads, HeadDim, State>(state, end_codes, state_base, lane);
+    if (cap_codes) {
+      gdn_scan_store_codes<ValueHeads, HeadDim, State>(state, end_codes, state_base, lane);
+    } else {
+      device State *end_dst = reinterpret_cast<device State *>(end_codes);
+      for (uint c = 0; c < Columns / 4; ++c)
+        reinterpret_cast<device vec<State, 4> *>(end_dst + state_base)[c] = vec<State, 4>(state[c]);
+    }
   }
 }
 
