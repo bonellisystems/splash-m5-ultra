@@ -36,8 +36,10 @@ struct Plain8SplitReduceParams {
   uint32_t columns;
   uint32_t splits;
   uint32_t streams;
+  uint32_t scale_stride;
+  uint32_t _pad;
 };
-static_assert(sizeof(Plain8SplitReduceParams) == 24, "Plain8SplitReduceParams is 24 bytes");
+static_assert(sizeof(Plain8SplitReduceParams) == 32, "Plain8SplitReduceParams is 32 bytes");
 
 struct Plain8MoeGatherParams {
   uint32_t input_size;      // K (multiple of 16)

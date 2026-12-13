@@ -284,8 +284,11 @@ LinearScratchSize Linear::scratchSize(ProjectionShape shape, uint32_t rows) cons
                       .scratchSize());
   }
   if (shape.plain8Formats) {
-    const uint64_t splitPartials =
+    uint64_t splitPartials =
         shape.outputSize <= 2048u ? 8ull * std::min(rows, 32u) * shape.outputSize * sizeof(float) : 0ull;
+    if (shape.outputSize <= 512u && shape.inputSize >= 8192u) {
+      splitPartials = std::max(splitPartials, 4ull * std::min(rows, 1536u) * shape.outputSize * sizeof(float));
+    }
     bound.include(
         LinearScratchSize{uint64_t{rows} * shape.inputSize, uint64_t{rows} * 4u * sizeof(float), splitPartials, 0});
   }

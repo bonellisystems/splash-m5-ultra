@@ -343,6 +343,7 @@ PreparedInput Linear::addPlain8(metal::CommandGraph &graph, const LinearBuffers 
     }
   }
 
+  bool outputQuantized = false;
   const auto dispatchSegment = [&](const QuantizedSegment &s, uint32_t planeInputs, LinearEpilogue ep,
                                    const metal::MetalBuffer &output, const metal::MetalBuffer &aux) {
     const uint32_t cols64 = s.outputSize / 64u;
@@ -359,26 +360,87 @@ PreparedInput Linear::addPlain8(metal::CommandGraph &graph, const LinearBuffers 
       return;
     }
     const char epChar = epilogueSuffix(ep);
+    const bool fuseHyperLowQ8 =
+        (ep == LinearEpilogue::HyperLow && n == 256u && s.outputSize == 256u && s.columnOffset == 0u &&
+         segments.size() == 1u);
+    if (w.rows <= 8u && k % 256u == 0u) {
+      if (useS4 && s.outputSize <= 512u && s.outputSize % 32u == 0u && (k / 256u) % 32u == 0u && b.scratch.partials &&
+          b.scratch.partials.sizeBytes() >= 8ull * w.rows * n * sizeof(float)) {
+        graph.add("plain8_gemm_sg_m8_split",
+                  {b.scratch.input, b.scratch.sums, s.plane0, s.meta, b.scratch.partials},
+                  Plain8GemmParams{k, w.rows, n, s.columnOffset, pK, s.outputSize, 8u,
+                                   HYPER_CONNECTION_MAXIMUM_STREAMS},
+                  {s.outputSize / 32u, 1u, 8u}, {128, 1, 1});
+        if (fuseHyperLowQ8) {
+          graph.add("plain8_split_reduce_l_q8", {b.scratch.partials, output, b.scratch.input, b.scratch.sums, s.meta},
+                    Plain8SplitReduceParams{w.rows, n, s.columnOffset, s.outputSize, 8u,
+                                            HYPER_CONNECTION_MAXIMUM_STREAMS, 0u, 0u},
+                    {(w.rows + 3u) / 4u, 1u, 1u}, {128, 1, 1});
+          outputQuantized = true;
+        } else {
+          const uint32_t cols4 = s.outputSize / 4u;
+          graph.add(std::string("plain8_split_reduce_") + epChar, {b.scratch.partials, output, aux, s.meta},
+                    Plain8SplitReduceParams{w.rows, n, s.columnOffset, s.outputSize, 8u,
+                                            HYPER_CONNECTION_MAXIMUM_STREAMS, 0u, 0u},
+                    {(cols4 + 63u) / 64u, (w.rows + 3u) / 4u, 1u}, {64, 4, 1});
+        }
+        return;
+      }
+      if (useS4 && k % 1024u == 0u && s.outputSize % 32u == 0u && s.outputSize >= 512u) {
+        graph.add(std::string("plain8_gemm_s4_sg_m8_") + epChar,
+                  {b.scratch.input, b.scratch.sums, s.plane0, s.meta, output, aux},
+                  Plain8GemmParams{k, w.rows, n, s.columnOffset, pK, s.outputSize, 1u,
+                                   HYPER_CONNECTION_MAXIMUM_STREAMS},
+                  {s.outputSize / 32u, 1u, 1u}, {256, 1, 1});
+        return;
+      }
+      if (!useS4 && k % 512u == 0u && s.outputSize % 32u == 0u && s.outputSize >= 256u) {
+        graph.add(std::string("plain8_gemm_sg_m8_") + epChar,
+                  {b.scratch.input, b.scratch.sums, s.plane0, s.meta, output, aux},
+                  Plain8GemmParams{k, w.rows, n, s.columnOffset, pK, s.outputSize, 1u,
+                                   HYPER_CONNECTION_MAXIMUM_STREAMS},
+                  {s.outputSize / 32u, 1u, 1u}, {256, 1, 1});
+        return;
+      }
+    }
     uint32_t splits = 1u;
+    uint32_t splitBm = 16u;
     if (w.rows <= 32u && n <= 2048u && k >= 2048u && s.outputSize <= 2048u && b.scratch.partials) {
       if (s.outputSize <= 512u && (k / 256u) % 8u == 0u)
         splits = 8u;
       else if (s.outputSize <= 2048u && (k / 256u) % 4u == 0u)
         splits = 4u;
-      if (splits > 1u && b.scratch.partials.sizeBytes() < uint64_t{splits} * w.rows * n * sizeof(float)) splits = 1u;
+    } else if (useS4 && w.rows <= 1536u && s.outputSize <= 512u && k >= 8192u && (k / 256u) % 4u == 0u &&
+               b.scratch.partials) {
+      splits = 4u;
+      if (cols64 * ((w.rows + 63u) / 64u) * splits >= 160u)
+        splitBm = 64u;
+      else if (cols64 * ((w.rows + 31u) / 32u) * splits >= 160u)
+        splitBm = 32u;
+      else
+        splitBm = 16u;
     }
+    if (splits > 1u && b.scratch.partials.sizeBytes() < uint64_t{splits} * w.rows * n * sizeof(float)) splits = 1u;
     if (splits > 1u) {
-      const uint32_t rowTiles = (w.rows + 15u) / 16u;
-      graph.add("plain8_gemm_16x64_split",
+      const uint32_t rowTiles = (w.rows + splitBm - 1u) / splitBm;
+      graph.add("plain8_gemm_" + std::to_string(splitBm) + "x64_split",
                 {b.scratch.input, b.scratch.sums, s.plane0, s.meta, b.scratch.partials},
                 Plain8GemmParams{k, w.rows, n, s.columnOffset, pK, s.outputSize, splits,
                                  HYPER_CONNECTION_MAXIMUM_STREAMS},
                 {cols64, rowTiles, splits}, {128, 1, 1});
-      const uint32_t cols4 = s.outputSize / 4u;
-      graph.add(std::string("plain8_split_reduce_") + epChar, {b.scratch.partials, output, aux},
-                Plain8SplitReduceParams{w.rows, n, s.columnOffset, s.outputSize, splits,
-                                        HYPER_CONNECTION_MAXIMUM_STREAMS},
-                {(cols4 + 63u) / 64u, (w.rows + 3u) / 4u, 1u}, {64, 4, 1});
+      if (fuseHyperLowQ8) {
+        graph.add("plain8_split_reduce_l_q8", {b.scratch.partials, output, b.scratch.input, b.scratch.sums, s.meta},
+                  Plain8SplitReduceParams{w.rows, n, s.columnOffset, s.outputSize, splits,
+                                          HYPER_CONNECTION_MAXIMUM_STREAMS, pK / 256u, 0u},
+                  {(w.rows + 3u) / 4u, 1u, 1u}, {128, 1, 1});
+        outputQuantized = true;
+      } else {
+        const uint32_t cols4 = s.outputSize / 4u;
+        graph.add(std::string("plain8_split_reduce_") + epChar, {b.scratch.partials, output, aux, s.meta},
+                  Plain8SplitReduceParams{w.rows, n, s.columnOffset, s.outputSize, splits,
+                                          HYPER_CONNECTION_MAXIMUM_STREAMS, pK / 256u, 0u},
+                  {(cols4 + 63u) / 64u, (w.rows + 3u) / 4u, 1u}, {64, 4, 1});
+      }
       return;
     }
     if (useS4) {
@@ -425,7 +487,8 @@ PreparedInput Linear::addPlain8(metal::CommandGraph &graph, const LinearBuffers 
     if (s.isFloat()) continue;
     dispatchSegment(s, p.planeInputs(), w.epilogue, b.output, aux);
   }
-  return {b.input, LinearInput::PrefillInt8};
+  return outputQuantized ? PreparedInput{b.output, LinearInput::PrefillInt8}
+                         : PreparedInput{b.input, LinearInput::PrefillInt8};
 }
 
 void Linear::addGguf(metal::CommandGraph &graph, const LinearBuffers &b,
@@ -961,6 +1024,12 @@ void Linear::addHyperUpMix(metal::CommandGraph &graph, const LinearBuffers &b, c
                   {w.rows, 1, 1}, {128, 1, 1});
       }
     }
+    if (w.rows <= 8u && k == 256u && hidden % 32u == 0u) {
+      graph.add("plain8_hmix_sg_m8",
+                {b.scratch.input, b.scratch.sums, s.plane0, s.meta, b.output, b.residual},
+                Plain8GemmParams{k, w.rows, hidden, 0u, k, hidden, 1u, streams}, {hidden / 32u, 1u, 1u}, {128, 1, 1});
+      return;
+    }
     const uint32_t bm = w.rows <= 32u ? 16u : 32u;
     const uint32_t rowTiles = (w.rows + bm - 1u) / bm;
     const metal::DispatchSize grid =
@@ -1135,7 +1204,22 @@ void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, std::spa
            projections[first + count].tile == lead.tile)
       ++count;
     const bool accelerator = lead.tile == FloatTile::NeuralAccelerator;
-    const uint32_t columns = accelerator ? 32 : 8, tileRows = accelerator ? 64 : 32;
+    bool useWideBf16 = accelerator && lead.weights->formatId == GGUF_FMT_BF16 && type == FloatOutput::Float32 &&
+                       rows >= 128u;
+    uint32_t wideTiles = 0;
+    if (useWideBf16) {
+      for (uint32_t slot = 0; slot < count; ++slot) {
+        const uint32_t n = projections[first + slot].weights->outputSize;
+        if (n % 64u != 0u) {
+          useWideBf16 = false;
+          break;
+        }
+        wideTiles += n / 64u;
+      }
+      if (useWideBf16 && uint64_t{wideTiles} * ((rows + 127u) / 128u) < 160u) useWideBf16 = false;
+    }
+    const uint32_t columns = useWideBf16 ? 64 : (accelerator ? 32 : 8);
+    const uint32_t tileRows = useWideBf16 ? 128 : (accelerator ? 64 : 32);
     GgufFloatParams params{rows, k, {}, {}, {}};
     std::vector<metal::MetalBuffer> bindings{input};
     uint32_t tiles = 0;
@@ -1148,9 +1232,11 @@ void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, std::spa
       params.out_offset[slot] = p.outOffset;
       tiles += (p.weights->outputSize + columns - 1) / columns;
     }
-    graph.add(std::string(accelerator ? "gguf_float_na_" : "gguf_float_") + lead.weights->name() + "_" +
-                  (type == FloatOutput::Float32 ? "f32" : "bf16"),
-              std::move(bindings), params, {tiles, (rows + tileRows - 1) / tileRows, 1},
+    const std::string kernel = useWideBf16
+                                   ? std::string("gguf_float_na_bf16_f32_128x64")
+                                   : (std::string(accelerator ? "gguf_float_na_" : "gguf_float_") +
+                                      lead.weights->name() + "_" + (type == FloatOutput::Float32 ? "f32" : "bf16"));
+    graph.add(kernel, std::move(bindings), params, {tiles, (rows + tileRows - 1) / tileRows, 1},
               {accelerator ? 128u : 256u, 1, 1});
     first += count;
   }

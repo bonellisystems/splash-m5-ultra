@@ -49,4 +49,17 @@ void RowCopy::addDraftProposals(metal::CommandGraph &graph, metal::MetalBuffer s
             params, {(totalVecs + kThreads - 1) / kThreads, 1, 1}, {kThreads, 1, 1});
 }
 
+void RowCopy::addDraftPrefix(metal::CommandGraph &graph, metal::MetalBuffer source,
+                             metal::MetalBuffer destination, uint32_t lanes,
+                             uint32_t keepRows, uint32_t queryRows, uint32_t width) {
+  if (!lanes || !keepRows || keepRows > queryRows || !width || width % 4u != 0u)
+    throw std::invalid_argument("invalid draft prefix row pack");
+  requireBytes(source, uint64_t{lanes} * queryRows * width * 2u, "draft prefix pack source");
+  requireBytes(destination, uint64_t{lanes} * keepRows * width * 2u, "draft prefix pack destination");
+  const RowCopyParams params{lanes, width, keepRows, width, 0u, 0u, queryRows, 0u};
+  const uint64_t totalVecs = uint64_t{lanes} * keepRows * (width / 4u);
+  graph.add("copy_draft_prefix_rows", {std::move(source), std::move(destination)},
+            params, {(totalVecs + kThreads - 1) / kThreads, 1, 1}, {kThreads, 1, 1});
+}
+
 } // namespace splash::ops

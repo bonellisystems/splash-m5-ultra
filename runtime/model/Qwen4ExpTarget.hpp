@@ -73,6 +73,9 @@ private:
     std::vector<Qwen4Blocks> blocks{};
     Qwen4LaneBlocks laneBlocks{};
     std::span<const uint32_t> indexOffsets{};
+    uint32_t layerEnd = 0;
+    bool deferredMoeCombine = false;
+    uint32_t deferredMoeRoutesPerRow = 0;
   };
   // The family's prefill layers. The streams start as the embedding's rows;
   // every MoE adds its rows to zeros into the branch the next mix adds to the
@@ -110,6 +113,7 @@ private:
   // group's chunks share the branch (Qwen4Steps), which the next chunk's
   // experts overwrite before the layer after reads it.
   [[nodiscard]] bool defersCombine(const PrefillStep &step, uint32_t index) const;
+  [[nodiscard]] bool defersMoeCombine(const PrefillStep &step, uint32_t index) const;
   // The QSA of the attention layer the step reaches next: the indexer's
   // projections of the step's rows; a prompt sequence's blocks its rows
   // complete into its index and its pending keys after them, or a verify

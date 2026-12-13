@@ -68,6 +68,13 @@ struct HyperConnection final {
                                      metal::MetalBuffer inject, metal::MetalBuffer normalized,
                                      metal::MetalBuffer weights, HyperShape shape, uint32_t rows,
                                      LinearScratch scratch, metal::MetalBuffer branch = {});
+  // Fused MoE combine (zero residual) + hyper-connection combine + RMSNorm + per-stream PLAIN8 INT8 quantization.
+  static PreparedInput addMoeCombineNormPlain8(metal::CommandGraph &graph, metal::MetalBuffer streams,
+                                               const NormWeights &norm, metal::MetalBuffer inject,
+                                               metal::MetalBuffer normalized, metal::MetalBuffer weights,
+                                               HyperShape shape, uint32_t rows, LinearScratch scratch,
+                                               metal::MetalBuffer expertOutput, metal::MetalBuffer routeRows,
+                                               metal::MetalBuffer routingWeights, uint32_t routesPerRow);
   // silu(low / streams) in place or, with a table layout, into the table
   // alone, leaving `low` as it was: a mix's low step, where its down
   // projection does not apply it (LinearEpilogue::HyperLow).

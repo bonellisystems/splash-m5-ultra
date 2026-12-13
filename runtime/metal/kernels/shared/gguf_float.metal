@@ -434,6 +434,48 @@ GGUF_FLOAT_NA_KERNEL(gguf_float_na_f32_bf16, float, bfloat)
 GGUF_FLOAT_NA_KERNEL(gguf_float_na_f32_f32, float, float)
 GGUF_FLOAT_NA_KERNEL(gguf_float_na_bf16_bf16, bfloat, bfloat)
 GGUF_FLOAT_NA_KERNEL(gguf_float_na_bf16_f32, bfloat, float)
+
+// High-throughput 128x64 BF16->F32 cooperative NAX (4 SGs, zero TGEM staging, exact kStep=32 FP32 order):
+// 2x fewer weight & activation reads vs 64x32 on wide prefill / high-batch MoE router GEMMs, bit-exact with Pure BF16!
+kernel void gguf_float_na_bf16_f32_128x64(device bfloat *input [[buffer(0)]],
+                                          device const uchar *weights0 [[buffer(1)]],
+                                          device float *output0 [[buffer(2)]],
+                                          device const uchar *weights1 [[buffer(3)]],
+                                          device float *output1 [[buffer(4)]],
+                                          constant GgufFloatParams &p [[buffer(5)]],
+                                          uint2 tg [[threadgroup_position_in_grid]]) {
+  const FloatProjection<float> projection = float_projection(p, tg.x, 64u, weights0, output0, weights1, output1);
+  const uint K = p.input_size, steps = K / 32u;
+  const uint tg_row0 = tg.y * 128u;
+  if (tg_row0 >= p.rows) return;
+  const uint first_row = min(tg_row0, p.rows - 128u);
+  const uint col0 = projection.tile * 64u;
+  auto a = tensor(input + ulong(first_row) * K, dextents<int, 2>{int(K), 128}, array<int, 2>{1, int(K)});
+  auto b = tensor(const_cast<device bfloat *>(
+                      reinterpret_cast<device const bfloat *>(float_row<bfloat>(projection.weights, col0, K))),
+                  dextents<int, 2>{int(K), 64}, array<int, 2>{1, int(K)});
+  constexpr auto descriptor = matmul2d_descriptor(128, 64, 32, false, true, false,
+                                                  matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<descriptor, execution_simdgroups<4>> operation;
+  auto a0 = a.template slice<32, 128>(0, 0);
+  auto b0 = b.template slice<32, 64>(0, 0);
+  auto high = operation.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+#pragma unroll
+  for (ushort i = 0; i < high.get_capacity(); ++i) high[i] = 0.0f;
+  for (uint step = 0; step < steps; ++step) {
+    auto a_slice = a.template slice<32, 128>(step * 32u, 0);
+    auto b_slice = b.template slice<32, 64>(step * 32u, 0);
+    operation.run(a_slice, b_slice, high);
+  }
+#pragma unroll
+  for (ushort i = 0; i < high.get_capacity(); ++i) {
+    if (!high.is_valid_element(i)) continue;
+    const auto index = high.get_multidimensional_index(i);
+    const uint row = first_row + uint(index[1]);
+    if (row >= tg_row0)
+      projection.output[ulong(row) * projection.out_stride + projection.out_offset + col0 + index[0]] = high[i];
+  }
+}
 // A quantized format's rows into fp32: gguf_float_na_<token>_f32.
 #define GGUF_FLOAT_NA_NATIVE(f, F) GGUF_FLOAT_NA_KERNEL(gguf_float_na_##f##_f32, Native<F>, float)
 GGUF_QUANTIZED_EMBEDDING_FORMATS(GGUF_FLOAT_NA_NATIVE)

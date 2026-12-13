@@ -30,6 +30,9 @@ public:
   static void addDraftProposals(metal::CommandGraph &graph, metal::MetalBuffer source,
                                 metal::MetalBuffer destination, uint32_t lanes,
                                 uint32_t activePositions, uint32_t queryRows, uint32_t width);
+  static void addDraftPrefix(metal::CommandGraph &graph, metal::MetalBuffer source,
+                             metal::MetalBuffer destination, uint32_t lanes,
+                             uint32_t keepRows, uint32_t queryRows, uint32_t width);
 };
 
 } // namespace splash::ops

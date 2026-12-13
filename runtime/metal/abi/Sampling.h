@@ -203,9 +203,11 @@ struct SelectorBatchParams {
   // 0 = legacy [lane * 8 + pos + 1] layout over all 7 proposals;
   // 1..7 = packed [lane * active_positions + pos] layout over first active_positions proposals.
   uint32_t active_positions;
+  // 0 = legacy SPLASH_DRAFT_QUERY_ROWS (8) stride in selector_hidden; otherwise rows per lane (e.g. 4).
+  uint32_t selector_stride;
 };
 
-static_assert(sizeof(SelectorBatchParams) == 32 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(SelectorBatchParams) == 36 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Draft selector parameters are the same size on both sides");
 
 // The most tokens a host chain proposes: a verify block's rows after its

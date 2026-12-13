@@ -57,7 +57,7 @@ uint32_t DraftSelector::shards(uint32_t lanes, uint32_t cores, uint32_t threadgr
 void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &buffers,
                         const DraftCodebooks &codebooks, DraftVocabulary vocabulary, uint32_t stride,
                         std::span<const DraftTreeLane> lanes, uint32_t shards, float softcap,
-                        uint32_t activePositions) const {
+                        uint32_t activePositions, uint32_t selectorStride) const {
   if (lanes.empty() || lanes.size() > SPLASH_MAXIMUM_BATCH_WIDTH)
     throw std::invalid_argument("invalid draft selector batch");
   if (activePositions > kPositions)
@@ -81,6 +81,7 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
   params.trailing = vocabulary.trailing;
   params.shards = shards;
   params.active_positions = activePositions;
+  params.selector_stride = selectorStride;
   DraftTreeParams tree{};
   tree.lanes = count;
   tree.softcap = softcap;
@@ -110,7 +111,8 @@ void DraftSelector::add(metal::CommandGraph &graph, const DraftSelectorBuffers &
   // A lane's proposal positions take rows 1-7 of its eight query rows of the
   // logits and the selector hidden rows; its tree takes a verify block's rows.
   const DraftSelectorWorkspace workspace = DraftSelector::workspace(count * kPositions);
-  const uint64_t queryRows = uint64_t{count} * SPLASH_DRAFT_QUERY_ROWS;
+  const uint32_t hiddenStride = selectorStride ? selectorStride : SPLASH_DRAFT_QUERY_ROWS;
+  const uint64_t queryRows = uint64_t{count} * hiddenStride;
   const uint64_t codebook = uint64_t{vocabulary_} * SPLASH_DRAFT_SELECTOR_RANK * 2;
   const uint64_t treeRows = uint64_t{count} * SPLASH_TARGET_VERIFY_ROWS;
   const uint32_t active = activePositions ? activePositions : kPositions;

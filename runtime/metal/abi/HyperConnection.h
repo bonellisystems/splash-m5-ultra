@@ -75,6 +75,14 @@ struct HyperConnectionQ8Params {
 static_assert(sizeof(HyperConnectionQ8Params) == 24,
               "hyper-connection q8 parameters are 24 bytes on both sides");
 
+struct HyperConnectionMoeParams {
+  HyperConnectionParams hyper;
+  uint32_t routes_per_row;
+};
+
+static_assert(sizeof(HyperConnectionMoeParams) == 24,
+              "hyper-connection moe parameters are 24 bytes on both sides");
+
 // Post-loop contrastive decoding on the fp32 residual streams at core_end
 // (kernels/shared/loop_adapter.metal): extrapolates the final loop pass away
 // from a reference pass (first or prev), RMS-matched per stream.

@@ -309,17 +309,22 @@ bool useInt8FusedGateUpQ8(const MoePlan &plan, const BlockMoeWeights &weights) n
 MoeGroupParams groupParams(const MoePlan &plan, const BlockMoeWeights &weights) {
   const MoeShape shape = plan.shape();
   const bool plain8 = !weights.stream && isPlain8Experts(shape, weights);
+  const bool plain8NarrowM8 =
+      usePlain8Narrow(plan, weights) && plan.rows() <= 8u && shape.hiddenSize % 512u == 0u &&
+      shape.expertIntermediateSize == 512u;
   const bool plain8M128 = plain8 && plan.rows() >= 2048u && plan.tileRows() == 64u;
   const bool int8M128 = plan.configuration().int8Passes && plan.tileRows() == 128;
   const bool int8M128Fused = useInt8FusedGateUpQ8(plan, weights) && int8M128;
   const uint32_t gateUpCols =
-      plain8 ? shape.expertIntermediateSize / GGUF_TILE_COLUMNS
+      plain8NarrowM8 ? shape.expertIntermediateSize / 32u
+      : plain8 ? shape.expertIntermediateSize / GGUF_TILE_COLUMNS
       : int8M128Fused ? (shape.expertIntermediateSize / GGUF_TILE_COLUMNS) * 2u
       : (plan.configuration().int8Passes || useBf16DirectExperts(plan, weights))
           ? shape.expertIntermediateSize / GGUF_TILE_COLUMNS
           : shape.expertIntermediateSize / GGUF_STAGED_COLUMNS;
   const uint32_t downCols =
-      int8M128 ? (shape.hiddenSize / GGUF_TILE_COLUMNS) * 2u : shape.hiddenSize / GGUF_TILE_COLUMNS;
+      plain8NarrowM8 ? shape.hiddenSize / 32u
+      : int8M128 ? (shape.hiddenSize / GGUF_TILE_COLUMNS) * 2u : shape.hiddenSize / GGUF_TILE_COLUMNS;
   return {plan.rows(),
           shape.expertsPerToken,
           plain8M128 ? 128u : plan.tileRows(),
@@ -533,22 +538,23 @@ void addPlain8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, con
   const auto [downSw0, downSmeta] = sharedOrSlots(weights.down);
 
   if (usePlain8Narrow(plan, weights)) {
-    // Narrow B1 verify mode (rows <= 16): parallel 8-col-tile zero-gather gate+up (~240 TGs across 80 cores!),
-    // 100% disjoint scratch ping-pong (expertIntermediate <-> expertOutput) with 4-group down quantize!
+    // Narrow B1 verify mode (rows <= 16): zero-gather gate+up + 4-group down quantize.
+    // For rows <= 8, bandwidth-saturated SIMD-GEMV (~960/1920 TGs) loops only over live tile.rows!
+    const bool useM8 = rows <= 8u && hidden % 512u == 0u && intermediate == 512u;
     graph.add("plain8_quantize_rows_packed", {buffers.input, scratch.expertIntermediate},
               Plain8QuantParams{hidden, rows}, {rows, 1, 1}, {128, 1, 1});
     const Plain8MoeNarrowParams np{
         {hidden, intermediate, shape.experts, floorSlots, chunkSlots, MOE_TILES_ALL, routes, shape.sharedSlices},
         rows,
         shape.routesPerToken()};
-    graph.add("plain8_moe_narrow_gate_up_m16",
+    graph.add(useM8 ? "plain8_moe_narrow_gate_up_sg_m8" : "plain8_moe_narrow_gate_up_m16",
               {scratch.expertIntermediate, scratch.groupedRoutes, scratch.tileDescriptors, scratch.tileCount, gateSw0,
                gateSmeta, upSw0, upSmeta, scratch.expertOutput, weights.slotTable, weights.expertScales},
-              np, {group.gate_up_columns, tiles, 1u}, gateUpGrid, {128, 1, 1});
+              np, {group.gate_up_columns, tiles, 1u}, gateUpGrid, {useM8 ? 256u : 128u, 1, 1});
     graph.addresses(weights.chunks.planes());
     graph.add("plain8_quantize_rows_g4_packed", {scratch.expertOutput, scratch.expertIntermediate},
               Plain8QuantParams{intermediate, routes}, {routes, 1, 1}, {128, 1, 1});
-    graph.add("plain8_moe_down_g4_m16",
+    graph.add(useM8 ? "plain8_moe_down_g4_sg_m8" : "plain8_moe_down_g4_m16",
               {scratch.expertIntermediate, scratch.tileDescriptors, scratch.tileCount, downSw0, downSmeta,
                scratch.expertOutput, weights.slotTable, weights.expertScales},
               Plain8MoeParams{intermediate, hidden, shape.experts, floorSlots, chunkSlots, MOE_TILES_ALL, routes,
@@ -582,8 +588,13 @@ void addPlain8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, con
                               shape.sharedSlices},
               {group.gate_up_columns, tiles, 1u}, gateUpGrid, {128, 1, 1});
     graph.addresses(weights.chunks.planes());
-    graph.add("plain8_quantize_rows_packed", {scratch.expertIntermediate, scratch.groupedInput},
-              Plain8QuantParams{intermediate, routes}, {routes, 1, 1}, {128, 1, 1});
+    if (intermediate == 512u) {
+      graph.add("plain8_quantize_rows_k512_packed", {scratch.expertIntermediate, scratch.groupedInput},
+                Plain8QuantParams{intermediate, routes}, {(routes + 3u) / 4u, 1, 1}, {128, 1, 1});
+    } else {
+      graph.add("plain8_quantize_rows_packed", {scratch.expertIntermediate, scratch.groupedInput},
+                Plain8QuantParams{intermediate, routes}, {routes, 1, 1}, {128, 1, 1});
+    }
     graph.add("plain8_moe_down_m128",
               {scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount, downSw0, downSmeta,
                scratch.expertOutput, weights.slotTable, weights.expertScales},
@@ -603,8 +614,13 @@ void addPlain8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, con
                             shape.sharedSlices},
             {group.gate_up_columns, tiles, 1u}, gateUpGrid, {128, 1, 1});
   graph.addresses(weights.chunks.planes());
-  graph.add("plain8_quantize_rows_packed", {scratch.expertIntermediate, scratch.groupedInput},
-            Plain8QuantParams{intermediate, routes}, {routes, 1, 1}, {128, 1, 1});
+  if (intermediate == 512u) {
+    graph.add("plain8_quantize_rows_k512_packed", {scratch.expertIntermediate, scratch.groupedInput},
+              Plain8QuantParams{intermediate, routes}, {(routes + 3u) / 4u, 1, 1}, {128, 1, 1});
+  } else {
+    graph.add("plain8_quantize_rows_packed", {scratch.expertIntermediate, scratch.groupedInput},
+              Plain8QuantParams{intermediate, routes}, {routes, 1, 1}, {128, 1, 1});
+  }
   graph.add("plain8_moe_down" + suffix,
             {scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount, downSw0, downSmeta, scratch.expertOutput,
              weights.slotTable, weights.expertScales},
@@ -729,7 +745,7 @@ void MoE::addResident(metal::CommandGraph &graph, const MoeBuffers &buffers,
 // and passes over every expert. Then the combine.
 void MoE::addRouted(metal::CommandGraph &graph, const MoeBuffers &buffers,
                     const BlockMoeWeights &weights, const MoePlan &plan,
-                    const MoeCombineConvolution *convolution) {
+                    const MoeCombineConvolution *convolution, bool skipCombine) {
   const MoeGroupParams group = groupParams(plan, weights);
   if (weights.stream) {
     addExperts(graph, buffers, weights, weights.loadSlotTable, plan, group, MOE_TILES_LOADED);
@@ -741,7 +757,7 @@ void MoE::addRouted(metal::CommandGraph &graph, const MoeBuffers &buffers,
     addGather(graph, buffers, plan);
     addExperts(graph, buffers, weights, weights.slotTable, plan, group, MOE_TILES_ALL);
   }
-  addCombine(graph, buffers, plan, convolution);
+  if (!skipCombine) addCombine(graph, buffers, plan, convolution);
 }
 
 void MoE::addCombineConvolution(metal::CommandGraph &graph, const MoeCombine &combine,

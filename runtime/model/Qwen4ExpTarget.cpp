@@ -113,6 +113,7 @@ std::vector<metal::MetalBuffer> Qwen4ExpTarget::addPrefill(metal::CommandGraph &
     PrefillStep &step = steps[index];
     planAttention(step);
     step.indexOffsets = offsets;
+    step.layerEnd = layers.end;
     if (const QwenTargetDecodeBuffers *d = step.decode) {
       // A decode step's inputs are its lanes' (prepareVerifyLane,
       // addVerifyInput): the QSA blocks a lane's rows may complete from its
@@ -150,9 +151,15 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
   const ops::HyperShape hs = hyperShape(geometry_);
   const ops::LinearPlan downPlan = linear.plan(hyper.down, step.rows), upPlan = linear.plan(hyper.up, step.rows);
   ops::PreparedInput downPrepared{};
-  if (downPlan.configuration().tile == ops::LinearTile::GgufPrefillInt8 && !hyper.down.rotation &&
-      step.rows > HYPER_CONNECTION_NORM_QUARTER_ROWS && hs.streams == HYPER_CONNECTION_MAXIMUM_STREAMS &&
-      hyper_connection_norm_compiled(hs.hidden)) {
+  if (combines && step.deferredMoeCombine) {
+    step.deferredMoeCombine = false;
+    downPrepared = ops::HyperConnection::addMoeCombineNormPlain8(
+        step.graph, h.streams, hyper.norm, hyper.inject, h.normalized, h.weights, hs, step.rows, scratch,
+        step.buffers.moe.expertOutput, step.buffers.moe.routeRows, step.buffers.moe.routingWeights,
+        step.deferredMoeRoutesPerRow);
+  } else if (downPlan.configuration().tile == ops::LinearTile::GgufPrefillInt8 && !hyper.down.rotation &&
+             step.rows > HYPER_CONNECTION_NORM_QUARTER_ROWS && hs.streams == HYPER_CONNECTION_MAXIMUM_STREAMS &&
+             hyper_connection_norm_compiled(hs.hidden)) {
     downPrepared = ops::HyperConnection::addNormPrefillInt8(
         step.graph, h.streams, hyper.norm, hyper.inject, h.normalized, h.weights, hs, step.rows, scratch,
         downPlan.storageRows(), combines ? h.branch : metal::MetalBuffer{});
@@ -197,9 +204,10 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
   // reads one.
   const bool lowInDown =
       upPlan.input() == ops::LinearInput::Plain && ops::Linear::takesHyperLow(downPlan, hyper.down);
-  linear.add(step.graph, {.input = h.normalized, .output = h.low, .scratch = scratch, .prepared = std::move(downPrepared)},
-             hyper.down, lowInDown ? linear.plan(hyper.down, step.rows, ops::LinearEpilogue::HyperLow) : downPlan);
-  ops::PreparedInput prepared{};
+  const ops::PreparedInput downOut = linear.add(
+      step.graph, {.input = h.normalized, .output = h.low, .scratch = scratch, .prepared = std::move(downPrepared)},
+      hyper.down, lowInDown ? linear.plan(hyper.down, step.rows, ops::LinearEpilogue::HyperLow) : downPlan);
+  ops::PreparedInput prepared = (lowInDown && downOut.source.sameView(h.low)) ? downOut : ops::PreparedInput{};
   if (!lowInDown) {
     if (upInt8 && hs.rank % GGUF_PREFILL_INT8_GROUP == 0) {
       prepared = ops::HyperConnection::addLowPrefillInt8(step.graph, h.low, hs, step.rows, upScratch, upPlan.storageRows());
@@ -258,6 +266,17 @@ bool Qwen4ExpTarget::defersCombine(const PrefillStep &step, uint32_t index) cons
   const bool readsStreams = next && (applications_[index + 1]->ple || loops(index + 1));
   const bool ownBranch = step.decode || steps_.prefillChunks() == 1;
   return ownBranch && !readsStreams && (geometry_.draftReadsNextMix || !geometry_.captureSlot(index));
+}
+
+bool Qwen4ExpTarget::defersMoeCombine(const PrefillStep &step, uint32_t index) const {
+  const bool hasNextMix = (index + 1 < step.layerEnd) || (step.layerEnd == geometry_.layers);
+  if (!hasNextMix || !defersCombine(step, index) || !step.moe || step.rows <= HYPER_CONNECTION_NORM_QUARTER_ROWS)
+    return false;
+  const Qwen4HyperWeights &nextHyper =
+      index + 1 < applications_.size() ? applications_[index + 1]->mixerHyper : weights_.finalHyper;
+  const ops::HyperShape hs = hyperShape(geometry_);
+  return ops::Linear::isPlain8Projection(nextHyper.down) && hs.streams == HYPER_CONNECTION_MAXIMUM_STREAMS &&
+         hs.hidden == 2048u && step.ffn.residual.sameView(step.scratch.zeros);
 }
 
 void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
@@ -413,7 +432,10 @@ const ops::BlockMoeWeights *Qwen4ExpTarget::moe(uint32_t index) const { return &
 
 void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const {
   const Qwen4Scratch &h = step.scratch;
-  ops::MoE::addRouted(step.graph, step.ffn, applications_[index]->ffn, *step.moe);
+  const bool fuseMoeCombine = defersMoeCombine(step, index);
+  ops::MoE::addRouted(step.graph, step.ffn, applications_[index]->ffn, *step.moe, nullptr, fuseMoeCombine);
+  step.deferredMoeCombine = fuseMoeCombine;
+  if (fuseMoeCombine) step.deferredMoeRoutesPerRow = step.moe->shape().routesPerToken();
   if (!defersCombine(step, index))
     ops::HyperConnection::addCombine(step.graph, h.streams, h.branch, h.weights, hyperShape(geometry_), step.rows);
   // The draft reads a decode step's every row of the layers it captures: the

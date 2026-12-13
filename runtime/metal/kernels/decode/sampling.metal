@@ -1327,8 +1327,9 @@ kernel void draft_select_edges(
   device float *table = partial_values +
                         ulong(params.lanes) * Positions * MostShards * Candidates +
                         ulong(row) * Candidates * Candidates;
+  const uint hidden_stride = params.selector_stride ? params.selector_stride : Rows;
   device const bfloat *row_hidden =
-      hidden + (ulong(batch) * Rows + position + 1) * Rank;
+      hidden + (ulong(batch) * hidden_stride + position + 1) * Rank;
   for (uint task = simd_group; task < tasks; task += threads / 32) {
     uint predecessor_index = task / (Candidates / TaskCandidates);
     uint first_candidate =

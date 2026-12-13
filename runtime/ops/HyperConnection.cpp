@@ -153,6 +153,43 @@ PreparedInput HyperConnection::addNormPlain8(metal::CommandGraph &graph, metal::
   return {std::move(normalized), LinearInput::PrefillInt8};
 }
 
+PreparedInput HyperConnection::addMoeCombineNormPlain8(
+    metal::CommandGraph &graph, metal::MetalBuffer streams, const NormWeights &norm, metal::MetalBuffer inject,
+    metal::MetalBuffer normalized, metal::MetalBuffer weights, HyperShape shape, uint32_t rows, LinearScratch scratch,
+    metal::MetalBuffer expertOutput, metal::MetalBuffer routeRows, metal::MetalBuffer routingWeights,
+    uint32_t routesPerRow) {
+  requireShape(shape);
+  if (shape.streams != HYPER_CONNECTION_MAXIMUM_STREAMS || shape.hidden != 2048u || !routesPerRow)
+    throw std::invalid_argument("no fused MoE hyper-connection norm kernel for the shape");
+  if (!norm.float32) throw std::invalid_argument("the hyper-connection norm is not F32");
+  const bool injects = static_cast<bool>(inject);
+  requireBytes(streams, streamBytes(shape, rows), "hyper-connection streams");
+  requireBytes(norm.buffer, norm.bytes(shape.width()), "hyper-connection norm");
+  requireBytes(normalized, bfloat16Bytes(rows, shape.width()), "hyper-connection normalized");
+  requireBytes(weights, weightBytes(shape, rows), "hyper-connection weight");
+  requireBytes(scratch.input, uint64_t{rows} * shape.width(), "plain8 hyper codes");
+  requireBytes(scratch.sums, uint64_t{rows} * shape.streams * sizeof(float), "plain8 hyper scales");
+  const uint64_t routes = uint64_t{rows} * routesPerRow;
+  requireBytes(expertOutput, routes * shape.hidden * sizeof(uint16_t), "moe hyper expert output");
+  requireBytes(routeRows, routes * sizeof(uint32_t), "moe hyper route rows");
+  requireBytes(routingWeights, routes * sizeof(float), "moe hyper routing weights");
+  if (injects)
+    requireBytes(inject, uint64_t{shape.streams} * shape.width() * sizeof(float), "hyper-connection injection");
+  std::vector<metal::MetalBuffer> bindings{std::move(streams),
+                                           norm.buffer,
+                                           injects ? inject : norm.buffer,
+                                           normalized,
+                                           std::move(weights),
+                                           std::move(expertOutput),
+                                           std::move(routeRows),
+                                           std::move(routingWeights),
+                                           scratch.input,
+                                           scratch.sums};
+  graph.add("hyper_connection_moe_combine_norm_loaded_plain8_2048", std::move(bindings),
+            HyperConnectionMoeParams{hyperParams(shape, rows, injects), routesPerRow}, {rows, 1, 1}, {kThreads, 1, 1});
+  return {std::move(normalized), LinearInput::PrefillInt8};
+}
+
 PreparedInput HyperConnection::addLow(metal::CommandGraph &graph, metal::MetalBuffer low, HyperShape shape,
                                       uint32_t rows, LinearScratch scratch, LinearInput layout) {
   requireShape(shape);
