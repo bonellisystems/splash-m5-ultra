@@ -369,6 +369,36 @@ inline uint2 plain8_swizzle_walk32(uint at, uint cols, uint row_tiles) {
   return uint2(group * 32u + (rem % w), rem / w);
 }
 
+// Zero-dead-TG 8x8 2D tile-block swizzle for M5 Ultra L2/SLC reuse across both A and B.
+inline uint2 plain8_swizzle_2d8(uint t, uint cols, uint row_tiles) {
+  const uint grp = min(8u, row_tiles);
+  const uint full_m = (row_tiles / grp) * grp * cols;
+  uint tm_base, band_h, t_band;
+  if (t < full_m) {
+    const uint row_band = t / (grp * cols);
+    tm_base = row_band * grp;
+    band_h = grp;
+    t_band = t - row_band * (grp * cols);
+  } else {
+    tm_base = (row_tiles / grp) * grp;
+    band_h = row_tiles - tm_base;
+    t_band = t - full_m;
+  }
+  const uint gc = min(8u, cols);
+  const uint bc_full = cols / gc;
+  const uint full_n = band_h * (bc_full * gc);
+  uint tn_base, w;
+  if (t_band < full_n) {
+    const uint col_blk = t_band / (band_h * gc);
+    tn_base = col_blk * gc;
+    w = t_band - col_blk * (band_h * gc);
+  } else {
+    tn_base = bc_full * gc;
+    w = t_band - full_n;
+  }
+  return uint2(tn_base + (w / band_h), tm_base + (w % band_h));
+}
+
 // ---- 3. Dense 1-Scale Full-K NAX GEMM (BM in {16, 32, 64, 128}, BN = 64, 4 SGs = 128 threads, coalesced uint4) ----
 template <uint BM, GgufEpilogue Ep, bool Swizzled>
 inline void plain8_gemm_impl(device int8_t *codes, device const float *sa, device int8_t *w0,
@@ -463,25 +493,94 @@ PLAIN8_GEMM_ALL_EP(128, true)
 #undef PLAIN8_GEMM_ALL_EP
 #undef PLAIN8_GEMM_ENTRY
 
-// ---- 3b. Dense 4-Quarter NAX GEMM (hyper.down 4x2048, out_proj/o_proj 4x1024; zero-spill TGEM + coalesced uint4) ----
-template <uint BM, uint SGs, GgufEpilogue Ep, bool Swizzled>
-inline void plain8_gemm_s4_impl(device int8_t *codes, device const float *sa, device int8_t *w0,
-                                device const float *meta, device bfloat *output, device const bfloat *aux,
-                                constant Plain8GemmParams &p, uint2 tid, uint local_tid,
-                                threadgroup float *sb_tg, threadgroup float *sa_tg, threadgroup int32_t *acc_tg) {
-  static_assert(SGs == 4u && BM % 16u == 0u, "4-SG coalesced 8-col-per-thread layout");
-  constexpr uint kRowsPerThread = BM / 16u;
-  const uint cols64 = p.columns / 64u;
+// ---- 3a. Wide 8-SG Full-K NAX GEMM (64x128, 128x128, 256x64; zero out_tg via direct dT.store + 8x8 2D swizzle) ----
+template <uint BM, uint BN, uint SGs, GgufEpilogue Ep>
+inline void plain8_gemm_wide_impl(device int8_t *codes, device const float *sa, device int8_t *w0,
+                                  device const float *meta, device bfloat *output, device const bfloat *aux,
+                                  constant Plain8GemmParams &p, uint tg_id, uint local_tid,
+                                  threadgroup float *sb_tg, threadgroup float *sa_tg) {
+  const uint col_tiles = p.columns / BN;
   const uint row_tiles = (p.rows + BM - 1u) / BM;
-  uint2 tile;
-  if constexpr (Swizzled) {
-    const uint at = tid.y * 16u + tid.x;
-    if (at >= cols64 * row_tiles) return;
-    tile = plain8_swizzle_walk(at, cols64, row_tiles);
-  } else {
-    if (tid.x >= cols64 || tid.y >= row_tiles) return;
-    tile = uint2(tid.x, tid.y);
+  if (tg_id >= col_tiles * row_tiles) return;
+  const uint2 tile = plain8_swizzle_2d8(tg_id, col_tiles, row_tiles);
+  const uint r0 = tile.y * BM;
+  const uint c0 = tile.x * BN;
+  const uint live_m = min(BM, p.rows - r0);
+  const uint scale_stride = p.plane_input_size / 256u;
+
+  for (uint i = local_tid; i < BN; i += SGs * 32u) sb_tg[i] = meta[ulong(c0 + i) * scale_stride];
+  for (uint i = local_tid; i < live_m; i += SGs * 32u) sa_tg[i] = sa[r0 + i];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  auto mA = tensor(codes + ulong(r0) * p.input_size, dextents<int, 2>{int(p.input_size), int(live_m)},
+                   array<int, 2>{1, int(p.input_size)});
+  auto mB = tensor(w0 + ulong(c0) * p.plane_input_size, dextents<int, 2>{int(p.input_size), int(BN)},
+                   array<int, 2>{1, int(p.plane_input_size)});
+  constexpr auto desc = matmul2d_descriptor(BM, BN, dynamic_length_v<int>, false, true, false,
+                                            matmul2d_descriptor::mode::multiply);
+  matmul2d<desc, execution_simdgroups<SGs>> op;
+  auto acc = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mB), int32_t>();
+  op.run(mA, mB, acc);
+
+  if (live_m == BM) {
+    auto dT = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mB), bfloat>();
+    for (ushort e = 0; e < acc.get_capacity(); ++e) {
+      if (!acc.is_valid_element(e)) continue;
+      const auto idx = acc.get_multidimensional_index(e);
+      const uint lr = uint(idx[1]), lc = uint(idx[0]);
+      const float v = float(acc[e]) * sa_tg[lr] * sb_tg[lc];
+      if constexpr (Ep == EpNone || Ep == EpHyperLow) {
+        dT[e] = plain8_apply_epilogue<Ep>(v, aux, 0u, p.extra);
+      } else {
+        const ulong o = ulong(r0 + lr) * p.out_stride + p.out_offset + c0 + lc;
+        dT[e] = plain8_apply_epilogue<Ep>(v, aux, o, p.extra);
+      }
+    }
+    auto tC = tensor(output + ulong(r0) * p.out_stride + p.out_offset + c0, dextents<int, 2>{int(BN), int(BM)},
+                     array<int, 2>{1, int(p.out_stride)});
+    dT.store(tC);
+    return;
   }
+  for (ushort e = 0; e < acc.get_capacity(); ++e) {
+    if (!acc.is_valid_element(e)) continue;
+    const auto idx = acc.get_multidimensional_index(e);
+    const uint lr = uint(idx[1]), lc = uint(idx[0]);
+    if (lr < live_m) {
+      const ulong o = ulong(r0 + lr) * p.out_stride + p.out_offset + c0 + lc;
+      const float v = float(acc[e]) * sa_tg[lr] * sb_tg[lc];
+      output[o] = plain8_apply_epilogue<Ep>(v, aux, o, p.extra);
+    }
+  }
+}
+
+#define PLAIN8_GEMM_WIDE_ENTRY(BM, BN, SGs, ep, Ep)                                                                     \
+  kernel void plain8_gemm_##BM##x##BN##_##ep(                                                                           \
+      device int8_t *codes [[buffer(0)]], device const float *sa [[buffer(1)]], device int8_t *w0 [[buffer(2)]],        \
+      device const float *meta [[buffer(3)]], device bfloat *output [[buffer(4)]],                                      \
+      device const bfloat *aux [[buffer(5)]], constant Plain8GemmParams &p [[buffer(6)]],                               \
+      uint tg_id [[threadgroup_position_in_grid]], uint local_tid [[thread_index_in_threadgroup]]) {                    \
+    threadgroup float sb_tg[BN];                                                                                        \
+    threadgroup float sa_tg[BM];                                                                                        \
+    plain8_gemm_wide_impl<BM, BN, SGs, Ep>(codes, sa, w0, meta, output, aux, p, tg_id, local_tid, sb_tg, sa_tg);        \
+  }
+#define PLAIN8_GEMM_WIDE_ALL_EP(BM, BN, SGs)                                                                            \
+  PLAIN8_GEMM_WIDE_ENTRY(BM, BN, SGs, a, EpNone)                                                                        \
+  PLAIN8_GEMM_WIDE_ENTRY(BM, BN, SGs, r, EpResidual)                                                                    \
+  PLAIN8_GEMM_WIDE_ENTRY(BM, BN, SGs, g, EpUpWithGate)                                                                  \
+  PLAIN8_GEMM_WIDE_ENTRY(BM, BN, SGs, l, EpHyperLow)
+
+PLAIN8_GEMM_WIDE_ALL_EP(64, 128, 8)
+PLAIN8_GEMM_WIDE_ALL_EP(128, 128, 8)
+PLAIN8_GEMM_WIDE_ALL_EP(256, 64, 8)
+#undef PLAIN8_GEMM_WIDE_ALL_EP
+#undef PLAIN8_GEMM_WIDE_ENTRY
+
+// ---- 3b. Dense 4-Quarter NAX GEMM (hyper.down 4x2048, out_proj/o_proj 4x1024; barrier-free register fold, CAP<=32) ----
+template <uint BM, uint SGs, GgufEpilogue Ep>
+inline void plain8_gemm_s4_core(device int8_t *codes, device const float *sa, device int8_t *w0,
+                                device const float *meta, device bfloat *output, device const bfloat *aux,
+                                constant Plain8GemmParams &p, uint2 tile, uint local_tid,
+                                threadgroup float *sb_tg, threadgroup float *sa_tg) {
   const uint r0 = tile.y * BM;
   const uint c0 = tile.x * 64u;
   const uint live_m = min(BM, p.rows - r0);
@@ -496,86 +595,81 @@ inline void plain8_gemm_s4_impl(device int8_t *codes, device const float *sa, de
   constexpr auto desc = matmul2d_descriptor(BM, 64, dynamic_length_v<int>, false, true, false,
                                             matmul2d_descriptor::mode::multiply);
   matmul2d<desc, execution_simdgroups<SGs>> op;
-  tensor<threadgroup int32_t, dextents<int, 2>, tensor_inline> tAcc(acc_tg, dextents<int, 2>{64, int(BM)},
-                                                                    array<int, 2>{1, 64});
   auto mA0 = tensor(codes + ulong(r0) * p.input_size, dextents<int, 2>{int(k_q), int(live_m)},
                     array<int, 2>{1, int(p.input_size)});
   auto mB0 = tensor(w0 + ulong(c0) * p.plane_input_size, dextents<int, 2>{int(k_q), 64},
                     array<int, 2>{1, int(p.plane_input_size)});
-  auto acc = op.template get_destination_cooperative_tensor<decltype(mA0), decltype(mB0), int32_t>();
-
-  const uint col_off = (local_tid & 7u) * 8u;
-  const uint r_base = local_tid >> 3u;
-  float4 sum_lo[kRowsPerThread];
-  float4 sum_hi[kRowsPerThread];
-#pragma unroll
-  for (uint rr = 0u; rr < kRowsPerThread; ++rr) {
-    sum_lo[rr] = float4(0.0f);
-    sum_hi[rr] = float4(0.0f);
+  auto sum = op.template get_destination_cooperative_tensor<decltype(mA0), decltype(mB0), float>();
+  for (ushort e = 0; e < sum.get_capacity(); ++e) {
+    if (sum.is_valid_element(e)) sum[e] = 0.0f;
   }
-
+  {
+    auto acc = op.template get_destination_cooperative_tensor<decltype(mA0), decltype(mB0), int32_t>();
 #pragma unroll
-  for (uint q = 0u; q < 4u; ++q) {
-    const uint k0 = q * k_q;
-    auto mA = tensor(codes + ulong(r0) * p.input_size + k0, dextents<int, 2>{int(k_q), int(live_m)},
-                     array<int, 2>{1, int(p.input_size)});
-    auto mB = tensor(w0 + ulong(c0) * p.plane_input_size + k0, dextents<int, 2>{int(k_q), 64},
-                     array<int, 2>{1, int(p.plane_input_size)});
-    op.run(mA, mB, acc);
-    acc.store(tAcc);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-#pragma unroll
-    for (uint rr = 0u; rr < kRowsPerThread; ++rr) {
-      const uint lr = r_base + rr * 16u;
-      if (lr < live_m) {
-        const float sav = sa_tg[lr * 4u + q];
-        threadgroup const int4 *ap = reinterpret_cast<threadgroup const int4 *>(acc_tg + lr * 64u + col_off);
-        sum_lo[rr] += float4(ap[0]) * sav;
-        sum_hi[rr] += float4(ap[1]) * sav;
+    for (uint q = 0u; q < 4u; ++q) {
+      const uint k0 = q * k_q;
+      auto mA = tensor(codes + ulong(r0) * p.input_size + k0, dextents<int, 2>{int(k_q), int(live_m)},
+                       array<int, 2>{1, int(p.input_size)});
+      auto mB = tensor(w0 + ulong(c0) * p.plane_input_size + k0, dextents<int, 2>{int(k_q), 64},
+                       array<int, 2>{1, int(p.plane_input_size)});
+      op.run(mA, mB, acc);
+      for (ushort e = 0; e < acc.get_capacity(); ++e) {
+        if (!acc.is_valid_element(e)) continue;
+        const auto idx = acc.get_multidimensional_index(e);
+        const uint lr = uint(idx[1]);
+        if (lr < live_m) sum[e] += float(acc[e]) * sa_tg[lr * 4u + q];
       }
     }
-    if (q < 3u) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  const float4 sb_lo = *reinterpret_cast<threadgroup const float4 *>(sb_tg + col_off);
-  const float4 sb_hi = *reinterpret_cast<threadgroup const float4 *>(sb_tg + col_off + 4u);
-#pragma unroll
-  for (uint rr = 0u; rr < kRowsPerThread; ++rr) {
-    const uint lr = r_base + rr * 16u;
-    if (lr >= live_m) continue;
-    const float4 v_lo = sum_lo[rr] * sb_lo;
-    const float4 v_hi = sum_hi[rr] * sb_hi;
-    const ulong o = ulong(r0 + lr) * p.out_stride + p.out_offset + c0 + col_off;
-    bfloat4 out_lo, out_hi;
-    if constexpr (Ep == EpNone) {
-      out_lo = bfloat4(v_lo);
-      out_hi = bfloat4(v_hi);
-    } else if constexpr (Ep == EpHyperLow) {
-      const float inv_s = 1.0f / float(p.extra);
-      const float4 bf_lo = float4(bfloat4(v_lo)) * inv_s;
-      const float4 bf_hi = float4(bfloat4(v_hi)) * inv_s;
-      out_lo = bfloat4(float4(splash_silu(bf_lo.x), splash_silu(bf_lo.y), splash_silu(bf_lo.z), splash_silu(bf_lo.w)));
-      out_hi = bfloat4(float4(splash_silu(bf_hi.x), splash_silu(bf_hi.y), splash_silu(bf_hi.z), splash_silu(bf_hi.w)));
-    } else if constexpr (Ep == EpResidual) {
-      const uint4 araw = *reinterpret_cast<device const uint4 *>(aux + o);
-      out_lo = bfloat4(v_lo + float4(as_type<bfloat4>(araw.xy)));
-      out_hi = bfloat4(v_hi + float4(as_type<bfloat4>(araw.zw)));
-    } else {
-      const uint4 araw = *reinterpret_cast<device const uint4 *>(aux + o);
-      const float4 g_lo = float4(as_type<bfloat4>(araw.xy));
-      const float4 g_hi = float4(as_type<bfloat4>(araw.zw));
-      const float4 u_lo = float4(bfloat4(v_lo));
-      const float4 u_hi = float4(bfloat4(v_hi));
-      out_lo = bfloat4(float4(u_lo.x * splash_silu(g_lo.x), u_lo.y * splash_silu(g_lo.y), u_lo.z * splash_silu(g_lo.z),
-                              u_lo.w * splash_silu(g_lo.w)));
-      out_hi = bfloat4(float4(u_hi.x * splash_silu(g_hi.x), u_hi.y * splash_silu(g_hi.y), u_hi.z * splash_silu(g_hi.z),
-                              u_hi.w * splash_silu(g_hi.w)));
+  if (live_m == BM) {
+    auto dT = op.template get_destination_cooperative_tensor<decltype(mA0), decltype(mB0), bfloat>();
+    for (ushort e = 0; e < sum.get_capacity(); ++e) {
+      if (!sum.is_valid_element(e)) continue;
+      const auto idx = sum.get_multidimensional_index(e);
+      const uint lr = uint(idx[1]), lc = uint(idx[0]);
+      const float v = sum[e] * sb_tg[lc];
+      if constexpr (Ep == EpNone || Ep == EpHyperLow) {
+        dT[e] = plain8_apply_epilogue<Ep>(v, aux, 0u, p.extra);
+      } else {
+        const ulong o = ulong(r0 + lr) * p.out_stride + p.out_offset + c0 + lc;
+        dT[e] = plain8_apply_epilogue<Ep>(v, aux, o, p.extra);
+      }
     }
-    uint4 packed;
-    packed.xy = as_type<uint2>(out_lo);
-    packed.zw = as_type<uint2>(out_hi);
-    *reinterpret_cast<device uint4 *>(output + o) = packed;
+    auto tC = tensor(output + ulong(r0) * p.out_stride + p.out_offset + c0, dextents<int, 2>{64, int(BM)},
+                     array<int, 2>{1, int(p.out_stride)});
+    dT.store(tC);
+    return;
   }
+  for (ushort e = 0; e < sum.get_capacity(); ++e) {
+    if (!sum.is_valid_element(e)) continue;
+    const auto idx = sum.get_multidimensional_index(e);
+    const uint lr = uint(idx[1]), lc = uint(idx[0]);
+    if (lr < live_m) {
+      const ulong o = ulong(r0 + lr) * p.out_stride + p.out_offset + c0 + lc;
+      const float v = sum[e] * sb_tg[lc];
+      output[o] = plain8_apply_epilogue<Ep>(v, aux, o, p.extra);
+    }
+  }
+}
+
+template <uint BM, uint SGs, GgufEpilogue Ep, bool Swizzled>
+inline void plain8_gemm_s4_impl(device int8_t *codes, device const float *sa, device int8_t *w0,
+                                device const float *meta, device bfloat *output, device const bfloat *aux,
+                                constant Plain8GemmParams &p, uint2 tid, uint local_tid,
+                                threadgroup float *sb_tg, threadgroup float *sa_tg) {
+  const uint cols64 = p.columns / 64u;
+  const uint row_tiles = (p.rows + BM - 1u) / BM;
+  uint2 tile;
+  if constexpr (Swizzled) {
+    const uint at = tid.y * 16u + tid.x;
+    if (at >= cols64 * row_tiles) return;
+    tile = plain8_swizzle_walk(at, cols64, row_tiles);
+  } else {
+    if (tid.x >= cols64 || tid.y >= row_tiles) return;
+    tile = uint2(tid.x, tid.y);
+  }
+  plain8_gemm_s4_core<BM, SGs, Ep>(codes, sa, w0, meta, output, aux, p, tile, local_tid, sb_tg, sa_tg);
 }
 
 #define PLAIN8_S4_ENTRY(BM, SGs, swiz, ep, Ep)                                                                          \
@@ -586,8 +680,7 @@ inline void plain8_gemm_s4_impl(device int8_t *codes, device const float *sa, de
       uint2 tid [[threadgroup_position_in_grid]], uint local_tid [[thread_index_in_threadgroup]]) {                     \
     threadgroup float sb_tg[64];                                                                                        \
     threadgroup float sa_tg[BM * 4];                                                                                    \
-    threadgroup int32_t acc_tg[BM * 64];                                                                                \
-    plain8_gemm_s4_impl<BM, SGs, Ep, swiz>(codes, sa, w0, meta, output, aux, p, tid, local_tid, sb_tg, sa_tg, acc_tg);  \
+    plain8_gemm_s4_impl<BM, SGs, Ep, swiz>(codes, sa, w0, meta, output, aux, p, tid, local_tid, sb_tg, sa_tg);          \
   }
 #define PLAIN8_S4_ALL_EP(BM, SGs, swiz)                                                                                 \
   PLAIN8_S4_ENTRY(BM, SGs, swiz, a, EpNone)                                                                             \
@@ -600,6 +693,104 @@ PLAIN8_S4_ALL_EP(32, 4, true)
 PLAIN8_S4_ALL_EP(64, 4, true)
 #undef PLAIN8_S4_ALL_EP
 #undef PLAIN8_S4_ENTRY
+
+// 8-SG BM=128 BN=64 4-quarter NAX GEMM (CAP=32, 2.25 KiB TGEM, 1 barrier, 8x8 2D swizzle, direct dT.store).
+#define PLAIN8_S4_128_ENTRY(ep, Ep)                                                                                     \
+  kernel void plain8_gemm_s4_128x64_##ep(                                                                               \
+      device int8_t *codes [[buffer(0)]], device const float *sa [[buffer(1)]], device int8_t *w0 [[buffer(2)]],        \
+      device const float *meta [[buffer(3)]], device bfloat *output [[buffer(4)]],                                      \
+      device const bfloat *aux [[buffer(5)]], constant Plain8GemmParams &p [[buffer(6)]],                               \
+      uint tg_id [[threadgroup_position_in_grid]], uint local_tid [[thread_index_in_threadgroup]]) {                    \
+    threadgroup float sb_tg[64];                                                                                        \
+    threadgroup float sa_tg[128 * 4];                                                                                   \
+    const uint cols64 = p.columns / 64u;                                                                                \
+    const uint row_tiles = (p.rows + 127u) / 128u;                                                                      \
+    if (tg_id >= cols64 * row_tiles) return;                                                                            \
+    const uint2 tile = plain8_swizzle_2d8(tg_id, cols64, row_tiles);                                                    \
+    plain8_gemm_s4_core<128, 8, Ep>(codes, sa, w0, meta, output, aux, p, tile, local_tid, sb_tg, sa_tg);                \
+  }
+PLAIN8_S4_128_ENTRY(a, EpNone)
+PLAIN8_S4_128_ENTRY(r, EpResidual)
+PLAIN8_S4_128_ENTRY(g, EpUpWithGate)
+PLAIN8_S4_128_ENTRY(l, EpHyperLow)
+#undef PLAIN8_S4_128_ENTRY
+
+// 8-SG BM=128 BN=64 Split-2 4-Quarter NAX GEMM for prefill hyper.down (K>=8192, N<=512):
+// Runs 2 quarters per split (4096 K/split), 512 TGs @ 8K (91.4% wave efficiency on 80 cores),
+// CAP=32 register fold (0 K-loop barriers), direct sum.store(tP), paired with plain8_split_reduce_l_q8
+// to eliminate separate plain8_quantize_rows_k256 dispatches.
+// Grid: {cols64 * row_tiles * 2, 1, 1}, Threads: {256, 1, 1}.
+kernel void plain8_gemm_s4_128x64_split2(device int8_t *codes [[buffer(0)]], device const float *sa [[buffer(1)]],
+                                         device int8_t *w0 [[buffer(2)]], device const float *meta [[buffer(3)]],
+                                         device float *partials [[buffer(4)]],
+                                         constant Plain8GemmParams &p [[buffer(5)]],
+                                         uint tg_id [[threadgroup_position_in_grid]],
+                                         uint local_tid [[thread_index_in_threadgroup]]) {
+  (void)meta;
+  const uint cols64 = p.columns / 64u;
+  const uint row_tiles = (p.rows + 127u) / 128u;
+  const uint slice_tiles = cols64 * row_tiles;
+  if (tg_id >= slice_tiles * 2u) return;
+  const uint sp = tg_id / slice_tiles;
+  const uint2 tile = plain8_swizzle_2d8(tg_id - sp * slice_tiles, cols64, row_tiles);
+  const uint r0 = tile.y * 128u;
+  const uint c0 = tile.x * 64u;
+  const uint live_m = min(128u, p.rows - r0);
+  const uint k_q = p.input_size / 4u;
+  const uint q_base = sp * 2u;
+
+  threadgroup float sa_tg[128 * 4];
+  const uint sa_cnt = live_m * 4u;
+  for (uint i = local_tid; i < sa_cnt; i += 256u) sa_tg[i] = sa[ulong(r0) * 4u + i];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  constexpr auto desc = matmul2d_descriptor(128, 64, dynamic_length_v<int>, false, true, false,
+                                            matmul2d_descriptor::mode::multiply);
+  matmul2d<desc, execution_simdgroups<8>> op;
+  auto mA0 = tensor(codes + ulong(r0) * p.input_size + ulong(q_base) * k_q, dextents<int, 2>{int(k_q), int(live_m)},
+                    array<int, 2>{1, int(p.input_size)});
+  auto mB0 = tensor(w0 + ulong(c0) * p.plane_input_size + ulong(q_base) * k_q, dextents<int, 2>{int(k_q), 64},
+                    array<int, 2>{1, int(p.plane_input_size)});
+  auto sum = op.template get_destination_cooperative_tensor<decltype(mA0), decltype(mB0), float>();
+  {
+    auto acc = op.template get_destination_cooperative_tensor<decltype(mA0), decltype(mB0), int32_t>();
+    op.run(mA0, mB0, acc);
+    for (ushort e = 0; e < acc.get_capacity(); ++e) {
+      if (!acc.is_valid_element(e)) continue;
+      const auto idx = acc.get_multidimensional_index(e);
+      const uint lr = uint(idx[1]);
+      sum[e] = (lr < live_m) ? (float(acc[e]) * sa_tg[lr * 4u + q_base]) : 0.0f;
+    }
+    const uint q1 = q_base + 1u;
+    auto mA1 = tensor(codes + ulong(r0) * p.input_size + ulong(q1) * k_q, dextents<int, 2>{int(k_q), int(live_m)},
+                      array<int, 2>{1, int(p.input_size)});
+    auto mB1 = tensor(w0 + ulong(c0) * p.plane_input_size + ulong(q1) * k_q, dextents<int, 2>{int(k_q), 64},
+                      array<int, 2>{1, int(p.plane_input_size)});
+    op.run(mA1, mB1, acc);
+    for (ushort e = 0; e < acc.get_capacity(); ++e) {
+      if (!acc.is_valid_element(e)) continue;
+      const auto idx = acc.get_multidimensional_index(e);
+      const uint lr = uint(idx[1]);
+      if (lr < live_m) sum[e] += float(acc[e]) * sa_tg[lr * 4u + q1];
+    }
+  }
+
+  const ulong split_base = ulong(sp) * ulong(p.rows) * p.out_stride;
+  if (live_m == 128u) {
+    auto tP = tensor(partials + split_base + ulong(r0) * p.out_stride + p.out_offset + c0,
+                     dextents<int, 2>{64, 128}, array<int, 2>{1, int(p.out_stride)});
+    sum.store(tP);
+    return;
+  }
+  for (ushort e = 0; e < sum.get_capacity(); ++e) {
+    if (!sum.is_valid_element(e)) continue;
+    const auto idx = sum.get_multidimensional_index(e);
+    const uint lr = uint(idx[1]), lc = uint(idx[0]);
+    if (lr < live_m) {
+      partials[split_base + ulong(r0 + lr) * p.out_stride + p.out_offset + c0 + lc] = sum[e];
+    }
+  }
+}
 
 // ---- 4. K-Split GEMM (BM in {16, 32, 64, 128}) for narrow-N B1/high-batch/prefill (hyper.down N=256/K=8192, out_proj N=2048/K=4096) ----
 // Grid: {columns/64, (rows+BM-1)/BM, splits}, Threads: {128, 1, 1}.
@@ -710,10 +901,19 @@ kernel void plain8_split_reduce_l_q8(device const float *partials [[buffer(0)]],
   const uint c1 = (uint(lane) + 32u) * 4u;
   float4 sum0 = float4(0.0f);
   float4 sum1 = float4(0.0f);
-  for (uint sp = 0u; sp < p.splits; ++sp) {
-    const ulong sp_off = ulong(sp) * split_stride + row_base;
-    sum0 += *reinterpret_cast<device const float4 *>(partials + sp_off + c0);
-    sum1 += *reinterpret_cast<device const float4 *>(partials + sp_off + c1);
+  if (p.splits == 2u) {
+    const float4 a0 = *reinterpret_cast<device const float4 *>(partials + row_base + c0);
+    const float4 a1 = *reinterpret_cast<device const float4 *>(partials + row_base + c1);
+    const float4 b0 = *reinterpret_cast<device const float4 *>(partials + split_stride + row_base + c0);
+    const float4 b1 = *reinterpret_cast<device const float4 *>(partials + split_stride + row_base + c1);
+    sum0 = a0 + b0;
+    sum1 = a1 + b1;
+  } else {
+    for (uint sp = 0u; sp < p.splits; ++sp) {
+      const ulong sp_off = ulong(sp) * split_stride + row_base;
+      sum0 += *reinterpret_cast<device const float4 *>(partials + sp_off + c0);
+      sum1 += *reinterpret_cast<device const float4 *>(partials + sp_off + c1);
+    }
   }
   const uint ss = p.scale_stride;
   if (ss != 0u) {
@@ -1174,6 +1374,117 @@ PLAIN8_HMIX_ENTRY(32, 4, true)
 PLAIN8_HMIX_ENTRY(64, 4, true)
 #undef PLAIN8_HMIX_ENTRY
 
+// 8-SG BM=128 BN=64 Fused hyper.up + hyper_connection_mix (BF16 g_tg 16 KiB, 16-col coalesced uint4 loads/stores, 8x8 swizzle).
+kernel void plain8_hmix_128x64(device int8_t *codes [[buffer(0)]], device const float *sa [[buffer(1)]],
+                               device int8_t *w0 [[buffer(2)]], device const float *meta [[buffer(3)]],
+                               device bfloat *output [[buffer(4)]], device const bfloat *normalized [[buffer(5)]],
+                               constant Plain8GemmParams &p [[buffer(6)]],
+                               uint tg_id [[threadgroup_position_in_grid]],
+                               uint local_tid [[thread_index_in_threadgroup]]) {
+  constexpr uint BM = 128u;
+  const uint hidden = p.out_stride;
+  const uint cols64 = hidden / 64u;
+  const uint row_tiles = (p.rows + BM - 1u) / BM;
+  if (tg_id >= cols64 * row_tiles) return;
+  const uint2 tile = plain8_swizzle_2d8(tg_id, cols64, row_tiles);
+  const uint r0 = tile.y * BM, c0 = tile.x * 64u;
+  const uint live_m = min(BM, p.rows - r0);
+  const uint scale_stride = p.plane_input_size / 256u;
+  const uint stream_width = 4u * hidden;
+
+  threadgroup float sa_tg[BM];
+  threadgroup float sb_tg[256];
+  threadgroup bfloat g_tg[BM * 64];
+  if (local_tid < live_m) sa_tg[local_tid] = sa[r0 + local_tid];
+  sb_tg[local_tid] = meta[ulong((local_tid >> 6u) * hidden + c0 + (local_tid & 63u)) * scale_stride];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> tG(g_tg, dextents<int, 2>{64, int(BM)},
+                                                                 array<int, 2>{1, 64});
+  const uint col_off = (local_tid & 3u) * 16u;
+  const uint r_base = local_tid >> 2u;
+  float4 mix0[2] = {float4(0.0f), float4(0.0f)};
+  float4 mix1[2] = {float4(0.0f), float4(0.0f)};
+  float4 mix2[2] = {float4(0.0f), float4(0.0f)};
+  float4 mix3[2] = {float4(0.0f), float4(0.0f)};
+
+  auto run_streams = [&](thread auto &mA, thread auto &op) {
+    auto mB0 = tensor(w0, dextents<int, 2>{int(p.input_size), 64}, array<int, 2>{1, int(p.plane_input_size)});
+    auto acc = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mB0), int32_t>();
+    auto g_bf = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mB0), bfloat>();
+#pragma unroll
+    for (uint s = 0u; s < 4u; ++s) {
+      const uint s_off = s * hidden + c0;
+      auto mB = tensor(w0 + ulong(s_off) * p.plane_input_size, dextents<int, 2>{int(p.input_size), 64},
+                       array<int, 2>{1, int(p.plane_input_size)});
+      op.run(mA, mB, acc);
+      for (ushort e = 0; e < acc.get_capacity(); ++e) {
+        if (!acc.is_valid_element(e)) continue;
+        const auto idx = acc.get_multidimensional_index(e);
+        const uint lr = uint(idx[1]), lc = uint(idx[0]);
+        g_bf[e] = (lr < live_m) ? bfloat(float(acc[e]) * sa_tg[lr] * sb_tg[s * 64u + lc]) : bfloat(0.0f);
+      }
+      g_bf.store(tG);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+      for (uint rr = 0u; rr < 2u; ++rr) {
+        const uint lr = r_base + rr * 64u;
+        if (lr >= live_m) continue;
+        const uint4 graw0 = *reinterpret_cast<threadgroup const uint4 *>(g_tg + lr * 64u + col_off);
+        const uint4 graw1 = *reinterpret_cast<threadgroup const uint4 *>(g_tg + lr * 64u + col_off + 8u);
+        const ulong nbase = ulong(r0 + lr) * stream_width + s_off + col_off;
+        const uint4 nraw0 = *reinterpret_cast<device const uint4 *>(normalized + nbase);
+        const uint4 nraw1 = *reinterpret_cast<device const uint4 *>(normalized + nbase + 8u);
+        const float4 g0 = float4(as_type<bfloat4>(graw0.xy));
+        const float4 g1 = float4(as_type<bfloat4>(graw0.zw));
+        const float4 g2 = float4(as_type<bfloat4>(graw1.xy));
+        const float4 g3 = float4(as_type<bfloat4>(graw1.zw));
+        const float4 n0 = float4(as_type<bfloat4>(nraw0.xy));
+        const float4 n1 = float4(as_type<bfloat4>(nraw0.zw));
+        const float4 n2 = float4(as_type<bfloat4>(nraw1.xy));
+        const float4 n3 = float4(as_type<bfloat4>(nraw1.zw));
+        mix0[rr] += float4(n0.x * splash_sigmoid(g0.x), n0.y * splash_sigmoid(g0.y),
+                           n0.z * splash_sigmoid(g0.z), n0.w * splash_sigmoid(g0.w));
+        mix1[rr] += float4(n1.x * splash_sigmoid(g1.x), n1.y * splash_sigmoid(g1.y),
+                           n1.z * splash_sigmoid(g1.z), n1.w * splash_sigmoid(g1.w));
+        mix2[rr] += float4(n2.x * splash_sigmoid(g2.x), n2.y * splash_sigmoid(g2.y),
+                           n2.z * splash_sigmoid(g2.z), n2.w * splash_sigmoid(g2.w));
+        mix3[rr] += float4(n3.x * splash_sigmoid(g3.x), n3.y * splash_sigmoid(g3.y),
+                           n3.z * splash_sigmoid(g3.z), n3.w * splash_sigmoid(g3.w));
+      }
+      if (s < 3u) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  };
+
+  if (p.input_size == 256u) {
+    auto mA = tensor(codes + ulong(r0) * 256u, dextents<int, 2>{256, int(live_m)}, array<int, 2>{1, 256});
+    constexpr auto desc = matmul2d_descriptor(BM, 64, 256, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<8>> op;
+    run_streams(mA, op);
+  } else {
+    auto mA = tensor(codes + ulong(r0) * p.input_size, dextents<int, 2>{int(p.input_size), int(live_m)},
+                     array<int, 2>{1, int(p.input_size)});
+    constexpr auto desc = matmul2d_descriptor(BM, 64, dynamic_length_v<int>, false, true, false,
+                                              matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<8>> op;
+    run_streams(mA, op);
+  }
+
+#pragma unroll
+  for (uint rr = 0u; rr < 2u; ++rr) {
+    const uint lr = r_base + rr * 64u;
+    if (lr >= live_m) continue;
+    uint4 p0, p1;
+    p0.xy = as_type<uint2>(bfloat4(mix0[rr] * 0.25f));
+    p0.zw = as_type<uint2>(bfloat4(mix1[rr] * 0.25f));
+    p1.xy = as_type<uint2>(bfloat4(mix2[rr] * 0.25f));
+    p1.zw = as_type<uint2>(bfloat4(mix3[rr] * 0.25f));
+    const ulong obase = ulong(r0 + lr) * hidden + c0 + col_off;
+    *reinterpret_cast<device uint4 *>(output + obase) = p0;
+    *reinterpret_cast<device uint4 *>(output + obase + 8u) = p1;
+  }
+}
+
 // Fused hyper.up + hyper_connection_mix consuming INT8 norm_codes + per-stream norm_scales directly
 // (eliminates 128 MB/sublayer BF16 normalized write in HyperConnection + halves DRAM read in plain8_hmix!).
 template <uint BM, uint SGs, bool Swizzled>
@@ -1303,6 +1614,121 @@ PLAIN8_HMIX_Q8_ENTRY(32, 4, true)
 PLAIN8_HMIX_Q8_ENTRY(64, 4, true)
 #undef PLAIN8_HMIX_Q8_ENTRY
 
+// 8-SG BM=128 BN=64 Fused hyper.up + hyper_connection_mix consuming INT8 norm_codes + norm_scales:
+// BF16 g_tg (16 KiB), 16-byte coalesced uint4 loads of norm_codes, 32-byte coalesced output stores, 8x8 L2 swizzle.
+kernel void plain8_hmix_q8_128x64(device int8_t *codes [[buffer(0)]], device const float *sa [[buffer(1)]],
+                                  device int8_t *w0 [[buffer(2)]], device const float *meta [[buffer(3)]],
+                                  device bfloat *output [[buffer(4)]], device const int8_t *norm_codes [[buffer(5)]],
+                                  device const float *norm_scales [[buffer(6)]],
+                                  constant Plain8GemmParams &p [[buffer(7)]],
+                                  uint tg_id [[threadgroup_position_in_grid]],
+                                  uint local_tid [[thread_index_in_threadgroup]]) {
+  constexpr uint BM = 128u;
+  const uint hidden = p.out_stride;
+  const uint cols64 = hidden / 64u;
+  const uint row_tiles = (p.rows + BM - 1u) / BM;
+  if (tg_id >= cols64 * row_tiles) return;
+  const uint2 tile = plain8_swizzle_2d8(tg_id, cols64, row_tiles);
+  const uint r0 = tile.y * BM, c0 = tile.x * 64u;
+  const uint live_m = min(BM, p.rows - r0);
+  const uint scale_stride = p.plane_input_size / 256u;
+  const uint stream_width = 4u * hidden;
+
+  threadgroup float sa_tg[BM];
+  threadgroup float sb_tg[256];
+  threadgroup float ns_tg[BM * 4];
+  threadgroup bfloat g_tg[BM * 64];
+  if (local_tid < live_m) sa_tg[local_tid] = sa[r0 + local_tid];
+  for (uint i = local_tid; i < live_m * 4u; i += 256u) ns_tg[i] = norm_scales[ulong(r0) * 4u + i];
+  sb_tg[local_tid] = meta[ulong((local_tid >> 6u) * hidden + c0 + (local_tid & 63u)) * scale_stride];
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> tG(g_tg, dextents<int, 2>{64, int(BM)},
+                                                                 array<int, 2>{1, 64});
+  const uint col_off = (local_tid & 3u) * 16u;
+  const uint r_base = local_tid >> 2u;
+  float4 mix0[2] = {float4(0.0f), float4(0.0f)};
+  float4 mix1[2] = {float4(0.0f), float4(0.0f)};
+  float4 mix2[2] = {float4(0.0f), float4(0.0f)};
+  float4 mix3[2] = {float4(0.0f), float4(0.0f)};
+
+  auto run_streams = [&](thread auto &mA, thread auto &op) {
+    auto mB0 = tensor(w0, dextents<int, 2>{int(p.input_size), 64}, array<int, 2>{1, int(p.plane_input_size)});
+    auto acc = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mB0), int32_t>();
+    auto g_bf = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mB0), bfloat>();
+#pragma unroll
+    for (uint s = 0u; s < 4u; ++s) {
+      const uint s_off = s * hidden + c0;
+      auto mB = tensor(w0 + ulong(s_off) * p.plane_input_size, dextents<int, 2>{int(p.input_size), 64},
+                       array<int, 2>{1, int(p.plane_input_size)});
+      op.run(mA, mB, acc);
+      for (ushort e = 0; e < acc.get_capacity(); ++e) {
+        if (!acc.is_valid_element(e)) continue;
+        const auto idx = acc.get_multidimensional_index(e);
+        const uint lr = uint(idx[1]), lc = uint(idx[0]);
+        g_bf[e] = (lr < live_m) ? bfloat(float(acc[e]) * sa_tg[lr] * sb_tg[s * 64u + lc]) : bfloat(0.0f);
+      }
+      g_bf.store(tG);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+      for (uint rr = 0u; rr < 2u; ++rr) {
+        const uint lr = r_base + rr * 64u;
+        if (lr >= live_m) continue;
+        const float nsc = ns_tg[lr * 4u + s];
+        const uint4 graw0 = *reinterpret_cast<threadgroup const uint4 *>(g_tg + lr * 64u + col_off);
+        const uint4 graw1 = *reinterpret_cast<threadgroup const uint4 *>(g_tg + lr * 64u + col_off + 8u);
+        const uint4 craw = *reinterpret_cast<device const uint4 *>(
+            norm_codes + ulong(r0 + lr) * stream_width + s_off + col_off);
+        const float4 g0 = float4(as_type<bfloat4>(graw0.xy));
+        const float4 g1 = float4(as_type<bfloat4>(graw0.zw));
+        const float4 g2 = float4(as_type<bfloat4>(graw1.xy));
+        const float4 g3 = float4(as_type<bfloat4>(graw1.zw));
+        const float4 n0 = float4(as_type<char4>(craw.x)) * nsc;
+        const float4 n1 = float4(as_type<char4>(craw.y)) * nsc;
+        const float4 n2 = float4(as_type<char4>(craw.z)) * nsc;
+        const float4 n3 = float4(as_type<char4>(craw.w)) * nsc;
+        mix0[rr] += float4(n0.x * splash_sigmoid(g0.x), n0.y * splash_sigmoid(g0.y),
+                           n0.z * splash_sigmoid(g0.z), n0.w * splash_sigmoid(g0.w));
+        mix1[rr] += float4(n1.x * splash_sigmoid(g1.x), n1.y * splash_sigmoid(g1.y),
+                           n1.z * splash_sigmoid(g1.z), n1.w * splash_sigmoid(g1.w));
+        mix2[rr] += float4(n2.x * splash_sigmoid(g2.x), n2.y * splash_sigmoid(g2.y),
+                           n2.z * splash_sigmoid(g2.z), n2.w * splash_sigmoid(g2.w));
+        mix3[rr] += float4(n3.x * splash_sigmoid(g3.x), n3.y * splash_sigmoid(g3.y),
+                           n3.z * splash_sigmoid(g3.z), n3.w * splash_sigmoid(g3.w));
+      }
+      if (s < 3u) threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+  };
+
+  if (p.input_size == 256u) {
+    auto mA = tensor(codes + ulong(r0) * 256u, dextents<int, 2>{256, int(live_m)}, array<int, 2>{1, 256});
+    constexpr auto desc = matmul2d_descriptor(BM, 64, 256, false, true, false, matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<8>> op;
+    run_streams(mA, op);
+  } else {
+    auto mA = tensor(codes + ulong(r0) * p.input_size, dextents<int, 2>{int(p.input_size), int(live_m)},
+                     array<int, 2>{1, int(p.input_size)});
+    constexpr auto desc = matmul2d_descriptor(BM, 64, dynamic_length_v<int>, false, true, false,
+                                              matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroups<8>> op;
+    run_streams(mA, op);
+  }
+
+#pragma unroll
+  for (uint rr = 0u; rr < 2u; ++rr) {
+    const uint lr = r_base + rr * 64u;
+    if (lr >= live_m) continue;
+    uint4 p0, p1;
+    p0.xy = as_type<uint2>(bfloat4(mix0[rr] * 0.25f));
+    p0.zw = as_type<uint2>(bfloat4(mix1[rr] * 0.25f));
+    p1.xy = as_type<uint2>(bfloat4(mix2[rr] * 0.25f));
+    p1.zw = as_type<uint2>(bfloat4(mix3[rr] * 0.25f));
+    const ulong obase = ulong(r0 + lr) * hidden + c0 + col_off;
+    *reinterpret_cast<device uint4 *>(output + obase) = p0;
+    *reinterpret_cast<device uint4 *>(output + obase + 8u) = p1;
+  }
+}
+
 // ---- 8. MoE Routed & Shared Expert Kernels (Full-K NAX Gate/Up + 4-Group NAX Down) ----
 kernel void plain8_moe_gather(device const uchar *in_buf [[buffer(0)]],
                               device const uint *grouped_routes [[buffer(1)]],
@@ -1319,8 +1745,24 @@ kernel void plain8_moe_gather(device const uchar *in_buf [[buffer(0)]],
   device int8_t *out_codes = reinterpret_cast<device int8_t *>(grouped_buf);
   device float *out_scales = reinterpret_cast<device float *>(grouped_buf + ulong(p.routes) * p.input_size);
   const uint lane = tid & 31u, col = group.y * 512u + lane * 16u;
-  for (uint row = tile.first_row + (tid >> 5u); row < tile.first_row + tile.rows; row += 8u) {
-    const uint src = grouped_routes[row] / p.routes_per_row;
+  const uint row_end = tile.first_row + tile.rows;
+  uint row = tile.first_row + (tid >> 5u);
+  for (; row + 8u < row_end; row += 16u) {
+    const uint src0 = simd_broadcast_first((lane == 0u) ? (grouped_routes[row] / p.routes_per_row) : 0u);
+    const uint src1 = simd_broadcast_first((lane == 0u) ? (grouped_routes[row + 8u] / p.routes_per_row) : 0u);
+    if (col < p.input_size) {
+      const uint4 v0 = *reinterpret_cast<device const uint4 *>(in_codes + ulong(src0) * p.input_size + col);
+      const uint4 v1 = *reinterpret_cast<device const uint4 *>(in_codes + ulong(src1) * p.input_size + col);
+      *reinterpret_cast<device uint4 *>(out_codes + ulong(row) * p.input_size + col) = v0;
+      *reinterpret_cast<device uint4 *>(out_codes + ulong(row + 8u) * p.input_size + col) = v1;
+    }
+    if (group.y == 0u && lane == 0u) {
+      out_scales[row] = in_scales[src0];
+      out_scales[row + 8u] = in_scales[src1];
+    }
+  }
+  if (row < row_end) {
+    const uint src = simd_broadcast_first((lane == 0u) ? (grouped_routes[row] / p.routes_per_row) : 0u);
     if (col < p.input_size) {
       *reinterpret_cast<device uint4 *>(out_codes + ulong(row) * p.input_size + col) =
           *reinterpret_cast<device const uint4 *>(in_codes + ulong(src) * p.input_size + col);
@@ -1711,50 +2153,89 @@ kernel void plain8_moe_down_m128(device uchar *inter_buf [[buffer(0)]],
                                chunks, group, local_tid, dsb, sa_tg, out_tg);
 }
 
-// ---- 8b2. Zero-Intermediate Fused BN=128 Gate+Up+G4-Quantize & Zero-Spill G4 Down (BM in {64, 128}, K_inter=512) ----
-// Halves A reads in gate_up (grid.x = 4 instead of 8), eliminates 2.56 GiB BF16 expertIntermediate R+W + 40
-// plain8_quantize_rows_k512_packed dispatches, AND upgrades post-SwiGLU quantization from 1-scale to 4-group (g4)!
-template <uint SubBM>
-inline void plain8_moe_gate_up_g4_step(device int8_t *codes, device int8_t *gw0, device int8_t *uw0, uint first_row,
-                                       uint live_rows, uint K, uint c0, threadgroup const float *gsb,
-                                       threadgroup const float *usb, threadgroup const float *sa_tg,
-                                       threadgroup bfloat *out_tg) {
-  auto mA = tensor(codes + ulong(first_row) * K, dextents<int, 2>{int(K), int(live_rows)}, array<int, 2>{1, int(K)});
+// ---- 8b2. Zero-Intermediate Fused BN=128 Gate+Up+G4-Quantize & Barrier-Free Register G4 Down (BM in {64, 128}, K_inter=512) ----
+// - m128 (8 SGs = 256 threads): true single-pass BM=128xBN=128 gate+up (halves expert weight reads vs m64!) with
+//   register bfloat gate staging (0 barrier between gate & up, exact 16 KiB aliased TGEM) + 8-SG barrier-free
+//   register-folded BM=128xBN=64 down (CAP=32, 0 K-loop barriers, 2.25 KiB TGEM, direct dT.store!).
+// - m64 (4 SGs = 128 threads): single-pass BM=64xBN=128 gate+up + 4-SG barrier-free register-folded BM=64xBN=64 down.
+template <uint SubBM, uint SGs>
+inline void plain8_moe_gate_up_g4_step(device int8_t *in_codes, device int8_t *gw0, device int8_t *uw0,
+                                       device int8_t *out_codes, device float *out_scales, uint first_row,
+                                       uint live_rows, uint K, uint N, uint c0, uint g_idx, uint lane, uint sg,
+                                       threadgroup const float *gsb, threadgroup const float *usb,
+                                       threadgroup const float *sa_tg, threadgroup bfloat *out_tg) {
+  auto mA = tensor(in_codes + ulong(first_row) * K, dextents<int, 2>{int(K), int(live_rows)}, array<int, 2>{1, int(K)});
   auto mBg = tensor(gw0 + ulong(c0) * K, dextents<int, 2>{int(K), 128}, array<int, 2>{1, int(K)});
   auto mBu = tensor(uw0 + ulong(c0) * K, dextents<int, 2>{int(K), 128}, array<int, 2>{1, int(K)});
   constexpr auto desc = matmul2d_descriptor(SubBM, 128, dynamic_length_v<int>, false, true, false,
                                             matmul2d_descriptor::mode::multiply);
-  matmul2d<desc, execution_simdgroups<4>> op;
+  matmul2d<desc, execution_simdgroups<SGs>> op;
   auto acc = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mBg), int32_t>();
+  auto g_bf = op.template get_destination_cooperative_tensor<decltype(mA), decltype(mBg), bfloat>();
   op.run(mA, mBg, acc);
   for (ushort e = 0; e < acc.get_capacity(); ++e) {
     if (!acc.is_valid_element(e)) continue;
     const auto idx = acc.get_multidimensional_index(e);
     const uint lr = uint(idx[1]), lc = uint(idx[0]);
-    if (lr < live_rows) out_tg[lr * 128u + lc] = bfloat(float(acc[e]) * sa_tg[lr] * gsb[lc]);
+    g_bf[e] = (lr < live_rows) ? bfloat(float(acc[e]) * sa_tg[lr] * gsb[lc]) : bfloat(0.0f);
   }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
   op.run(mA, mBu, acc);
   for (ushort e = 0; e < acc.get_capacity(); ++e) {
     if (!acc.is_valid_element(e)) continue;
     const auto idx = acc.get_multidimensional_index(e);
     const uint lr = uint(idx[1]), lc = uint(idx[0]);
     if (lr < live_rows) {
-      const float gv = float(out_tg[lr * 128u + lc]);
+      const float gv = float(g_bf[e]);
       const float uv = float(bfloat(float(acc[e]) * sa_tg[lr] * usb[lc]));
-      out_tg[lr * 128u + lc] = bfloat(splash_silu(gv) * uv);
+      g_bf[e] = bfloat(splash_silu(gv) * uv);
+    }
+  }
+  // gsb/usb/sa_tg are aliased inside out_tg's 16 KiB buffer; finish reading them before staging out_tg.
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  constexpr uint kHalves = (SubBM > 64u) ? 2u : 1u;
+  for (uint h = 0u; h < kHalves; ++h) {
+    const uint r_off = h * 64u;
+    if (r_off >= live_rows) break;
+    const uint live_m = min(64u, live_rows - r_off);
+    if (h > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+    if constexpr (kHalves == 1u && SubBM == 64u) {
+      tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> tOut(out_tg, dextents<int, 2>{128, 64},
+                                                                       array<int, 2>{1, 128});
+      g_bf.store(tOut);
+    } else {
+      for (ushort e = 0; e < g_bf.get_capacity(); ++e) {
+        if (!g_bf.is_valid_element(e)) continue;
+        const auto idx = g_bf.get_multidimensional_index(e);
+        const uint lr = uint(idx[1]), lc = uint(idx[0]);
+        if (lr >= r_off && lr < r_off + live_m) out_tg[(lr - r_off) * 128u + lc] = g_bf[e];
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // 1 warp (32 lanes * bfloat4 = 128 cols) quantizes 1 full g4 group per row with zero cross-SG barrier!
+    for (uint lr = sg; lr < live_m; lr += SGs) {
+      const float4 xf = float4(*reinterpret_cast<threadgroup const bfloat4 *>(out_tg + lr * 128u + lane * 4u));
+      uint fin = (isfinite(xf.x) && isfinite(xf.y) && isfinite(xf.z) && isfinite(xf.w)) ? 1u : 0u;
+      float rmax = max(max(fabs(xf.x), fabs(xf.y)), max(fabs(xf.z), fabs(xf.w)));
+      rmax = simd_max(rmax);
+      fin = simd_and(fin);
+      const float sc = fin ? (rmax / 127.0f) : NAN;
+      const float inv = (fin && rmax > 0.0f) ? (127.0f / rmax) : 0.0f;
+      const ulong dst_row = ulong(first_row + r_off + lr);
+      if (lane == 0u) out_scales[dst_row * 4u + g_idx] = sc;
+      const float4 q = clamp(rint(xf * inv), float4(-127.0f), float4(127.0f));
+      *reinterpret_cast<device char4 *>(out_codes + dst_row * N + c0 + lane * 4u) =
+          char4(int(q.x), int(q.y), int(q.z), int(q.w));
     }
   }
 }
 
-template <uint BM>
+template <uint BM, uint SGs>
 inline void plain8_moe_gate_up_g4_impl(device uchar *grouped_buf, device const MoeTileDescriptor *tiles,
                                        device const uint *tile_count, device uchar *gate_sw0, device uchar *gate_smeta,
                                        device uchar *up_sw0, device uchar *up_smeta, device uchar *out_inter_buf,
                                        device const uint *slots, device const float *expert_scales,
                                        constant Plain8MoeParams &p, constant ulong *chunks, uint2 group,
-                                       uint local_tid, uint lane, uint sg, threadgroup float *gsb,
-                                       threadgroup float *usb, threadgroup float *sa_tg, threadgroup bfloat *out_tg) {
+                                       uint local_tid, uint lane, uint sg, threadgroup uint *tg_raw) {
   const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
   if (t >= moe_end_tile(tile_count, p.tiles)) return;
   const MoeTileDescriptor tile = tiles[t];
@@ -1773,110 +2254,99 @@ inline void plain8_moe_gate_up_g4_impl(device uchar *grouped_buf, device const M
   const float u_exp = moe_expert_scale(expert_scales, tile.expert, p.experts, 1u);
   const uint scale_stride = p.input_size / 256u;
 
-  gsb[local_tid] = gw.meta[ulong(c0 + local_tid) * scale_stride] * g_exp;
-  usb[local_tid] = uw.meta[ulong(c0 + local_tid) * scale_stride] * u_exp;
+  threadgroup float *gsb = reinterpret_cast<threadgroup float *>(tg_raw);
+  threadgroup float *usb = reinterpret_cast<threadgroup float *>(tg_raw + 128u);
+  threadgroup float *sa_tg = reinterpret_cast<threadgroup float *>(tg_raw + 256u);
+  threadgroup bfloat *out_tg = reinterpret_cast<threadgroup bfloat *>(tg_raw);
+
+  if constexpr (SGs == 8u) {
+    if (local_tid < 128u) {
+      gsb[local_tid] = gw.meta[ulong(c0 + local_tid) * scale_stride] * g_exp;
+    } else {
+      const uint lc = local_tid - 128u;
+      usb[lc] = uw.meta[ulong(c0 + lc) * scale_stride] * u_exp;
+    }
+  } else {
+    gsb[local_tid] = gw.meta[ulong(c0 + local_tid) * scale_stride] * g_exp;
+    usb[local_tid] = uw.meta[ulong(c0 + local_tid) * scale_stride] * u_exp;
+  }
   if (local_tid < tile.rows) sa_tg[local_tid] = in_sa[tile.first_row + local_tid];
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  constexpr uint kMaxHalves = (BM == 128u) ? 2u : 1u;
-  for (uint h = 0u; h < kMaxHalves; ++h) {
-    const uint r_off = h * 64u;
-    if (r_off >= tile.rows) break;
-    const uint live_m = min(64u, tile.rows - r_off);
-    if (live_m <= 16u)
-      plain8_moe_gate_up_g4_step<16u>(in_codes, gw.w0, uw.w0, tile.first_row + r_off, live_m, p.input_size, c0, gsb,
-                                      usb, sa_tg + r_off, out_tg);
-    else if (live_m <= 32u)
-      plain8_moe_gate_up_g4_step<32u>(in_codes, gw.w0, uw.w0, tile.first_row + r_off, live_m, p.input_size, c0, gsb,
-                                      usb, sa_tg + r_off, out_tg);
+  if constexpr (BM == 128u) {
+    if (tile.rows <= 32u)
+      plain8_moe_gate_up_g4_step<32u, SGs>(in_codes, gw.w0, uw.w0, out_codes, out_scales, tile.first_row, tile.rows,
+                                           p.input_size, p.output_size, c0, g_idx, lane, sg, gsb, usb, sa_tg, out_tg);
+    else if (tile.rows <= 64u)
+      plain8_moe_gate_up_g4_step<64u, SGs>(in_codes, gw.w0, uw.w0, out_codes, out_scales, tile.first_row, tile.rows,
+                                           p.input_size, p.output_size, c0, g_idx, lane, sg, gsb, usb, sa_tg, out_tg);
     else
-      plain8_moe_gate_up_g4_step<64u>(in_codes, gw.w0, uw.w0, tile.first_row + r_off, live_m, p.input_size, c0, gsb,
-                                      usb, sa_tg + r_off, out_tg);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    // 1 warp (32 lanes * bfloat4 = 128 cols) quantizes 1 full g4 group per row with zero cross-SG barrier!
-    for (uint lr = sg; lr < live_m; lr += 4u) {
-      const float4 xf = float4(*reinterpret_cast<threadgroup const bfloat4 *>(out_tg + lr * 128u + lane * 4u));
-      uint fin = (isfinite(xf.x) && isfinite(xf.y) && isfinite(xf.z) && isfinite(xf.w)) ? 1u : 0u;
-      float rmax = max(max(fabs(xf.x), fabs(xf.y)), max(fabs(xf.z), fabs(xf.w)));
-      rmax = simd_max(rmax);
-      fin = simd_and(fin);
-      const float sc = fin ? (rmax / 127.0f) : NAN;
-      const float inv = (fin && rmax > 0.0f) ? (127.0f / rmax) : 0.0f;
-      const ulong dst_row = ulong(tile.first_row + r_off + lr);
-      if (lane == 0u) out_scales[dst_row * 4u + g_idx] = sc;
-      const float4 q = clamp(rint(xf * inv), float4(-127.0f), float4(127.0f));
-      *reinterpret_cast<device char4 *>(out_codes + dst_row * p.output_size + c0 + lane * 4u) =
-          char4(int(q.x), int(q.y), int(q.z), int(q.w));
-    }
-    if (h + 1u < kMaxHalves && tile.rows > 64u) threadgroup_barrier(mem_flags::mem_threadgroup);
+      plain8_moe_gate_up_g4_step<128u, SGs>(in_codes, gw.w0, uw.w0, out_codes, out_scales, tile.first_row, tile.rows,
+                                            p.input_size, p.output_size, c0, g_idx, lane, sg, gsb, usb, sa_tg, out_tg);
+  } else {
+    if (tile.rows <= 16u)
+      plain8_moe_gate_up_g4_step<16u, SGs>(in_codes, gw.w0, uw.w0, out_codes, out_scales, tile.first_row, tile.rows,
+                                           p.input_size, p.output_size, c0, g_idx, lane, sg, gsb, usb, sa_tg, out_tg);
+    else if (tile.rows <= 32u)
+      plain8_moe_gate_up_g4_step<32u, SGs>(in_codes, gw.w0, uw.w0, out_codes, out_scales, tile.first_row, tile.rows,
+                                           p.input_size, p.output_size, c0, g_idx, lane, sg, gsb, usb, sa_tg, out_tg);
+    else
+      plain8_moe_gate_up_g4_step<64u, SGs>(in_codes, gw.w0, uw.w0, out_codes, out_scales, tile.first_row, tile.rows,
+                                           p.input_size, p.output_size, c0, g_idx, lane, sg, gsb, usb, sa_tg, out_tg);
   }
 }
 
-// Zero-spill coalesced uint4 4-group MoE Down step (compile-time K=128 per group, 16 KiB acc_tg, 4 SGs).
-template <uint SubBM>
+// Barrier-free register-folded 4-group MoE Down step (compile-time K=128 per group, CAP <= 32, zero acc_tg, direct dT.store!).
+template <uint SubBM, uint SGs>
 inline void plain8_moe_down_g4_fast_step(device int8_t *codes, device int8_t *dw0, device bfloat *output,
-                                         uint first_row, uint live_m, uint K, uint N, uint c0, uint local_tid,
-                                         threadgroup const float *dsb, threadgroup const float *sa_tg,
-                                         threadgroup int32_t *acc_tg) {
-  static_assert(SubBM % 16u == 0u, "16 rows per thread-stripe");
-  constexpr uint kRowsPerThread = SubBM / 16u;
+                                         uint first_row, uint live_m, uint K, uint N, uint c0,
+                                         threadgroup const float *dsb, threadgroup const float *sa_tg) {
   constexpr auto desc = matmul2d_descriptor(SubBM, 64, 128, false, true, false, matmul2d_descriptor::mode::multiply);
-  matmul2d<desc, execution_simdgroups<4>> op;
-  tensor<threadgroup int32_t, dextents<int, 2>, tensor_inline> tAcc(acc_tg, dextents<int, 2>{64, int(SubBM)},
-                                                                    array<int, 2>{1, 64});
+  matmul2d<desc, execution_simdgroups<SGs>> op;
   auto mA0 = tensor(codes + ulong(first_row) * K, dextents<int, 2>{128, int(live_m)}, array<int, 2>{1, int(K)});
   auto mB0 = tensor(dw0 + ulong(c0) * K, dextents<int, 2>{128, 64}, array<int, 2>{1, int(K)});
   auto acc = op.template get_destination_cooperative_tensor<decltype(mA0), decltype(mB0), int32_t>();
-
-  const uint col_off = (local_tid & 7u) * 8u;
-  const uint r_base = local_tid >> 3u;
-  float4 sum_lo[kRowsPerThread], sum_hi[kRowsPerThread];
-#pragma unroll
-  for (uint rr = 0u; rr < kRowsPerThread; ++rr) {
-    sum_lo[rr] = float4(0.0f);
-    sum_hi[rr] = float4(0.0f);
-  }
+  auto sum = op.template get_destination_cooperative_tensor<decltype(mA0), decltype(mB0), float>();
+  for (ushort e = 0; e < sum.get_capacity(); ++e) sum[e] = 0.0f;
 #pragma unroll
   for (uint g = 0u; g < 4u; ++g) {
     const uint k0 = g * 128u;
     auto mA = tensor(codes + ulong(first_row) * K + k0, dextents<int, 2>{128, int(live_m)}, array<int, 2>{1, int(K)});
     auto mB = tensor(dw0 + ulong(c0) * K + k0, dextents<int, 2>{128, 64}, array<int, 2>{1, int(K)});
     op.run(mA, mB, acc);
-    acc.store(tAcc);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-#pragma unroll
-    for (uint rr = 0u; rr < kRowsPerThread; ++rr) {
-      const uint lr = r_base + rr * 16u;
-      if (lr < live_m) {
-        const float sav = sa_tg[lr * 4u + g];
-        threadgroup const int4 *ap = reinterpret_cast<threadgroup const int4 *>(acc_tg + lr * 64u + col_off);
-        sum_lo[rr] += float4(ap[0]) * sav;
-        sum_hi[rr] += float4(ap[1]) * sav;
-      }
+    for (ushort e = 0; e < acc.get_capacity(); ++e) {
+      if (!acc.is_valid_element(e)) continue;
+      const auto idx = acc.get_multidimensional_index(e);
+      const uint lr = uint(idx[1]);
+      if (lr < live_m) sum[e] += float(acc[e]) * sa_tg[lr * 4u + g];
     }
-    if (g < 3u) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-  const float4 sb_lo = *reinterpret_cast<threadgroup const float4 *>(dsb + col_off);
-  const float4 sb_hi = *reinterpret_cast<threadgroup const float4 *>(dsb + col_off + 4u);
-#pragma unroll
-  for (uint rr = 0u; rr < kRowsPerThread; ++rr) {
-    const uint lr = r_base + rr * 16u;
-    if (lr >= live_m) continue;
-    uint4 packed;
-    packed.xy = as_type<uint2>(bfloat4(sum_lo[rr] * sb_lo));
-    packed.zw = as_type<uint2>(bfloat4(sum_hi[rr] * sb_hi));
-    *reinterpret_cast<device uint4 *>(output + ulong(first_row + lr) * N + c0 + col_off) = packed;
+  if (live_m == SubBM) {
+    auto dT = op.template get_destination_cooperative_tensor<decltype(mA0), decltype(mB0), bfloat>();
+    for (ushort e = 0; e < sum.get_capacity(); ++e) {
+      if (!sum.is_valid_element(e)) continue;
+      const auto idx = sum.get_multidimensional_index(e);
+      dT[e] = bfloat(sum[e] * dsb[uint(idx[0])]);
+    }
+    auto tC = tensor(output + ulong(first_row) * N + c0, dextents<int, 2>{64, int(SubBM)}, array<int, 2>{1, int(N)});
+    dT.store(tC);
+    return;
+  }
+  for (ushort e = 0; e < sum.get_capacity(); ++e) {
+    if (!sum.is_valid_element(e)) continue;
+    const auto idx = sum.get_multidimensional_index(e);
+    const uint lr = uint(idx[1]), lc = uint(idx[0]);
+    if (lr < live_m) output[ulong(first_row + lr) * N + c0 + lc] = bfloat(sum[e] * dsb[lc]);
   }
 }
 
-template <uint BM>
+template <uint BM, uint SGs>
 inline void plain8_moe_down_g4_fast_impl(device uchar *inter_buf, device const MoeTileDescriptor *tiles,
                                          device const uint *tile_count, device uchar *down_sw0,
                                          device uchar *down_smeta, device bfloat *output, device const uint *slots,
                                          device const float *expert_scales, constant Plain8MoeParams &p,
                                          constant ulong *chunks, uint2 group, uint local_tid, threadgroup float *dsb,
-                                         threadgroup float *sa_tg, threadgroup int32_t *acc_tg) {
+                                         threadgroup float *sa_tg) {
   const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
   if (t >= moe_end_tile(tile_count, p.tiles)) return;
   const MoeTileDescriptor tile = tiles[t];
@@ -1891,28 +2361,33 @@ inline void plain8_moe_down_g4_fast_impl(device uchar *inter_buf, device const M
 
   if (local_tid < 64u) dsb[local_tid] = dw.meta[ulong(c0 + local_tid) * scale_stride] * d_exp;
   const uint sa_cnt = tile.rows * 4u;
-  for (uint i = local_tid; i < sa_cnt; i += 128u) sa_tg[i] = sa[ulong(tile.first_row) * 4u + i];
+  for (uint i = local_tid; i < sa_cnt; i += SGs * 32u) sa_tg[i] = sa[ulong(tile.first_row) * 4u + i];
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  constexpr uint kMaxHalves = (BM == 128u) ? 2u : 1u;
-  for (uint h = 0u; h < kMaxHalves; ++h) {
-    const uint r_off = h * 64u;
-    if (r_off >= tile.rows) break;
-    const uint live_m = min(64u, tile.rows - r_off);
-    if (live_m <= 16u)
-      plain8_moe_down_g4_fast_step<16u>(codes, dw.w0, output, tile.first_row + r_off, live_m, p.input_size,
-                                        p.output_size, c0, local_tid, dsb, sa_tg + r_off * 4u, acc_tg);
-    else if (live_m <= 32u)
-      plain8_moe_down_g4_fast_step<32u>(codes, dw.w0, output, tile.first_row + r_off, live_m, p.input_size,
-                                        p.output_size, c0, local_tid, dsb, sa_tg + r_off * 4u, acc_tg);
+  if constexpr (BM == 128u) {
+    if (tile.rows <= 32u)
+      plain8_moe_down_g4_fast_step<32u, SGs>(codes, dw.w0, output, tile.first_row, tile.rows, p.input_size,
+                                             p.output_size, c0, dsb, sa_tg);
+    else if (tile.rows <= 64u)
+      plain8_moe_down_g4_fast_step<64u, SGs>(codes, dw.w0, output, tile.first_row, tile.rows, p.input_size,
+                                             p.output_size, c0, dsb, sa_tg);
     else
-      plain8_moe_down_g4_fast_step<64u>(codes, dw.w0, output, tile.first_row + r_off, live_m, p.input_size,
-                                        p.output_size, c0, local_tid, dsb, sa_tg + r_off * 4u, acc_tg);
-    if (h + 1u < kMaxHalves && tile.rows > 64u) threadgroup_barrier(mem_flags::mem_threadgroup);
+      plain8_moe_down_g4_fast_step<128u, SGs>(codes, dw.w0, output, tile.first_row, tile.rows, p.input_size,
+                                              p.output_size, c0, dsb, sa_tg);
+  } else {
+    if (tile.rows <= 16u)
+      plain8_moe_down_g4_fast_step<16u, SGs>(codes, dw.w0, output, tile.first_row, tile.rows, p.input_size,
+                                             p.output_size, c0, dsb, sa_tg);
+    else if (tile.rows <= 32u)
+      plain8_moe_down_g4_fast_step<32u, SGs>(codes, dw.w0, output, tile.first_row, tile.rows, p.input_size,
+                                             p.output_size, c0, dsb, sa_tg);
+    else
+      plain8_moe_down_g4_fast_step<64u, SGs>(codes, dw.w0, output, tile.first_row, tile.rows, p.input_size,
+                                             p.output_size, c0, dsb, sa_tg);
   }
 }
 
-#define PLAIN8_MOE_G4_FAST_ENTRIES(BM)                                                                                  \
+#define PLAIN8_MOE_G4_FAST_ENTRIES(BM, SGs)                                                                             \
   kernel void plain8_moe_gate_up_g4_m##BM(                                                                              \
       device uchar *grouped_buf [[buffer(0)]], device const MoeTileDescriptor *tiles [[buffer(1)]],                     \
       device const uint *tile_count [[buffer(2)]], device uchar *gate_sw0 [[buffer(3)]],                                \
@@ -1922,13 +2397,10 @@ inline void plain8_moe_down_g4_fast_impl(device uchar *inter_buf, device const M
       constant Plain8MoeParams &p [[buffer(10)]], constant ulong *chunks [[buffer(11)]],                                \
       uint2 group [[threadgroup_position_in_grid]], uint local_tid [[thread_index_in_threadgroup]],                     \
       uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {                            \
-    threadgroup float gsb[128];                                                                                         \
-    threadgroup float usb[128];                                                                                         \
-    threadgroup float sa_tg[BM];                                                                                        \
-    threadgroup bfloat out_tg[64 * 128];                                                                                \
-    plain8_moe_gate_up_g4_impl<BM>(grouped_buf, tiles, tile_count, gate_sw0, gate_smeta, up_sw0, up_smeta,              \
-                                   out_inter_buf, slots, expert_scales, p, chunks, group, local_tid, lane, sg, gsb,     \
-                                   usb, sa_tg, out_tg);                                                                 \
+    threadgroup uint tg_raw[4096];                                                                                      \
+    plain8_moe_gate_up_g4_impl<BM, SGs>(grouped_buf, tiles, tile_count, gate_sw0, gate_smeta, up_sw0, up_smeta,         \
+                                        out_inter_buf, slots, expert_scales, p, chunks, group, local_tid, lane, sg,     \
+                                        tg_raw);                                                                        \
   }                                                                                                                     \
   kernel void plain8_moe_down_g4_fast_m##BM(                                                                            \
       device uchar *inter_buf [[buffer(0)]], device const MoeTileDescriptor *tiles [[buffer(1)]],                       \
@@ -1939,12 +2411,11 @@ inline void plain8_moe_down_g4_fast_impl(device uchar *inter_buf, device const M
       uint2 group [[threadgroup_position_in_grid]], uint local_tid [[thread_index_in_threadgroup]]) {                   \
     threadgroup float dsb[64];                                                                                          \
     threadgroup float sa_tg[BM * 4];                                                                                    \
-    threadgroup int32_t acc_tg[64 * 64];                                                                                \
-    plain8_moe_down_g4_fast_impl<BM>(inter_buf, tiles, tile_count, down_sw0, down_smeta, output, slots, expert_scales,  \
-                                     p, chunks, group, local_tid, dsb, sa_tg, acc_tg);                                  \
+    plain8_moe_down_g4_fast_impl<BM, SGs>(inter_buf, tiles, tile_count, down_sw0, down_smeta, output, slots,            \
+                                          expert_scales, p, chunks, group, local_tid, dsb, sa_tg);                      \
   }
-PLAIN8_MOE_G4_FAST_ENTRIES(64)
-PLAIN8_MOE_G4_FAST_ENTRIES(128)
+PLAIN8_MOE_G4_FAST_ENTRIES(64, 4)
+PLAIN8_MOE_G4_FAST_ENTRIES(128, 8)
 #undef PLAIN8_MOE_G4_FAST_ENTRIES
 
 // ---- 8c. B1/DFlash2 Solo & Narrow Decode (rows <= 16) Per-Simdgroup K-Split NAX (8x32 / 16x32 execution_simdgroup) ----

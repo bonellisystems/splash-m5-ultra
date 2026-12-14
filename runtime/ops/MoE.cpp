@@ -313,8 +313,11 @@ MoeGroupParams groupParams(const MoePlan &plan, const BlockMoeWeights &weights) 
       usePlain8Narrow(plan, weights) && plan.rows() <= 16u && shape.hiddenSize % 512u == 0u &&
       shape.expertIntermediateSize == 512u;
   const bool plain8G4Fast = plain8 && plan.rows() >= 768u && shape.expertIntermediateSize == 512u;
-  const bool plain8M128 = plain8 && !plain8G4Fast && plan.rows() >= 2048u && plan.tileRows() == 64u;
-  const bool plain8M64 = plain8G4Fast || (plain8 && !plain8M128 && plan.rows() >= 768u && plan.tileRows() <= 32u);
+  const bool plain8G4M128 = plain8G4Fast && plan.rows() >= 2048u;
+  const bool plain8M128 =
+      plain8G4M128 || (plain8 && !plain8G4Fast && plan.rows() >= 2048u && plan.tileRows() == 64u);
+  const bool plain8M64 =
+      (plain8G4Fast && !plain8G4M128) || (plain8 && !plain8M128 && plan.rows() >= 768u && plan.tileRows() <= 32u);
   const bool int8M128 = plan.configuration().int8Passes && plan.tileRows() == 128;
   const bool int8M128Fused = useInt8FusedGateUpQ8(plan, weights) && int8M128;
   const uint32_t gateUpCols =
@@ -577,22 +580,25 @@ void addPlain8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, con
              scratch.groupedInput},
             Plain8MoeGatherParams{hidden, shape.routesPerToken(), rows, routes},
             {tiles, (hidden + 511u) / 512u, 1u}, {256, 1, 1});
-  if (group.tile_rows == 64u && intermediate == 512u &&
+  if ((group.tile_rows == 64u || group.tile_rows == 128u) && intermediate == 512u &&
       group.gate_up_columns == intermediate / 128u) {
-    // Zero-intermediate fused BN=128 gate+up+g4-quantize -> zero-spill g4 down (BM=64 single-pass W, 0 quantize pass!).
-    graph.add("plain8_moe_gate_up_g4_m64",
+    // Zero-intermediate fused BN=128 gate+up+g4-quantize -> barrier-free register-folded g4 down.
+    // At rows >= 2048 (tile_rows=128): true 8-SG BM=128x128 gate_up + 8-SG BM=128x64 down (halves expert weight reads!).
+    const bool m128 = group.tile_rows == 128u;
+    const uint32_t threads = m128 ? 256u : 128u;
+    graph.add(m128 ? "plain8_moe_gate_up_g4_m128" : "plain8_moe_gate_up_g4_m64",
               {scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount, gateSw0, gateSmeta, upSw0, upSmeta,
                scratch.expertIntermediate, weights.slotTable, weights.expertScales},
               Plain8MoeParams{hidden, intermediate, shape.experts, floorSlots, chunkSlots, MOE_TILES_ALL, routes,
                               shape.sharedSlices},
-              {group.gate_up_columns, tiles, 1u}, gateUpGrid, {128, 1, 1});
+              {group.gate_up_columns, tiles, 1u}, gateUpGrid, {threads, 1, 1});
     graph.addresses(weights.chunks.planes());
-    graph.add("plain8_moe_down_g4_fast_m64",
+    graph.add(m128 ? "plain8_moe_down_g4_fast_m128" : "plain8_moe_down_g4_fast_m64",
               {scratch.expertIntermediate, scratch.tileDescriptors, scratch.tileCount, downSw0, downSmeta,
                scratch.expertOutput, weights.slotTable, weights.expertScales},
               Plain8MoeParams{intermediate, hidden, shape.experts, floorSlots, chunkSlots, MOE_TILES_ALL, routes,
                               shape.sharedSlices},
-              {group.down_columns, tiles, 1u}, downGrid, {128, 1, 1});
+              {group.down_columns, tiles, 1u}, downGrid, {threads, 1, 1});
     graph.addresses(weights.chunks.planes());
     return;
   }

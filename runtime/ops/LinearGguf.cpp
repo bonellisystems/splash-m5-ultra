@@ -455,8 +455,41 @@ PreparedInput Linear::addPlain8(metal::CommandGraph &graph, const LinearBuffers 
       }
       return;
     }
+    if (useS4 && w.rows > 1536u && s.outputSize <= 512u && k >= 8192u && (k % 1024u) == 0u && b.scratch.partials &&
+        b.scratch.partials.sizeBytes() >= 2ull * w.rows * n * sizeof(float)) {
+      const uint32_t rowTiles = (w.rows + 127u) / 128u;
+      graph.add("plain8_gemm_s4_128x64_split2",
+                {b.scratch.input, b.scratch.sums, s.plane0, s.meta, b.scratch.partials},
+                Plain8GemmParams{k, w.rows, n, s.columnOffset, pK, s.outputSize, 2u, HYPER_CONNECTION_MAXIMUM_STREAMS},
+                {cols64 * rowTiles * 2u, 1u, 1u}, {256, 1, 1});
+      if (fuseHyperLowQ8) {
+        const metal::MetalBuffer &q8Codes = b.outQ8Codes ? b.outQ8Codes : b.scratch.input;
+        const metal::MetalBuffer &q8Scales = b.outQ8Scales ? b.outQ8Scales : b.scratch.sums;
+        graph.add("plain8_split_reduce_l_q8", {b.scratch.partials, output, q8Codes, q8Scales, s.meta},
+                  Plain8SplitReduceParams{w.rows, n, s.columnOffset, s.outputSize, 2u,
+                                          HYPER_CONNECTION_MAXIMUM_STREAMS, pK / 256u, 0u},
+                  {(w.rows + 3u) / 4u, 1u, 1u}, {128, 1, 1});
+        outputQuantized = true;
+      } else {
+        const uint32_t cols4 = s.outputSize / 4u;
+        graph.add(std::string("plain8_split_reduce_") + epChar, {b.scratch.partials, output, aux, s.meta},
+                  Plain8SplitReduceParams{w.rows, n, s.columnOffset, s.outputSize, 2u,
+                                          HYPER_CONNECTION_MAXIMUM_STREAMS, pK / 256u, 0u},
+                  {(cols4 + 63u) / 64u, (w.rows + 3u) / 4u, 1u}, {64, 4, 1});
+      }
+      return;
+    }
     if (useS4) {
-      // Occupancy-aware BM for 4-quarter NAX: BM=64 wins at 8K+ (19.2ms vs 22.6ms), BM=32/16 for smaller batches.
+      // 8-SG BM=128 BN=64 barrier-free register-fold 4-quarter NAX for large-M (CAP=32), 4-SG 64/32/16 fallback.
+      if (w.rows >= 256u && cols64 * ((w.rows + 127u) / 128u) >= 160u) {
+        const uint32_t rowTiles = (w.rows + 127u) / 128u;
+        graph.add(std::string("plain8_gemm_s4_128x64_") + epChar,
+                  {b.scratch.input, b.scratch.sums, s.plane0, s.meta, output, aux},
+                  Plain8GemmParams{k, w.rows, n, s.columnOffset, pK, s.outputSize, 1u,
+                                   HYPER_CONNECTION_MAXIMUM_STREAMS},
+                  {cols64 * rowTiles, 1u, 1u}, {256, 1, 1});
+        return;
+      }
       const uint32_t bm = w.rows <= 32u ? 16u
                           : (cols64 * ((w.rows + 63u) / 64u) >= 160u) ? 64u
                           : (cols64 * ((w.rows + 31u) / 32u) >= 120u) ? 32u
@@ -469,6 +502,38 @@ PreparedInput Linear::addPlain8(metal::CommandGraph &graph, const LinearBuffers 
                 {b.scratch.input, b.scratch.sums, s.plane0, s.meta, output, aux},
                 Plain8GemmParams{k, w.rows, n, s.columnOffset, pK, s.outputSize, 1u, HYPER_CONNECTION_MAXIMUM_STREAMS},
                 grid, {128, 1, 1});
+      return;
+    }
+    // Apple10 M5 Ultra 8-SG wide NAX tiles (zero out_tg via direct dT.store + 8x8 2D L2 swizzle):
+    // - 256x64 (8 SGs): large-M prefill (M >= 1024, >= 240 TGs) — unanimous M5U int8 winner across K=256..16384.
+    // - 128x128 (8 SGs): medium-M prefill (M >= 512, N % 128 == 0, >= 160 TGs) — symmetric A/B reuse.
+    // - 64x128 (8 SGs): high-batch decode / medium prefill (M >= 256, N % 128 == 0, >= 160 TGs).
+    if (w.rows >= 1024u && cols64 * ((w.rows + 255u) / 256u) >= 240u) {
+      const uint32_t rowTiles = (w.rows + 255u) / 256u;
+      graph.add(std::string("plain8_gemm_256x64_") + epChar,
+                {b.scratch.input, b.scratch.sums, s.plane0, s.meta, output, aux},
+                Plain8GemmParams{k, w.rows, n, s.columnOffset, pK, s.outputSize, 1u, HYPER_CONNECTION_MAXIMUM_STREAMS},
+                {cols64 * rowTiles, 1u, 1u}, {256, 1, 1});
+      return;
+    }
+    if (w.rows >= 512u && s.outputSize % 128u == 0u &&
+        (s.outputSize / 128u) * ((w.rows + 127u) / 128u) >= 160u) {
+      const uint32_t cols128 = s.outputSize / 128u;
+      const uint32_t rowTiles = (w.rows + 127u) / 128u;
+      graph.add(std::string("plain8_gemm_128x128_") + epChar,
+                {b.scratch.input, b.scratch.sums, s.plane0, s.meta, output, aux},
+                Plain8GemmParams{k, w.rows, n, s.columnOffset, pK, s.outputSize, 1u, HYPER_CONNECTION_MAXIMUM_STREAMS},
+                {cols128 * rowTiles, 1u, 1u}, {256, 1, 1});
+      return;
+    }
+    if (w.rows >= 256u && s.outputSize % 128u == 0u &&
+        (s.outputSize / 128u) * ((w.rows + 63u) / 64u) >= 160u) {
+      const uint32_t cols128 = s.outputSize / 128u;
+      const uint32_t rowTiles = (w.rows + 63u) / 64u;
+      graph.add(std::string("plain8_gemm_64x128_") + epChar,
+                {b.scratch.input, b.scratch.sums, s.plane0, s.meta, output, aux},
+                Plain8GemmParams{k, w.rows, n, s.columnOffset, pK, s.outputSize, 1u, HYPER_CONNECTION_MAXIMUM_STREAMS},
+                {cols128 * rowTiles, 1u, 1u}, {256, 1, 1});
       return;
     }
     const uint32_t bm = w.rows <= 32u ? 16u
@@ -1071,7 +1136,22 @@ void Linear::addHyperUpMix(metal::CommandGraph &graph, const LinearBuffers &b, c
                 Plain8GemmParams{k, w.rows, hidden, 0u, k, hidden, 1u, streams}, {hidden / 32u, 1u, 1u}, {128, 1, 1});
       return;
     }
-    const uint32_t bm = w.rows <= 32u ? 16u : w.rows >= 512u ? 64u : 32u;
+    if (w.rows >= 256u) {
+      const uint32_t rowTiles = (w.rows + 127u) / 128u;
+      if (normScales) {
+        graph.add("plain8_hmix_q8_128x64",
+                  {b.scratch.input, b.scratch.sums, s.plane0, s.meta, b.output, b.residual, normScales},
+                  Plain8GemmParams{k, w.rows, hidden, 0u, k, hidden, 1u, streams}, {columnTiles * rowTiles, 1u, 1u},
+                  {256, 1, 1});
+        return;
+      }
+      graph.add("plain8_hmix_128x64",
+                {b.scratch.input, b.scratch.sums, s.plane0, s.meta, b.output, b.residual},
+                Plain8GemmParams{k, w.rows, hidden, 0u, k, hidden, 1u, streams}, {columnTiles * rowTiles, 1u, 1u},
+                {256, 1, 1});
+      return;
+    }
+    const uint32_t bm = w.rows <= 32u ? 16u : 32u;
     const uint32_t rowTiles = (w.rows + bm - 1u) / bm;
     const metal::DispatchSize grid =
         bm >= 32u ? metal::DispatchSize{16u, (columnTiles * rowTiles + 15u) / 16u, 1u}

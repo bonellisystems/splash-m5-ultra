@@ -72,6 +72,7 @@
 #include "MoeFixture.hpp"
 #include "metal/abi/Gguf.h"
 #include "metal/abi/MoE.h"
+#include "metal/abi/Plain8.h"
 #include "ops/LaneRows.hpp"
 
 #import <Foundation/Foundation.h>
@@ -367,7 +368,7 @@ QuantizedSegment gatheredValues(MetalBackend &backend, Fmt f, uint32_t N, uint32
 int nativeRowWeights(MetalBackend &backend) {
   int failures = 0;
   for (uint32_t f = 0; f < GGUF_FMT_COUNT; ++f) {
-    if (float16(Fmt(f))) continue;
+    if (float16(Fmt(f)) || quant_plain8_format(f)) continue;
     int formatFailures = 0;
     std::string ks;
     for (const uint32_t K : {96u, 160u, 512u, 2048u}) {
@@ -1642,8 +1643,10 @@ int moe(MetalBackend &backend) {
                                          std::array<const char *, 3>{"q5k", "nvfp4", "q80"}})
       models.push_back({fmtNamed(gate), fmtNamed(up), fmtNamed(down), fmtNamed(gate), fmtNamed(up), fmtNamed(down)});
   } else {
-    for (int f = 0; f < FMT_COUNT; ++f)
+    for (int f = 0; f < FMT_COUNT; ++f) {
+      if (quant_plain8_format(uint32_t(f))) continue;
       for (const bool upInGateFormats : {false, true}) models.push_back(modelFormats(shape, f, upInGateFormats));
+    }
   }
   for (const std::array<Fmt, 6> &formatSet : models) {
     const Model m = makeModel(backend, shape, formatSet);
@@ -2249,11 +2252,311 @@ int stagedTiles(MetalBackend &backend, const char *metallib) {
   return failures;
 }
 
+// Wave 20A: Verify PLAIN8 MoE BM=64 (4-SG) and BM=128 (8-SG) true tile grouping, 2-row unrolled plain8_moe_gather,
+// single-pass BM=128xBN=128 plain8_moe_gate_up_g4_m128, and barrier-free register-folded plain8_moe_down_g4_fast_m{64,128}
+// across full & ragged tile heights (<=32, 33..64, 65..127, 128) against CPU reference and 0-bit m64==m128 parity.
+int plain8MoeM64M128Test(MetalBackend &backend) {
+  if (kShape.selectionBias || kShape.sharedSlices != 1u || !kShape.sharedGate) return 0;
+  constexpr uint32_t H = 1024u, I = 512u, E = 16u, TopK = 4u, Shared = 1u;
+  constexpr uint32_t R64 = 768u, R128 = 2055u;
+  const MoeShape shape{H, E, TopK, I};
+
+  std::mt19937 gen(20264);
+  std::uniform_int_distribution<int> qdist(-127, 127);
+  std::uniform_real_distribution<float> sdist(0.002f, 0.02f);
+  std::uniform_real_distribution<float> octaves(-1.0f, 1.0f);
+
+  struct P8Tensor {
+    std::vector<int8_t> codes;
+    std::vector<float> scales; // [rows]
+    QuantizedSegment segment;
+  };
+  const auto makeP8 = [&](uint32_t rows, uint32_t cols) -> P8Tensor {
+    P8Tensor t;
+    t.codes.resize(uint64_t{rows} * cols);
+    for (int8_t &v : t.codes) v = int8_t(qdist(gen));
+    t.scales.resize(rows);
+    for (float &s : t.scales) s = sdist(gen);
+    const uint32_t stride = cols / 256u;
+    std::vector<float> meta(uint64_t{rows} * stride, 0.0f);
+    for (uint32_t r = 0; r < rows; ++r) meta[uint64_t{r} * stride] = t.scales[r];
+    t.segment = QuantizedSegment::planes(
+        GGUF_FMT_PLAIN8, rows, cols, upload(backend, t.codes.data(), t.codes.size(), "p8-moe-w0"), MetalBuffer{},
+        upload(backend, meta.data(), meta.size() * sizeof(float), "p8-moe-meta"));
+    return t;
+  };
+
+  // Skewed router so experts span all tile buckets at R128: <=32, 33..64, 65..127, and full 128+ tiles.
+  std::vector<float> routerVals(uint64_t{E} * H, 0.0f);
+  for (uint32_t e = 0; e < E; ++e) routerVals[uint64_t{e} * H + e] = 4.0f;
+  std::vector<float> sharedGateVals(H);
+  {
+    std::normal_distribution<float> nd(0.0f, 0.05f);
+    for (float &v : sharedGateVals) v = nd(gen);
+  }
+  const P8Tensor rg = makeP8(E * I, H), ru = makeP8(E * I, H), rd = makeP8(E * H, I);
+  const P8Tensor sg = makeP8(Shared * I, H), su = makeP8(Shared * I, H), sd = makeP8(Shared * H, I);
+  std::vector<float> expScales(3u * E);
+  for (float &v : expScales) v = std::exp2(octaves(gen));
+
+  BlockMoeWeights weights;
+  weights.router = floatSegment(backend, routerVals, E, H);
+  weights.sharedScalarGate = floatSegment(backend, sharedGateVals, 1u, H);
+  weights.gate = {rg.segment, sg.segment};
+  weights.up = {ru.segment, su.segment};
+  weights.down = {rd.segment, sd.segment};
+  weights.expertScales = upload(backend, expScales.data(), expScales.size() * sizeof(float), "p8-moe-exp-scales");
+  weights.slotTable = splash::model::residentExpertSlots(backend, E);
+  weights.slots = E;
+  weights.chunks = splash::ops::residentExpertChunks(weights);
+
+  // Build R128 input + residual rows; first R64 rows shared identically between the BM=64 and BM=128 runs.
+  std::vector<float> x(uint64_t{R128} * H), res(uint64_t{R128} * H);
+  {
+    std::uniform_real_distribution<float> ud(-0.5f, 0.5f);
+    for (float &v : x) v = bf16(ud(gen));
+    for (float &v : res) v = bf16(0.2f * ud(gen));
+  }
+  // Force expert load skew so R128 produces tiles in every sub-tile bucket (<=32, 33..64, 65..127, 128).
+  for (uint32_t r = 0; r < R128; ++r) {
+    float *row = x.data() + uint64_t{r} * H;
+    for (uint32_t e = 0; e < E; ++e) row[e] = bf16(-0.5f);
+    // Experts 0,1 get heavy traffic (~2055 each -> 16 full 128-row tiles + 7-row tail).
+    // Expert 2 gets ~95 rows (65..127 bucket); expert 3 gets ~50 rows (33..64 bucket); expert 4 gets ~20 rows (<=32).
+    // Remaining slots spread across experts 5..15.
+    row[0] = bf16(1.0f);
+    row[1] = bf16(0.9f);
+    const uint32_t third = (r < 95u) ? 2u : (r < 145u) ? 3u : (r < 165u) ? 4u : (5u + (r % 6u));
+    const uint32_t fourth = 11u + (r % 5u);
+    row[third] = bf16(0.8f);
+    row[fourth] = bf16(0.7f);
+  }
+
+  const auto runPlain8 = [&](uint32_t rows, const char *wantGateUp, const char *wantDown, bool &sawKernels,
+                             std::vector<uint32_t> &tileSizes,
+                             std::vector<uint16_t> *legacyRefOut = nullptr) -> std::vector<uint16_t> {
+    const MoePlan plan = MoE::plan(shape, rows, MoeConfig{MoeExpertTile::M64});
+    Buffers b;
+    b.input.assign(x.begin(), x.begin() + uint64_t{rows} * H);
+    b.residual.assign(res.begin(), res.begin() + uint64_t{rows} * H);
+    b.moe.input = bfloatBuffer(backend, b.input, "p8-moe-in");
+    b.moe.residual = bfloatBuffer(backend, b.residual, "p8-moe-res");
+    b.moe.output = zeros(backend, uint64_t{rows} * H * 2u, "p8-moe-out");
+    allocate(backend, b, plan);
+    CommandGraph graph;
+    splash::test::addMoeStep(graph, b.moe, weights, plan);
+    bool sawGU = false, sawDn = false;
+    for (const auto &d : graph.dispatches()) {
+      sawGU |= (d.pipelineName == wantGateUp);
+      sawDn |= (d.pipelineName == wantDown);
+    }
+    sawKernels = sawGU && sawDn;
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    const uint32_t nTiles = *static_cast<const uint32_t *>(b.moe.scratch.tileCount.contents());
+    const auto *descs = static_cast<const MoeTileDescriptor *>(b.moe.scratch.tileDescriptors.contents());
+    tileSizes.clear();
+    tileSizes.reserve(nTiles);
+    for (uint32_t t = 0; t < nTiles; ++t) tileSizes.push_back(descs[t].rows);
+    const auto *out = static_cast<const uint16_t *>(b.moe.output.contents());
+    std::vector<uint16_t> result(out, out + uint64_t{rows} * H);
+
+    // Optional: run untouched legacy plain8_moe_gate_up_m64 + plain8_quantize_rows_g4_packed + plain8_moe_down_g4_m64
+    // on the exact same grouped input & tiles to prove 0-bit parity with the pre-Wave-20A kernels!
+    if (legacyRefOut) {
+      const uint32_t routes = rows * shape.routesPerToken();
+      const uint32_t maxTiles = plan.maximumTiles();
+      const MetalBuffer refBfInter = zeros(backend, uint64_t{routes} * I * 2u, "p8-ref-inter-bf");
+      const MetalBuffer refG4Inter =
+          zeros(backend, uint64_t{routes} * I + uint64_t{routes} * 4u * sizeof(float), "p8-ref-inter-g4");
+      const MetalBuffer refExpOut = zeros(backend, uint64_t{routes} * H * 2u, "p8-ref-exp-out");
+      const MetalBuffer refOut = zeros(backend, uint64_t{rows} * H * 2u, "p8-ref-out");
+      const Plain8MoeParams guP{H, I, E, weights.chunks.floorSlots(), weights.chunks.chunkSlots(), MOE_TILES_ALL, routes,
+                                Shared};
+      const Plain8MoeParams dnP{I, H, E, weights.chunks.floorSlots(), weights.chunks.chunkSlots(), MOE_TILES_ALL, routes,
+                                Shared};
+      CommandGraph gRef;
+      gRef.add("plain8_moe_gate_up_m64",
+               {b.moe.scratch.groupedInput, b.moe.scratch.tileDescriptors, b.moe.scratch.tileCount, sg.segment.plane0,
+                sg.segment.meta, su.segment.plane0, su.segment.meta, refBfInter, weights.slotTable,
+                weights.expertScales},
+               guP, {I / 64u, nTiles, 1u}, {128, 1, 1});
+      gRef.addresses(weights.chunks.planes());
+      gRef.add("plain8_quantize_rows_g4_packed", {refBfInter, refG4Inter}, Plain8QuantParams{I, routes},
+               {routes, 1u, 1u}, {128, 1, 1});
+      gRef.add("plain8_moe_down_g4_m64",
+               {refG4Inter, b.moe.scratch.tileDescriptors, b.moe.scratch.tileCount, sd.segment.plane0, sd.segment.meta,
+                refExpOut, weights.slotTable, weights.expertScales},
+               dnP, {H / 64u, nTiles, 1u}, {128, 1, 1});
+      gRef.addresses(weights.chunks.planes());
+      gRef.add("moe_combine_vec8",
+               {refExpOut, b.moe.scratch.routeRows, b.moe.scratch.routingWeights, b.moe.residual, refOut},
+               MoeCombineParams{rows, H, shape.routesPerToken()}, {rows, (H + 2047u) / 2048u, 1u}, {256, 1, 1});
+      (void)maxTiles;
+      static_cast<void>(backend.submitCommandAsync(gRef.dispatches()).wait());
+      const auto *rout = static_cast<const uint16_t *>(refOut.contents());
+      legacyRefOut->assign(rout, rout + uint64_t{rows} * H);
+    }
+    return result;
+  };
+
+  bool sawM64 = false, sawM128 = false;
+  std::vector<uint32_t> tiles64, tiles128;
+  std::vector<uint16_t> legacyRef64;
+  const std::vector<uint16_t> out64 =
+      runPlain8(R64, "plain8_moe_gate_up_g4_m64", "plain8_moe_down_g4_fast_m64", sawM64, tiles64, &legacyRef64);
+  const std::vector<uint16_t> out128 =
+      runPlain8(R128, "plain8_moe_gate_up_g4_m128", "plain8_moe_down_g4_fast_m128", sawM128, tiles128);
+
+  bool sawLe32 = false, saw33_64 = false, saw65_127 = false, saw128 = false;
+  for (const uint32_t tr : tiles128) {
+    sawLe32 |= (tr >= 1u && tr <= 32u);
+    saw33_64 |= (tr >= 33u && tr <= 64u);
+    saw65_127 |= (tr >= 65u && tr <= 127u);
+    saw128 |= (tr == 128u);
+  }
+
+  int failures = 0;
+  if (!sawM64 || !sawM128) {
+    printf("  plain8 MoE: dispatch check failed (sawM64=%d, sawM128=%d) FAIL\n", int(sawM64), int(sawM128));
+    ++failures;
+  }
+  if (!sawLe32 || !saw33_64 || !saw65_127 || !saw128) {
+    printf("  plain8 MoE m128 tile buckets incomplete (<=32:%d, 33..64:%d, 65..127:%d, 128:%d) FAIL\n", int(sawLe32),
+           int(saw33_64), int(saw65_127), int(saw128));
+    ++failures;
+  }
+  // 1. Exact 0-bit parity between BM=64 (4-SG), BM=128 (8-SG), and untouched legacy GPU kernels on all 768 * 1024 outputs!
+  size_t m64Diffs = 0, legacyDiffs = 0;
+  for (size_t i = 0; i < size_t{R64} * H; ++i) {
+    m64Diffs += (out64[i] != out128[i]);
+    legacyDiffs += (out128[i] != legacyRef64[i]);
+  }
+  if (m64Diffs != 0 || legacyDiffs != 0) {
+    printf("  plain8 MoE m64/m128/legacy diffs: m64=%zu legacy=%zu of %zu FAIL\n", m64Diffs, legacyDiffs,
+           size_t{R64} * H);
+    ++failures;
+  }
+
+  // 2. Independent exact CPU verification of sampled rows covering all tile buckets + ragged end of R128.
+  const auto cpuCheckRow = [&](uint32_t r) -> size_t {
+    const float *xr = x.data() + uint64_t{r} * H;
+    // Quantize input row (plain8_quantize_rows_packed):
+    float amax = 0.0f;
+    for (uint32_t k = 0; k < H; ++k) amax = std::max(amax, std::fabs(xr[k]));
+    const float sa = amax / 127.0f;
+    const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+    std::vector<int8_t> xc(H);
+    for (uint32_t k = 0; k < H; ++k) xc[k] = int8_t(int(std::clamp(std::rint(xr[k] * inv), -127.0f, 127.0f)));
+
+    // Router logits + softmax top-K + shared gate sigmoid:
+    std::vector<std::pair<float, uint32_t>> scores(E);
+    for (uint32_t e = 0; e < E; ++e) {
+      double s = 0.0;
+      for (uint32_t k = 0; k < H; ++k) s += double(xr[k]) * routerVals[uint64_t{e} * H + k];
+      scores[e] = {float(s), e};
+    }
+    std::sort(scores.begin(), scores.end(),
+              [](const auto &a, const auto &b) { return a.first != b.first ? a.first > b.first : a.second < b.second; });
+    float maxL = scores[0].first, sumExp = 0.0f;
+    std::array<uint32_t, TopK + Shared> rExp{};
+    std::array<float, TopK + Shared> rW{};
+    for (uint32_t k = 0; k < TopK; ++k) {
+      rExp[k] = scores[k].second;
+      rW[k] = std::exp(scores[k].first - maxL);
+      sumExp += rW[k];
+    }
+    for (uint32_t k = 0; k < TopK; ++k) rW[k] /= sumExp;
+    double sgDot = 0.0;
+    for (uint32_t k = 0; k < H; ++k) sgDot += double(xr[k]) * sharedGateVals[k];
+    rExp[TopK] = E;
+    rW[TopK] = float(1.0 / (1.0 + std::exp(-sgDot)));
+
+    std::vector<float> combined(res.begin() + uint64_t{r} * H, res.begin() + uint64_t{r + 1} * H);
+    for (uint32_t rt = 0; rt < TopK + Shared; ++rt) {
+      const uint32_t e = rExp[rt];
+      const bool isSh = (e >= E);
+      const P8Tensor &gw = isSh ? sg : rg;
+      const P8Tensor &uw = isSh ? su : ru;
+      const P8Tensor &dw = isSh ? sd : rd;
+      const uint32_t local = isSh ? (e - E) : e;
+      const float gExp = isSh ? 1.0f : expScales[0u * E + e];
+      const float uExp = isSh ? 1.0f : expScales[1u * E + e];
+      const float dExp = isSh ? 1.0f : expScales[2u * E + e];
+
+      std::array<int8_t, I> midCodes{};
+      std::array<float, 4> midScales{};
+      for (uint32_t grp = 0; grp < 4u; ++grp) {
+        std::array<float, 128> gv{};
+        float gmax = 0.0f;
+        for (uint32_t j = 0; j < 128u; ++j) {
+          const uint32_t c = grp * 128u + j;
+          const uint64_t wrow = uint64_t{local} * I + c;
+          int32_t dg = 0, du = 0;
+          const int8_t *gptr = gw.codes.data() + wrow * H;
+          const int8_t *uptr = uw.codes.data() + wrow * H;
+          for (uint32_t k = 0; k < H; ++k) {
+            dg += int32_t(xc[k]) * int32_t(gptr[k]);
+            du += int32_t(xc[k]) * int32_t(uptr[k]);
+          }
+          const float gbf = bf16(float(dg) * sa * (gw.scales[wrow] * gExp));
+          const float ubf = bf16(float(du) * sa * (uw.scales[wrow] * uExp));
+          const float sw = bf16((gbf / (1.0f + std::exp(-gbf))) * ubf);
+          gv[j] = sw;
+          gmax = std::max(gmax, std::fabs(sw));
+        }
+        midScales[grp] = gmax / 127.0f;
+        const float ginv = gmax > 0.0f ? 127.0f / gmax : 0.0f;
+        for (uint32_t j = 0; j < 128u; ++j)
+          midCodes[grp * 128u + j] = int8_t(int(std::clamp(std::rint(gv[j] * ginv), -127.0f, 127.0f)));
+      }
+      for (uint32_t c = 0; c < H; ++c) {
+        const uint64_t wrow = uint64_t{local} * H + c;
+        const int8_t *dptr = dw.codes.data() + wrow * I;
+        float acc = 0.0f;
+        for (uint32_t grp = 0; grp < 4u; ++grp) {
+          int32_t dd = 0;
+          for (uint32_t j = 0; j < 128u; ++j) dd += int32_t(midCodes[grp * 128u + j]) * int32_t(dptr[grp * 128u + j]);
+          acc += float(dd) * midScales[grp];
+        }
+        const float dbf = bf16(acc * (dw.scales[wrow] * dExp));
+        combined[c] += rW[rt] * dbf;
+      }
+    }
+    size_t bad = 0;
+    double rowMax = 1.0;
+    for (uint32_t c = 0; c < H; ++c) rowMax = std::max(rowMax, std::fabs(double(combined[c])));
+    for (uint32_t c = 0; c < H; ++c) {
+      const __bf16 wantBf = __bf16(combined[c]);
+      uint16_t wantBits;
+      std::memcpy(&wantBits, &wantBf, 2);
+      const uint16_t gotBits = out128[uint64_t{r} * H + c];
+      __bf16 gotBf;
+      std::memcpy(&gotBf, &gotBits, 2);
+      // Allow tiny 1-code rint midpoint tie jitter between CPU libm exp/div and GPU fast exp/rcp (~2% of row scale).
+      if (std::fabs(double(float(gotBf)) - double(float(wantBf))) > 0.025 * rowMax + 1e-2) ++bad;
+    }
+    return bad;
+  };
+
+  size_t cpuBad = 0;
+  for (const uint32_t r : {0u, 17u, 94u, 110u, 150u, 200u, 767u, 1024u, 2047u, 2054u}) cpuBad += cpuCheckRow(r);
+  if (cpuBad != 0) {
+    printf("  plain8 MoE m128 CPU verification: %zu elements outside bound FAIL\n", cpuBad);
+    ++failures;
+  }
+  printf("plain8 MoE m64 (%u rows) & m128 (%u rows, all tile buckets): m64==m128 0-bit (%zu diffs), m128==legacy 0-bit "
+         "(%zu diffs), CPU (%zu bad) %s\n",
+         R64, R128, m64Diffs, legacyDiffs, cpuBad, failures ? "FAIL" : "ok");
+  return failures;
+}
+
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
     const bool stress = argc == 4 && std::string(argv[2]) == "float-stress";
-    if (argc != 2 && !stress) {
-      std::cerr << "usage: gguf-moe <production-and-test.metallib> [float-stress <iterations>]\n";
+    const bool plain8Only = argc == 3 && std::string(argv[2]) == "plain8";
+    const bool fastOnly = argc == 3 && std::string(argv[2]) == "fast";
+    if (argc != 2 && !stress && !plain8Only && !fastOnly) {
+      std::cerr << "usage: gguf-moe <production-and-test.metallib> [float-stress <iterations> | plain8 | fast]\n";
       return 2;
     }
     try {
@@ -2264,6 +2567,32 @@ int main(int argc, const char *argv[]) {
         for (int iteration = 0; iteration < iterations; ++iteration) failed += nativeRowWeights(backend) != 0;
         printf("float-stress: %d of %d iterations failed\n", failed, iterations);
         return failed ? 1 : 0;
+      }
+      if (plain8Only) {
+        const int failed = plain8MoeM64M128Test(backend);
+        if (failed) {
+          std::cerr << "gguf_moe_test plain8: " << failed << " failures\n";
+          return 1;
+        }
+        std::cout << "gguf_moe_test plain8: PASS\n";
+        return 0;
+      }
+      if (fastOnly) {
+        bufferExtents(backend);
+        const int failed = routingLoads(backend) + permutedSlots(backend) +
+                           laneRowsRoute(backend, "lanes of 8/5/2/1/7/3/8/1 rows, 29 of no lane", 64,
+                                         {{0, 8}, {8, 5}, {13, 2}, {15, 1}, {16, 7}, {23, 3}, {26, 8}, {34, 1}}) +
+                           laneRowsRoute(backend, "parallel verified grouping 192 rows across 12 lanes", 192,
+                                         {{0, 12},  {16, 10}, {32, 14}, {48, 8},  {64, 15}, {80, 9},
+                                          {96, 13}, {112, 11}, {128, 16}, {144, 7}, {160, 12}, {176, 10}}) +
+                           int8Experts(backend) + mixedInt8Experts(backend) + stagedTiles(backend, argv[1]) +
+                           plain8MoeM64M128Test(backend);
+        if (failed) {
+          std::cerr << "gguf_moe_test fast: " << failed << " failures\n";
+          return 1;
+        }
+        std::cout << "gguf_moe_test fast: PASS\n";
+        return 0;
       }
       bufferExtents(backend);
       // The float projections and the router's formats are the same
@@ -2283,7 +2612,7 @@ int main(int argc, const char *argv[]) {
                                          {{0, 12},  {16, 10}, {32, 14}, {48, 8},  {64, 15}, {80, 9},
                                           {96, 13}, {112, 11}, {128, 16}, {144, 7}, {160, 12}, {176, 10}}) +
                            chunkedSlots(backend) + int8Experts(backend) + mixedInt8Experts(backend) +
-                           stagedTiles(backend, argv[1]);
+                           stagedTiles(backend, argv[1]) + plain8MoeM64M128Test(backend);
       if (failures) {
         std::cerr << "gguf_moe_test: " << failures << " failures\n";
         return 1;

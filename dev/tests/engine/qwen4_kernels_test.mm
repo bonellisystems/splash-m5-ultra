@@ -41,7 +41,9 @@
 #include "metal/abi/BlockIndexer.h"
 #include "metal/abi/KvExtent.h"
 #include "metal/abi/HyperConnection.h"
+#include "metal/abi/MoE.h"
 #include "metal/abi/NgramEmbedding.h"
+#include "metal/abi/Plain8.h"
 #include "ops/LaneRows.hpp"
 #include "ops/Linear.hpp"
 
@@ -2563,6 +2565,409 @@ void pleExtentsTest(MetalBackend &backend) {
   check(refused.empty(), "PLE buffers at their extents, and each bf16 norm refused");
 }
 
+// Helper: builds a GGUF_FMT_PLAIN8 QuantizedSegment of shape [N, K] with random int8 weights & per-row scales.
+struct Plain8Fixture {
+  std::vector<int8_t> codes;
+  std::vector<float> scales; // [N]
+  ops::QuantizedSegment segment;
+  ops::Projection projection;
+};
+
+Plain8Fixture makePlain8Fixture(MetalBackend &backend, std::mt19937 &rng, uint32_t n, uint32_t k) {
+  std::uniform_int_distribution<int> qdist(-127, 127);
+  std::uniform_real_distribution<float> sdist(0.002f, 0.03f);
+  Plain8Fixture f;
+  f.codes.resize(uint64_t{n} * k);
+  for (int8_t &v : f.codes) v = int8_t(qdist(rng));
+  f.scales.resize(n);
+  for (float &s : f.scales) s = sdist(rng);
+  const uint32_t scaleStride = k / 256u;
+  std::vector<float> meta(uint64_t{n} * scaleStride, 0.0f);
+  for (uint32_t r = 0; r < n; ++r) meta[uint64_t{r} * scaleStride] = f.scales[r];
+  f.segment = ops::QuantizedSegment::planes(GGUF_FMT_PLAIN8, n, k, upload(backend, f.codes), MetalBuffer{},
+                                            upload(backend, meta));
+  f.projection = ops::Projection(n, k, ops::BlockWeights{{f.segment}});
+  return f;
+}
+
+// Wave 20A: Verify 8-SG wide dense PLAIN8 NAX tiles (64x128, 128x128, 256x64) against 4-SG 128x64 reference
+// across full & ragged row counts and all 4 epilogues (a, r, g, l), plus ops::Linear::add dispatch routing.
+void plain8DenseWideTest(MetalBackend &backend) {
+  std::mt19937 rng(20261);
+  constexpr uint32_t kK = 512u;
+  const ops::Linear linear(backend.capabilities(), ops::Int8Activations::On, ops::StepKind::Prefill);
+  const auto checkShape = [&](uint32_t n, uint32_t rows, const char *expectedKernel, ops::LinearEpilogue ep,
+                              char epChar) {
+    const Plain8Fixture w = makePlain8Fixture(backend, rng, n, kK);
+    const ops::LinearPlan plan = linear.plan(w.projection, rows, ep);
+    const uint32_t storage = plan.storageRows();
+    const MetalBuffer input = upload(backend, bf16s(randoms(rng, uint64_t{storage} * kK, 1.0f)));
+    const MetalBuffer aux = upload(backend, bf16s(randoms(rng, uint64_t{storage} * n, 0.5f)));
+    const ops::LinearScratchSize ss = linear.scratchSize(w.projection.shape(), rows);
+    const ops::LinearScratch ls{scratch(backend, std::max<uint64_t>(ss.input, 16)),
+                                scratch(backend, std::max<uint64_t>(ss.sums, 16)),
+                                scratch(backend, std::max<uint64_t>(ss.partials, 16)),
+                                scratch(backend, std::max<uint64_t>(ss.counters, 16))};
+    MetalBuffer got = scratch(backend, uint64_t{storage} * n * 2u);
+    MetalBuffer ref = scratch(backend, uint64_t{storage} * n * 2u);
+    std::memset(got.contents(), 0x55, got.sizeBytes());
+    std::memset(ref.contents(), 0xAA, ref.sizeBytes());
+
+    CommandGraph gGot;
+    ops::LinearBuffers lb{.input = input, .output = got, .scratch = ls};
+    if (ep == ops::LinearEpilogue::Residual) lb.residual = aux;
+    if (ep == ops::LinearEpilogue::UpWithGate) lb.gateScratch = aux;
+    static_cast<void>(linear.add(gGot, lb, w.projection, plan));
+    bool sawExpected = false;
+    for (const auto &d : gGot.dispatches())
+      if (d.pipelineName == expectedKernel) sawExpected = true;
+    run(backend, gGot);
+
+    // Reference: 4-SG plain8_gemm_128x64_<ep> on the exact quantized activations produced in ls.
+    const uint32_t cols64 = n / 64u, rowTiles = (rows + 127u) / 128u;
+    CommandGraph gRef;
+    gRef.add(std::string("plain8_gemm_128x64_") + epChar,
+             {ls.input, ls.sums, w.segment.plane0, w.segment.meta, ref, aux},
+             Plain8GemmParams{kK, rows, n, 0u, kK, n, 1u, HYPER_CONNECTION_MAXIMUM_STREAMS},
+             {16u, (cols64 * rowTiles + 15u) / 16u, 1u}, {128, 1, 1});
+    run(backend, gRef);
+
+    const bool match = std::memcmp(got.contents(), ref.contents(), uint64_t{rows} * n * 2u) == 0;
+    check(sawExpected && match,
+          std::string("plain8 wide ") + expectedKernel + " (M=" + std::to_string(rows) + ", N=" + std::to_string(n) +
+              "): dispatched and 0-bit match to 128x64");
+  };
+
+  // 64x128 (M >= 256, N=2048 -> 16*10 = 160 TGs @ M=640; ragged M=645)
+  checkShape(2048u, 640u, "plain8_gemm_64x128_a", ops::LinearEpilogue::None, 'a');
+  checkShape(2048u, 645u, "plain8_gemm_64x128_r", ops::LinearEpilogue::Residual, 'r');
+  // 128x128 (M >= 512, N=4096 -> 32*5 = 160 TGs @ M=640; ragged M=650)
+  checkShape(4096u, 640u, "plain8_gemm_128x128_a", ops::LinearEpilogue::None, 'a');
+  checkShape(4096u, 650u, "plain8_gemm_128x128_g", ops::LinearEpilogue::UpWithGate, 'g');
+  // 256x64 (M >= 1024, N=4096 -> 64*4 = 256 >= 240 TGs @ M=1024; ragged M=1050)
+  checkShape(4096u, 1024u, "plain8_gemm_256x64_a", ops::LinearEpilogue::None, 'a');
+  checkShape(4096u, 1050u, "plain8_gemm_256x64_l", ops::LinearEpilogue::HyperLow, 'l');
+}
+
+// Wave 20A: Verify barrier-free s4_64x64 / s4_128x64, prefill s4_128x64_split2 + split_reduce_l_q8 (fused k256
+// quantize), and 8-SG plain8_hmix_128x64 / plain8_hmix_q8_128x64 against 4-SG 64x64 references.
+void plain8HyperDownUpTest(MetalBackend &backend) {
+  std::mt19937 rng(20262);
+  constexpr uint32_t kHiddenLocal = 2048u, kKDown = 8192u, kRankLocal = 256u;
+  const ops::Linear linear(backend.capabilities(), ops::Int8Activations::On, ops::StepKind::Prefill);
+
+  // 1. s4_128x64 (non-split) vs s4_64x64 AND s4_128x64_split2 + plain8_split_reduce_l_q8 vs s4_64x64_l + k256 quant.
+  {
+    const uint32_t rows = 1605u; // ragged > 1536 -> triggers split2 + split_reduce_l_q8!
+    const Plain8Fixture down = makePlain8Fixture(backend, rng, kRankLocal, kKDown);
+    const ops::LinearPlan plan = linear.plan(down.projection, rows, ops::LinearEpilogue::HyperLow);
+    const uint32_t storage = plan.storageRows();
+    const MetalBuffer input = upload(backend, bf16s(randoms(rng, uint64_t{storage} * kKDown, 0.75f)));
+    const ops::LinearScratchSize ss = linear.scratchSize(down.projection.shape(), rows);
+    const ops::LinearScratch ls{scratch(backend, std::max<uint64_t>(ss.input, 16)),
+                                scratch(backend, std::max<uint64_t>(ss.sums, 16)),
+                                scratch(backend, std::max<uint64_t>(ss.partials, 16)),
+                                scratch(backend, std::max<uint64_t>(ss.counters, 16))};
+    MetalBuffer outSplit2 = scratch(backend, uint64_t{storage} * kRankLocal * 2u);
+    MetalBuffer outQ8Codes = scratch(backend, uint64_t{storage} * kRankLocal);
+    MetalBuffer outQ8Scales = scratch(backend, uint64_t{storage} * 4u);
+    MetalBuffer outS4_128 = scratch(backend, uint64_t{storage} * kRankLocal * 2u);
+    MetalBuffer outS4_64 = scratch(backend, uint64_t{storage} * kRankLocal * 2u);
+    MetalBuffer refQ8Codes = scratch(backend, uint64_t{storage} * kRankLocal);
+    MetalBuffer refQ8Scales = scratch(backend, uint64_t{storage} * 4u);
+
+    CommandGraph gSplit;
+    const ops::PreparedInput prep = linear.add(
+        gSplit,
+        {.input = input, .output = outSplit2, .scratch = ls, .outQ8Codes = outQ8Codes, .outQ8Scales = outQ8Scales},
+        down.projection, plan);
+    bool sawSplit2 = false, sawReduceQ8 = false;
+    for (const auto &d : gSplit.dispatches()) {
+      sawSplit2 |= (d.pipelineName == "plain8_gemm_s4_128x64_split2");
+      sawReduceQ8 |= (d.pipelineName == "plain8_split_reduce_l_q8");
+    }
+    run(backend, gSplit);
+    check(sawSplit2 && sawReduceQ8 && prep.layout == ops::LinearInput::PrefillInt8 && prep.source.sameView(outSplit2),
+          "plain8 hyper.down M=1605: dispatches s4_128x64_split2 + split_reduce_l_q8 and returns prepared output");
+
+    // Compare direct s4_128x64_l and s4_64x64_l on the same s4 codes/scales in ls.
+    const uint32_t cols64 = kRankLocal / 64u;
+    const uint32_t rt128 = (rows + 127u) / 128u, rt64 = (rows + 63u) / 64u;
+    CommandGraph gDirect;
+    gDirect.add("plain8_gemm_s4_128x64_l",
+                {ls.input, ls.sums, down.segment.plane0, down.segment.meta, outS4_128, outS4_128},
+                Plain8GemmParams{kKDown, rows, kRankLocal, 0u, kKDown, kRankLocal, 1u,
+                                 HYPER_CONNECTION_MAXIMUM_STREAMS},
+                {cols64 * rt128, 1u, 1u}, {256, 1, 1});
+    gDirect.add("plain8_gemm_s4_64x64_l",
+                {ls.input, ls.sums, down.segment.plane0, down.segment.meta, outS4_64, outS4_64},
+                Plain8GemmParams{kKDown, rows, kRankLocal, 0u, kKDown, kRankLocal, 1u,
+                                 HYPER_CONNECTION_MAXIMUM_STREAMS},
+                {16u, (cols64 * rt64 + 15u) / 16u, 1u}, {128, 1, 1});
+    // Reference k256 quantize of outSplit2 (must be 0-bit identical to split_reduce_l_q8's fused q8 output!).
+    gDirect.add("plain8_quantize_rows_k256", {outSplit2, refQ8Codes, refQ8Scales}, Plain8QuantParams{kRankLocal, rows},
+                {(rows + 3u) / 4u, 1u, 1u}, {128, 1, 1});
+    run(backend, gDirect);
+
+    const bool s4Exact = std::memcmp(outS4_128.contents(), outS4_64.contents(), uint64_t{rows} * kRankLocal * 2u) == 0;
+    check(s4Exact, "plain8 s4_128x64_l vs barrier-free s4_64x64_l (M=1605): 0-bit identical");
+
+    // Also verify EpNone split2 vs s4_64x64_a has strictly <= 1 BF16 ULP on every element, and EpHyperLow matches
+    // within closeBf16 (pairwise vs sequential FP32 sum can flip bfloat(v) by 1 ULP in deep negative SiLU tail)
+    // while fused k256 Q8 codes & scales are 0-bit identical to plain8_quantize_rows_k256.
+    MetalBuffer outSplitA = scratch(backend, uint64_t{storage} * kRankLocal * 2u);
+    MetalBuffer outRefA = scratch(backend, uint64_t{storage} * kRankLocal * 2u);
+    CommandGraph gA;
+    gA.add("plain8_split_reduce_a", {ls.partials, outSplitA, outSplitA, down.segment.meta},
+           Plain8SplitReduceParams{rows, kRankLocal, 0u, kRankLocal, 2u, HYPER_CONNECTION_MAXIMUM_STREAMS,
+                                   kKDown / 256u, 0u},
+           {(kRankLocal / 4u + 63u) / 64u, (rows + 3u) / 4u, 1u}, {64, 4, 1});
+    gA.add("plain8_gemm_s4_64x64_a", {ls.input, ls.sums, down.segment.plane0, down.segment.meta, outRefA, outRefA},
+           Plain8GemmParams{kKDown, rows, kRankLocal, 0u, kKDown, kRankLocal, 1u, HYPER_CONNECTION_MAXIMUM_STREAMS},
+           {16u, (cols64 * rt64 + 15u) / 16u, 1u}, {128, 1, 1});
+    run(backend, gA);
+
+    const auto bf16Ulp = [](uint16_t a, uint16_t b) -> int {
+      const auto ord = [](uint16_t u) -> int { return (u & 0x8000u) ? -int(u & 0x7FFFu) : int(u); };
+      return std::abs(ord(a) - ord(b));
+    };
+    const auto *gotA = static_cast<const uint16_t *>(outSplitA.contents());
+    const auto *refA = static_cast<const uint16_t *>(outRefA.contents());
+    size_t badA = 0;
+    for (size_t i = 0; i < size_t{rows} * kRankLocal; ++i)
+      if (bf16Ulp(gotA[i], refA[i]) > 1) ++badA;
+
+    const auto *gotBf = static_cast<const uint16_t *>(outSplit2.contents());
+    const auto *refBf = static_cast<const uint16_t *>(outS4_64.contents());
+    size_t badL = 0;
+    for (size_t i = 0; i < size_t{rows} * kRankLocal; ++i)
+      if (!closeBf16(f32(gotBf[i]), f32(refBf[i]))) ++badL;
+    const bool q8Exact = std::memcmp(outQ8Codes.contents(), refQ8Codes.contents(), uint64_t{rows} * kRankLocal) == 0 &&
+                         std::memcmp(outQ8Scales.contents(), refQ8Scales.contents(), uint64_t{rows} * 4u) == 0;
+    check(badA == 0 && badL == 0 && q8Exact,
+          "plain8 s4_128x64_split2 + split_reduce_l_q8 (M=1605): <=1 ULP BF16 (EpNone), closeBf16 (EpHyperLow), 0-bit k256 Q8");
+  }
+
+  // 2. 8-SG plain8_hmix_128x64 & plain8_hmix_q8_128x64 vs 4-SG 64x64 references (full & ragged rows >= 256).
+  {
+    const uint32_t rows = 305u; // ragged > 256 -> tests both full 128-row tiles and tail tile (49 rows)!
+    const Plain8Fixture up = makePlain8Fixture(backend, rng, kHiddenLocal * kStreams, kRankLocal);
+    const ops::LinearPlan upPlan = linear.plan(up.projection, rows);
+    const uint32_t storage = upPlan.storageRows();
+    const MetalBuffer low = upload(backend, bf16s(randoms(rng, uint64_t{storage} * kRankLocal, 1.0f)));
+    const MetalBuffer normalized =
+        upload(backend, bf16s(randoms(rng, uint64_t{storage} * kHiddenLocal * kStreams, 1.0f)));
+    const MetalBuffer normCodes = scratch(backend, uint64_t{storage} * kHiddenLocal * kStreams);
+    const MetalBuffer normScales = scratch(backend, uint64_t{storage} * kStreams * 4u);
+    const ops::LinearScratchSize ss = linear.scratchSize(up.projection.shape(), rows);
+    const ops::LinearScratch ls{scratch(backend, std::max<uint64_t>(ss.input, 16)),
+                                scratch(backend, std::max<uint64_t>(ss.sums, 16)),
+                                scratch(backend, std::max<uint64_t>(ss.partials, 16)),
+                                scratch(backend, std::max<uint64_t>(ss.counters, 16))};
+
+    // Quantize normalized streams into s4 codes/scales for hmix_q8.
+    CommandGraph gPrep;
+    gPrep.add("plain8_quantize_rows_s4", {normalized, normCodes, normScales},
+              Plain8QuantParams{kHiddenLocal * kStreams, rows}, {rows, 1u, 1u}, {128, 1, 1});
+    run(backend, gPrep);
+
+    MetalBuffer outBf128 = scratch(backend, uint64_t{storage} * kHiddenLocal * 2u);
+    MetalBuffer outBf64 = scratch(backend, uint64_t{storage} * kHiddenLocal * 2u);
+    MetalBuffer outQ8_128 = scratch(backend, uint64_t{storage} * kHiddenLocal * 2u);
+    MetalBuffer outQ8_64 = scratch(backend, uint64_t{storage} * kHiddenLocal * 2u);
+
+    CommandGraph gHmix;
+    linear.addHyperUpMix(gHmix, {.input = low, .output = outBf128, .residual = normalized, .scratch = ls},
+                         up.projection, upPlan, kHiddenLocal, kStreams);
+    linear.addHyperUpMix(gHmix, {.input = low, .output = outQ8_128, .residual = normCodes, .scratch = ls},
+                         up.projection, upPlan, kHiddenLocal, kStreams, {}, {}, normScales);
+    bool sawBf128 = false, sawQ8_128 = false;
+    for (const auto &d : gHmix.dispatches()) {
+      sawBf128 |= (d.pipelineName == "plain8_hmix_128x64");
+      sawQ8_128 |= (d.pipelineName == "plain8_hmix_q8_128x64");
+    }
+    const uint32_t cols64 = kHiddenLocal / 64u, rt64 = (rows + 63u) / 64u;
+    gHmix.add("plain8_hmix_64x64", {ls.input, ls.sums, up.segment.plane0, up.segment.meta, outBf64, normalized},
+              Plain8GemmParams{kRankLocal, rows, kHiddenLocal, 0u, kRankLocal, kHiddenLocal, 1u, kStreams},
+              {16u, (cols64 * rt64 + 15u) / 16u, 1u}, {128, 1, 1});
+    gHmix.add("plain8_hmix_q8_64x64",
+              {ls.input, ls.sums, up.segment.plane0, up.segment.meta, outQ8_64, normCodes, normScales},
+              Plain8GemmParams{kRankLocal, rows, kHiddenLocal, 0u, kRankLocal, kHiddenLocal, 1u, kStreams},
+              {16u, (cols64 * rt64 + 15u) / 16u, 1u}, {128, 1, 1});
+    run(backend, gHmix);
+
+    const auto bf16Ulp = [](uint16_t a, uint16_t b) -> int {
+      const auto ord = [](uint16_t u) -> int { return (u & 0x8000u) ? -int(u & 0x7FFFu) : int(u); };
+      return std::abs(ord(a) - ord(b));
+    };
+    const auto checkBf16Ulp1 = [&](const MetalBuffer &a, const MetalBuffer &b, size_t count) -> bool {
+      const auto *x = static_cast<const uint16_t *>(a.contents());
+      const auto *y = static_cast<const uint16_t *>(b.contents());
+      for (size_t i = 0; i < count; ++i)
+        if (bf16Ulp(x[i], y[i]) > 1) return false;
+      return true;
+    };
+    const bool bfMatch = checkBf16Ulp1(outBf128, outBf64, size_t{rows} * kHiddenLocal);
+    const bool q8Match = checkBf16Ulp1(outQ8_128, outQ8_64, size_t{rows} * kHiddenLocal);
+    check(sawBf128 && bfMatch, "plain8_hmix_128x64 vs 64x64 (M=305): dispatched and <=1 ULP BF16");
+    check(sawQ8_128 && q8Match, "plain8_hmix_q8_128x64 vs 64x64 (M=305): dispatched and <=1 ULP BF16");
+  }
+}
+
+// Wave 20A: Verify optimized 2-barrier hyper_connection_{norm,combine_norm,moe_combine_norm}_loaded_plain8{_q8only,}_2048
+// bit-for-bit against unfused reference (addCombine / moe_combine_vec8 + addNorm + plain8_quantize_rows_s4).
+void hyperPlain8OptimizedTest(MetalBackend &backend, bool exact) {
+  std::mt19937 rng(20263);
+  constexpr uint32_t hidden = 2048u, streams = kStreams, rank = kRank, width = hidden * streams;
+  const ops::HyperShape shape{hidden, streams, rank};
+  const uint32_t rows = 131u; // > 64 -> loaded path
+  auto x = randoms(rng, rows * width, 1.5f);
+  for (uint32_t c = 0; c < width; ++c) x[3 * width + c] *= 1e-4f;
+  const auto branch = bf16s(randoms(rng, rows * hidden, 1.0f));
+  std::vector<float> before = randoms(rng, rows * streams, 1.0f);
+  for (float &w : before) w = float(2.0 * sigmoid(w));
+  std::vector<float> normPlus = randoms(rng, width, 0.3f);
+  for (float &v : normPlus) v += 1.0f;
+  const NormWeights nw{upload(backend, normPlus), true};
+  const MetalBuffer inject = upload(backend, randoms(rng, streams * width, 0.02f));
+  const MetalBuffer branchBuf = upload(backend, branch);
+  const auto zeroed = [&](uint64_t bytes) {
+    MetalBuffer b = scratch(backend, bytes);
+    std::memset(b.contents(), 0, bytes);
+    return b;
+  };
+
+  // 1. norm & combine_norm loaded plain8 (both full and q8only, inject true/false).
+  bool okPlain8 = true;
+  for (const bool combines : {false, true}) {
+    for (const bool injects : {true, false}) {
+      for (const bool q8Only : {false, true}) {
+        MetalBuffer refStreams = upload(backend, x), gotStreams = upload(backend, x);
+        MetalBuffer refWeights = upload(backend, before), gotWeights = upload(backend, before);
+        MetalBuffer refNorm = zeroed(uint64_t{rows} * width * 2u), gotNorm = zeroed(uint64_t{rows} * width * 2u);
+        MetalBuffer refCodes = zeroed(uint64_t{rows} * width), gotCodes = zeroed(uint64_t{rows} * width);
+        MetalBuffer refScales = zeroed(uint64_t{rows} * streams * 4u), gotScales = zeroed(uint64_t{rows} * streams * 4u);
+        const MetalBuffer inj = injects ? inject : MetalBuffer{};
+
+        CommandGraph g;
+        if (combines) ops::HyperConnection::addCombine(g, refStreams, branchBuf, refWeights, shape, rows);
+        ops::HyperConnection::addNorm(g, refStreams, nw, inj, refNorm, injects ? refWeights : MetalBuffer{}, shape,
+                                      rows);
+        g.add("plain8_quantize_rows_s4", {refNorm, refCodes, refScales}, Plain8QuantParams{width, rows}, {rows, 1u, 1u},
+              {128, 1, 1});
+        ops::LinearScratch p8Scratch{gotCodes, gotScales, {}, {}};
+        static_cast<void>(ops::HyperConnection::addNormPlain8(
+            g, gotStreams, nw, inj, gotNorm, gotWeights, shape, rows, p8Scratch, combines ? branchBuf : MetalBuffer{},
+            q8Only));
+        run(backend, g);
+
+        okPlain8 &= sameValues(exact, gotStreams, refStreams, uint64_t{rows} * width * 4u, true);
+        okPlain8 &= sameValues(exact, gotWeights, refWeights, uint64_t{rows} * streams * 4u, true);
+        if (!q8Only) okPlain8 &= sameValues(exact, gotNorm, refNorm, uint64_t{rows} * width * 2u, false);
+        okPlain8 &= sameValues(exact, gotScales, refScales, uint64_t{rows} * streams * 4u, true);
+        if (exact) {
+          okPlain8 &= (std::memcmp(gotCodes.contents(), refCodes.contents(), uint64_t{rows} * width) == 0);
+        } else {
+          const auto *gc = static_cast<const int8_t *>(gotCodes.contents());
+          const auto *rc = static_cast<const int8_t *>(refCodes.contents());
+          for (uint64_t i = 0; i < uint64_t{rows} * width; ++i)
+            if (std::abs(int(gc[i]) - int(rc[i])) > 1) okPlain8 = false;
+        }
+      }
+    }
+  }
+  const std::string how = exact ? "bit for bit" : "close to (instrumented)";
+  check(okPlain8, "hyper plain8 norm & combine_norm (full + q8only, inject on/off): " + how);
+
+  // 2. moe_combine_norm loaded plain8 (routes_per_row=9 fast path with ~0u masked routes, plus 5 & 11 general path).
+  bool okMoe = true;
+  for (const uint32_t routesPerRow : {9u, 5u, 11u}) {
+    const uint32_t totalExpertRows = rows * routesPerRow;
+    const MetalBuffer expertOut = upload(backend, bf16s(randoms(rng, uint64_t{totalExpertRows} * hidden, 0.5f)));
+    std::uniform_int_distribution<uint32_t> rdist(0u, totalExpertRows - 1u);
+    std::uniform_real_distribution<float> wdist(0.05f, 0.35f);
+    std::vector<uint32_t> routeRows(uint64_t{rows} * routesPerRow);
+    std::vector<float> routeWeights(uint64_t{rows} * routesPerRow);
+    for (uint32_t r = 0; r < rows; ++r) {
+      for (uint32_t k = 0; k < routesPerRow; ++k) {
+        const bool masked = (r % 19u == 5u && k == 2u) || (r == 7u && k == routesPerRow - 1u);
+        routeRows[r * routesPerRow + k] = masked ? ~0u : rdist(rng);
+        routeWeights[r * routesPerRow + k] = wdist(rng);
+      }
+    }
+    const MetalBuffer routeRowsBuf = upload(backend, routeRows);
+    const MetalBuffer routeWeightsBuf = upload(backend, routeWeights);
+    const MetalBuffer zeroRes = zeroed(uint64_t{rows} * hidden * 2u);
+
+    for (const bool q8Only : {false, true}) {
+      for (const bool injects : {true, false}) {
+        MetalBuffer refStreams = upload(backend, x), gotStreams = upload(backend, x);
+        MetalBuffer refWeights = upload(backend, before), gotWeights = upload(backend, before);
+        MetalBuffer refBranch = zeroed(uint64_t{rows} * hidden * 2u);
+        MetalBuffer refNorm = zeroed(uint64_t{rows} * width * 2u), gotNorm = zeroed(uint64_t{rows} * width * 2u);
+        MetalBuffer refCodes = zeroed(uint64_t{rows} * width), gotCodes = zeroed(uint64_t{rows} * width);
+        MetalBuffer refScales = zeroed(uint64_t{rows} * streams * 4u), gotScales = zeroed(uint64_t{rows} * streams * 4u);
+        const MetalBuffer inj = injects ? inject : MetalBuffer{};
+
+        CommandGraph g;
+        g.add("moe_combine_vec8", {expertOut, routeRowsBuf, routeWeightsBuf, zeroRes, refBranch},
+              MoeCombineParams{rows, hidden, routesPerRow}, {rows, hidden / (256u * 8u), 1u}, {256, 1, 1});
+        ops::HyperConnection::addCombine(g, refStreams, refBranch, refWeights, shape, rows);
+        ops::HyperConnection::addNorm(g, refStreams, nw, inj, refNorm, injects ? refWeights : MetalBuffer{}, shape,
+                                      rows);
+        g.add("plain8_quantize_rows_s4", {refNorm, refCodes, refScales}, Plain8QuantParams{width, rows}, {rows, 1u, 1u},
+              {128, 1, 1});
+
+        ops::LinearScratch p8Scratch{gotCodes, gotScales, {}, {}};
+        static_cast<void>(ops::HyperConnection::addMoeCombineNormPlain8(
+            g, gotStreams, nw, inj, gotNorm, gotWeights, shape, rows, p8Scratch, expertOut, routeRowsBuf,
+            routeWeightsBuf, routesPerRow, q8Only));
+        run(backend, g);
+
+        const bool mS = sameValues(exact, gotStreams, refStreams, uint64_t{rows} * width * 4u, true);
+        const bool mW = sameValues(exact, gotWeights, refWeights, uint64_t{rows} * streams * 4u, true);
+        const bool mN = q8Only || sameValues(exact, gotNorm, refNorm, uint64_t{rows} * width * 2u, false);
+        const bool mSc = sameValues(exact, gotScales, refScales, uint64_t{rows} * streams * 4u, true);
+        bool mC = true;
+        if (exact) {
+          mC = (std::memcmp(gotCodes.contents(), refCodes.contents(), uint64_t{rows} * width) == 0);
+        } else {
+          const auto *gc = static_cast<const int8_t *>(gotCodes.contents());
+          const auto *rc = static_cast<const int8_t *>(refCodes.contents());
+          for (uint64_t i = 0; i < uint64_t{rows} * width; ++i)
+            if (std::abs(int(gc[i]) - int(rc[i])) > 1) mC = false;
+        }
+        if (!(mS && mW && mN && mSc && mC)) {
+          std::cout << "  moe_combine_norm mismatch routes=" << routesPerRow << " q8Only=" << q8Only
+                    << " inj=" << injects << " S=" << mS << " W=" << mW << " N=" << mN << " Sc=" << mSc << " C=" << mC
+                    << '\n';
+          const auto *gs = static_cast<const float *>(gotStreams.contents());
+          const auto *rs = static_cast<const float *>(refStreams.contents());
+          size_t nDiff = 0;
+          float maxDiff = 0.0f;
+          for (size_t i = 0; i < size_t{rows} * width; ++i) {
+            if (std::memcmp(&gs[i], &rs[i], 4) != 0) {
+              ++nDiff;
+              maxDiff = std::max(maxDiff, std::fabs(gs[i] - rs[i]));
+            }
+          }
+          std::cout << "    streams diffs=" << nDiff << " maxDiff=" << maxDiff << '\n';
+          size_t printed = 0;
+          for (size_t i = 0; i < size_t{rows} * width && printed < 6; ++i) {
+            if (std::memcmp(&gs[i], &rs[i], 4) != 0) {
+              const size_t r = i / width, rem = i % width, s = rem / hidden, c = rem % hidden;
+              std::cout << "      r=" << r << " s=" << s << " c=" << c << " got=" << gs[i] << " ref=" << rs[i] << '\n';
+              ++printed;
+            }
+          }
+          okMoe = false;
+        }
+      }
+    }
+  }
+  check(okMoe, "hyper plain8 moe_combine_norm (routes=9/5/11, masked ~0u, full + q8only): " + how);
+}
+
 } // namespace
 
 int main(int argc, const char *argv[]) {
@@ -2579,6 +2984,7 @@ int main(int argc, const char *argv[]) {
           hyperCombineNormTest(backend, true, hidden);
         }
         hyperLowTest(backend, true);
+        hyperPlain8OptimizedTest(backend, true);
       } else {
         hyperTest(backend, kHidden, kRank);
         hyperTest(backend, model::kQwen4_35BLayout.hiddenSize, model::kQwen4_35BLayout.hyperRank);
@@ -2589,6 +2995,9 @@ int main(int argc, const char *argv[]) {
           loopAdapterTest(backend, hidden);
         }
         hyperLowTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
+        hyperPlain8OptimizedTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
+        plain8DenseWideTest(backend);
+        plain8HyperDownUpTest(backend);
         pleTest(backend);
         // A chain of four, a branch off row 1 and one off the anchor,
         // committing the paths of row 6 (rows 0, 1, 5 and 6) and row 4 (a
