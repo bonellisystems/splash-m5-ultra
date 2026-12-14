@@ -701,23 +701,6 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
   if (lanes > SPLASH_MAXIMUM_BATCH_WIDTH) throw std::invalid_argument("a MoE step has more lanes than a batch");
   if (lanes) requireBytes(buffers.laneRows, uint64_t{lanes} * sizeof(SplashLaneRows), "MoE lane rows");
   group.lanes = lanes;
-  if (lanes > 0u && rows <= 32u && shape.router == MoeRouter::Softmax && shape.sharedSlices == 1u &&
-      shape.sharedGate && !shape.selectionBias && shape.expertsPerToken <= 16u &&
-      (shape.routerWidth() == SPLASH_MOE_EXPERT_SLOTS || shape.routerWidth() == SPLASH_MOE_WIDE_EXPERT_SLOTS)) {
-    // Wave 20C-v2: Leave gguf_float_bf16_f32 untouched (saturates 80 cores) and fuse moe_route_select_f32 +
-    // moe_group_routes_verified into a single 4-SG (128T) TG (eliminates 40 dispatches + selected DRAM roundtrip).
-    const uint32_t width = shape.routerWidth();
-    addGgufFloat(graph, buffers.input, weights.router, scratch.groupedInput, rows, width, 0, FloatOutput::Float32,
-                 plan.configuration().ggufRouterTile);
-    const char *fused = width == SPLASH_MOE_WIDE_EXPERT_SLOTS ? "moe_route_select_group_verified_f32_e512"
-                                                              : "moe_route_select_group_verified_f32";
-    graph.add(fused,
-              {scratch.groupedInput, buffers.input, weights.sharedScalarGate.plane0, scratch.selectedExperts,
-               scratch.routingWeights, scratch.tileDescriptors, scratch.tileCount, scratch.groupedRoutes,
-               scratch.routeRows, weights.slotTable, scratch.expertSlots, buffers.laneRows},
-              MoeRouteGroupParams{group, shape.hiddenSize, 0u}, {1u, 1u, 1u}, {128u, 1u, 1u});
-    return;
-  }
   MoE::addRoutes(graph, buffers.input, weights.router, weights.sharedScalarGate, weights.selectionBias,
                  scratch.groupedInput, scratch.selectedExperts, scratch.routingWeights, rows, shape,
                  plan.configuration().ggufRouterTile);

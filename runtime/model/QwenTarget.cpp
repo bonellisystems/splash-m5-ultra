@@ -68,20 +68,8 @@ void includeDenseFfn(QwenTargetGeometry &geometry, ops::SwiGluProjections ffn) {
 
 QwenTarget::QwenTarget(const QwenTargetWeightsBase &weights, const QwenTargetGeometry &geometry,
                        metal::MetalBackend &backend, const ops::ExecutionPlans &operators)
-    : weightsBase_(weights),
-      geometry_(geometry),
-      backend_(backend),
-      operators_(operators),
-      vocabularyProjection_(weights.logitsProjection) {
+    : weightsBase_(weights), geometry_(geometry), backend_(backend), operators_(operators) {
   if (!geometry_.valid()) throw std::invalid_argument("Qwen target weights do not match execution geometry");
-  if (ops::Linear::isPlain8Projection(vocabularyProjection_) && !vocabularyProjection_.plain8Shadow &&
-      backend_.capabilities().plannedGpuCores() >= 64) {
-    try {
-      vocabularyProjection_.plain8Shadow = ops::buildPlain8ShadowHead(backend_, vocabularyProjection_);
-    } catch (const metal::MetalBackendError &) {
-      // Minimal test metallibs without PLAIN8 shadow kernels fall back transparently to standard PLAIN8 argmax.
-    }
-  }
 }
 
 void QwenTarget::requireSharedAttention() const {
@@ -100,7 +88,7 @@ QwenTarget::~QwenTarget() = default;
 QwenTargetScratchBytes QwenTarget::allocatedScratchBytes() const noexcept { return {}; }
 
 const ops::Projection &QwenTarget::vocabularyProjection() const noexcept {
-  return vocabularyProjection_;
+  return weightsBase_.logitsProjection;
 }
 
 void QwenTarget::addInsideCapture(metal::CommandGraph &, metal::MetalBuffer, metal::MetalBuffer) const {}

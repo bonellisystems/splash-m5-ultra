@@ -1161,78 +1161,6 @@ void Linear::addPrefillInt8Argmax(metal::CommandGraph &graph, const LinearBuffer
   const uint32_t totalSlots = w.rows * SPLASH_TARGET_SAMPLING_SHARDS;
   const uint32_t slotGroups = (totalSlots + 255u) / 256u;
   if (quant_plain8_format(s.formatId)) {
-    const uint32_t planeInputs = p.planeInputs() ? p.planeInputs() : k;
-    const auto &shadow = p.plain8Shadow;
-    const auto align256 = [](uint64_t x) noexcept { return (x + 255ull) & ~255ull; };
-    const bool shadowEligible =
-        shadow && w.rows <= PLAIN8_SHADOW_MAX_ROWS && shadow->outputSize == std::min(n, s.outputSize) &&
-        shadow->inputSize == k && k >= 256u && k <= PLAIN8_SHADOW_MAX_GROUPS * PLAIN8_SHADOW_GROUP &&
-        k % 256u == 0u && (s.outputSize % 64u == 0u || (w.rows <= 16u && s.outputSize % 32u == 0u));
-    if (shadowEligible) {
-      const uint32_t numTiles = shadow->paddedOutput / PLAIN8_SHADOW_TILE_COLS;
-      const uint64_t offStats = align256(uint64_t{totalSlots} * sizeof(uint64_t));
-      const uint64_t statsBytes =
-          uint64_t{PLAIN8_SHADOW_MAX_ROWS} * sizeof(float) +
-          uint64_t{PLAIN8_SHADOW_MAX_ROWS} * PLAIN8_SHADOW_MAX_GROUPS * sizeof(float);
-      const uint64_t offTiles = align256(offStats + statsBytes);
-      const uint64_t offCtrl = align256(offTiles + uint64_t{w.rows} * numTiles * sizeof(Plain8ShadowTile));
-      const uint64_t offCands = align256(offCtrl + sizeof(Plain8ShadowControl));
-      const uint64_t totalShadowBytes = offCands + uint64_t{PLAIN8_SHADOW_MAX_CANDS} * 2u * sizeof(uint32_t);
-      if (b.output.sizeBytes() >= totalShadowBytes && totalShadowBytes <= UINT32_MAX) {
-        const bool useSgFallback = w.rows <= 16u && s.outputSize % 32u == 0u;
-        const uint32_t fbBm = w.rows > 64u ? 128u : w.rows > 16u ? 64u : 16u;
-        const uint32_t fbColTiles = s.outputSize / 64u;
-        const uint32_t fbRowTiles = (w.rows + fbBm - 1u) / fbBm;
-        const metal::DispatchSize fbGrid =
-            useSgFallback ? metal::DispatchSize{s.outputSize / 32u, 1u, 1u}
-                          : (fbBm >= 64u ? metal::DispatchSize{16u, (fbColTiles * fbRowTiles + 15u) / 16u, 1u}
-                                         : metal::DispatchSize{fbColTiles, fbRowTiles, 1u});
-        const Plain8ShadowParams sp{k,
-                                    planeInputs,
-                                    w.rows,
-                                    n,
-                                    numTiles,
-                                    SPLASH_TARGET_SAMPLING_SHARDS,
-                                    static_cast<uint32_t>(fbGrid.x),
-                                    static_cast<uint32_t>(fbGrid.y),
-                                    static_cast<uint32_t>(offStats),
-                                    static_cast<uint32_t>(offTiles),
-                                    static_cast<uint32_t>(offCtrl),
-                                    static_cast<uint32_t>(offCands)};
-        if (b.prepared.layout != LinearInput::PrefillInt8 || !b.prepared.source.sameView(b.input)) {
-          graph.add("plain8_quantize_rows_shadow_stats", {b.input, b.scratch.input, b.scratch.sums, b.output}, sp,
-                    {w.rows, 1u, 1u}, {128u, 1u, 1u});
-        } else {
-          graph.add("plain8_shadow_prep_from_q8", {b.scratch.input, b.scratch.sums, b.output}, sp, {w.rows, 1u, 1u},
-                    {128u, 1u, 1u});
-        }
-        const char *scanKernel =
-            w.rows <= 8u ? "plain8_shadow_q4_scan_m8"
-                         : (w.rows <= 16u ? "plain8_shadow_q4_scan_m16" : "plain8_shadow_q4_scan_m32");
-        graph.add(scanKernel,
-                  {b.scratch.input, b.scratch.sums, shadow->q4Codes, shadow->q4Sb, s.meta, shadow->errNorm, b.output},
-                  sp, {numTiles, 1u, 1u}, {128u, 1u, 1u});
-        graph.add("plain8_shadow_select_and_verify",
-                  {b.scratch.input, b.scratch.sums, s.plane0, s.meta, b.output}, sp, {w.rows, 1u, 1u},
-                  {128u, 1u, 1u});
-        graph.add("plain8_shadow_finalize_indirect", {b.output}, sp, {1u, 1u, 1u}, {32u, 1u, 1u});
-        graph.add("plain8_shadow_rerank_exact", {b.scratch.input, b.scratch.sums, s.plane0, s.meta, b.output}, sp,
-                  {PLAIN8_SHADOW_MAX_CANDS, 1u, 1u},
-                  metal::IndirectGrid{b.output, offCtrl + offsetof(Plain8ShadowControl, rerank_grid)},
-                  {128u, 1u, 1u});
-        const std::string fbKernel =
-            useSgFallback ? std::string(w.rows <= 8u ? "plain8_gemm_sg_m8_argmax" : "plain8_gemm_sg_m16_argmax")
-                          : ("plain8_gemm_" + std::to_string(fbBm) + "x64_argmax");
-        graph.add(fbKernel, {b.scratch.input, b.scratch.sums, s.plane0, s.meta, b.output},
-                  Plain8GemmParams{k, w.rows, n, s.columnOffset, planeInputs, s.outputSize, 1u,
-                                   SPLASH_TARGET_SAMPLING_SHARDS},
-                  fbGrid, metal::IndirectGrid{b.output, offCtrl + offsetof(Plain8ShadowControl, fallback_grid)},
-                  {useSgFallback ? 256u : 128u, 1u, 1u});
-        graph.add("gguf_prefill_int8_argmax_unpack", {b.output, argmaxValues, argmaxIndices}, totalSlots,
-                  {slotGroups, 1u, 1u}, {256u, 1u, 1u});
-        return;
-      }
-    }
     if (b.prepared.layout != LinearInput::PrefillInt8 || !b.prepared.source.sameView(b.input)) {
       graph.add("plain8_quantize_rows", {b.input, b.scratch.input, b.scratch.sums}, Plain8QuantParams{k, w.rows},
                 {w.rows, 1, 1}, {128, 1, 1});
@@ -1241,7 +1169,7 @@ void Linear::addPrefillInt8Argmax(metal::CommandGraph &graph, const LinearBuffer
     if (w.rows <= 16u && k % 256u == 0u && s.outputSize % 32u == 0u) {
       graph.add(w.rows <= 8u ? "plain8_gemm_sg_m8_argmax" : "plain8_gemm_sg_m16_argmax",
                 {b.scratch.input, b.scratch.sums, s.plane0, s.meta, b.output},
-                Plain8GemmParams{k, w.rows, n, s.columnOffset, planeInputs, s.outputSize, 1u,
+                Plain8GemmParams{k, w.rows, n, s.columnOffset, p.planeInputs() ? p.planeInputs() : k, s.outputSize, 1u,
                                  SPLASH_TARGET_SAMPLING_SHARDS},
                 {s.outputSize / 32u, 1u, 1u}, {256, 1, 1});
     } else {
@@ -1253,7 +1181,7 @@ void Linear::addPrefillInt8Argmax(metal::CommandGraph &graph, const LinearBuffer
                     : metal::DispatchSize{columnTiles, rowTiles, 1u};
       graph.add("plain8_gemm_" + std::to_string(bm) + "x64_argmax",
                 {b.scratch.input, b.scratch.sums, s.plane0, s.meta, b.output},
-                Plain8GemmParams{k, w.rows, n, s.columnOffset, planeInputs, s.outputSize, 1u,
+                Plain8GemmParams{k, w.rows, n, s.columnOffset, p.planeInputs() ? p.planeInputs() : k, s.outputSize, 1u,
                                  SPLASH_TARGET_SAMPLING_SHARDS},
                 grid, {128, 1, 1});
     }
@@ -1290,33 +1218,6 @@ void addGgufPrefillInt8Quantize(metal::CommandGraph &graph, const metal::MetalBu
             GgufPrefillInt8QuantizeParams{inputSize, rows, scaleStride},
             {(groups + groupsPerTg - 1u) / groupsPerTg, rows, 1},
             {GGUF_PREFILL_INT8_QUANTIZE_SIMDGROUPS * 32, 1, 1});
-}
-
-std::shared_ptr<const Plain8ShadowHead> buildPlain8ShadowHead(metal::MetalBackend &backend, const Projection &head) {
-  if (head.rotation || head.destination != FloatOutput::Float32 || head.blocks().segments.size() != 1u) return {};
-  const QuantizedSegment &s = head.blocks().segments.front();
-  if (s.columnOffset != 0u || !quant_plain8_format(s.formatId)) return {};
-  const uint32_t k = head.inputSize;
-  const uint32_t n = std::min(head.outputSize, s.outputSize);
-  if (k < 256u || k > PLAIN8_SHADOW_MAX_GROUPS * PLAIN8_SHADOW_GROUP || k % 256u != 0u || n < 2048u) return {};
-  const uint32_t padded = (n + PLAIN8_SHADOW_TILE_COLS - 1u) & ~(PLAIN8_SHADOW_TILE_COLS - 1u);
-  const uint32_t planeInputs = head.planeInputs() ? head.planeInputs() : k;
-  const uint64_t ng64 = k / PLAIN8_SHADOW_GROUP;
-  auto shadow = std::make_shared<Plain8ShadowHead>();
-  shadow->q4Codes =
-      backend.allocateBuffer(uint64_t{padded} * (k / 2u), metal::BufferStorage::Shared, "plain8-shadow-q4-codes");
-  shadow->q4Sb =
-      backend.allocateBuffer(uint64_t{padded} * ng64 * 4u, metal::BufferStorage::Shared, "plain8-shadow-q4-sb");
-  shadow->errNorm =
-      backend.allocateBuffer(uint64_t{padded} * sizeof(float), metal::BufferStorage::Shared, "plain8-shadow-err-norm");
-  shadow->outputSize = n;
-  shadow->inputSize = k;
-  shadow->paddedOutput = padded;
-  metal::CommandGraph graph;
-  graph.add("plain8_shadow_q4_pack", {s.plane0, s.meta, shadow->q4Codes, shadow->q4Sb, shadow->errNorm},
-            Plain8ShadowPackParams{k, planeInputs, n, padded}, {padded / 16u, 1u, 1u}, {128u, 1u, 1u});
-  static_cast<void>(backend.submit(graph.dispatches().front()));
-  return shadow;
 }
 
 void addGgufFloat(metal::CommandGraph &graph, metal::MetalBuffer input, const QuantizedSegment &weights,

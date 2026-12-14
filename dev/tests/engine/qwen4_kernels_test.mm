@@ -41,9 +41,7 @@
 #include "metal/abi/BlockIndexer.h"
 #include "metal/abi/KvExtent.h"
 #include "metal/abi/HyperConnection.h"
-#include "metal/abi/MoE.h"
 #include "metal/abi/NgramEmbedding.h"
-#include "metal/abi/Plain8.h"
 #include "ops/LaneRows.hpp"
 #include "ops/Linear.hpp"
 
@@ -2565,130 +2563,15 @@ void pleExtentsTest(MetalBackend &backend) {
   check(refused.empty(), "PLE buffers at their extents, and each bf16 norm refused");
 }
 
-// Wave 20C-v2: Verify 2-barrier float4-vectorized hyper_connection_*_loaded_plain8[_q8only]_2048 and
-// simd_shuffle hyper_connection_moe_combine_norm_loaded_plain8[_q8only]_2048 against separate reference ops.
-void hyperPlain8LoadedTest(MetalBackend &backend) {
-  std::mt19937 rng(0x20C2u);
-  constexpr uint32_t hidden = 2048u, streams = kStreams, rank = kRank, width = hidden * streams;
-  const ops::HyperShape shape{hidden, streams, rank};
-  std::vector<float> normPlus = randoms(rng, width, 0.3f);
-  for (float &v : normPlus) v += 1.0f;
-  const NormWeights nw{upload(backend, normPlus), true};
-  const MetalBuffer inject = upload(backend, randoms(rng, streams * width, 0.02f));
-
-  bool okNorm = true, okMoe = true;
-  for (const uint32_t rows : {1u, 8u, 16u, 32u}) {
-    const auto xVec = randoms(rng, rows * width, 1.2f);
-    const auto branchVec = bf16s(randoms(rng, rows * hidden, 0.8f));
-    std::vector<float> wBefore = randoms(rng, rows * streams, 0.8f);
-    for (float &w : wBefore) w = float(2 * sigmoid(w));
-
-    for (const bool combines : {false, true}) {
-      for (const bool q8Only : {false, true}) {
-        MetalBuffer stRef = upload(backend, xVec), stGot = upload(backend, xVec);
-        MetalBuffer wRef = upload(backend, wBefore), wGot = upload(backend, wBefore);
-        MetalBuffer brBuf = upload(backend, branchVec);
-        MetalBuffer normRef = scratch(backend, uint64_t{rows} * width * 2);
-        MetalBuffer normGot = scratch(backend, uint64_t{rows} * width * 2);
-        MetalBuffer cRef = scratch(backend, uint64_t{rows} * width);
-        MetalBuffer sRef = scratch(backend, uint64_t{rows} * streams * 4);
-        MetalBuffer cGot = scratch(backend, uint64_t{rows} * width);
-        MetalBuffer sGot = scratch(backend, uint64_t{rows} * streams * 4);
-        std::memset(normRef.contents(), 0, normRef.sizeBytes());
-        std::memset(normGot.contents(), 0, normGot.sizeBytes());
-
-        CommandGraph graph;
-        ops::HyperConnection::addNorm(graph, stRef, nw, inject, normRef, wRef, shape, rows,
-                                      combines ? brBuf : MetalBuffer{});
-        graph.add("plain8_quantize_rows_s4", {normRef, cRef, sRef}, Plain8QuantParams{width, rows}, {rows, 1, 1},
-                  {128, 1, 1});
-        ops::HyperConnection::addNormPlain8(graph, stGot, nw, inject, normGot, wGot, shape, rows,
-                                            {.input = cGot, .sums = sGot}, combines ? brBuf : MetalBuffer{}, q8Only,
-                                            false);
-        run(backend, graph);
-
-        okNorm &= sameValues(false, stRef, stGot, uint64_t{rows} * width * 4, true);
-        okNorm &= sameValues(false, wRef, wGot, uint64_t{rows} * streams * 4, true);
-        if (!q8Only) okNorm &= sameValues(false, normRef, normGot, uint64_t{rows} * width * 2);
-        okNorm &= sameValues(false, sRef, sGot, uint64_t{rows} * streams * 4, true);
-        const auto *cr = static_cast<const int8_t *>(cRef.contents());
-        const auto *cg = static_cast<const int8_t *>(cGot.contents());
-        for (uint64_t i = 0; i < uint64_t{rows} * width; ++i) {
-          if (std::abs(int(cr[i]) - int(cg[i])) > 1) {
-            okNorm = false;
-            break;
-          }
-        }
-      }
-    }
-
-    // Fused MoE combine + HC combine + norm + plain8 (test both routesPerRow=9 simd_shuffle and 36 >32 path).
-    for (const uint32_t routesPerRow : {9u, 36u}) {
-      const uint32_t totalRoutes = rows * routesPerRow;
-      const auto expOutVec = bf16s(randoms(rng, uint64_t{totalRoutes} * hidden, 0.5f));
-      std::vector<uint32_t> rrVec(totalRoutes);
-      std::vector<float> rwVec(totalRoutes);
-      for (uint32_t i = 0; i < totalRoutes; ++i) {
-        rrVec[i] = (i % 7u == 3u) ? ~0u : ((i * 13u) % totalRoutes);
-        rwVec[i] = 0.05f + 0.1f * float(i % 5u);
-      }
-      MetalBuffer expBuf = upload(backend, expOutVec);
-      MetalBuffer rrBuf = upload(backend, rrVec);
-      MetalBuffer rwBuf = upload(backend, rwVec);
-      MetalBuffer zeroRes = scratch(backend, uint64_t{rows} * hidden * 2);
-      std::memset(zeroRes.contents(), 0, zeroRes.sizeBytes());
-      MetalBuffer moeBranch = scratch(backend, uint64_t{rows} * hidden * 2);
-      MetalBuffer stRef = upload(backend, xVec), stGot = upload(backend, xVec);
-      MetalBuffer wRef = upload(backend, wBefore), wGot = upload(backend, wBefore);
-      MetalBuffer normRef = scratch(backend, uint64_t{rows} * width * 2);
-      MetalBuffer normGot = scratch(backend, uint64_t{rows} * width * 2);
-      MetalBuffer cRef = scratch(backend, uint64_t{rows} * width);
-      MetalBuffer sRef = scratch(backend, uint64_t{rows} * streams * 4);
-      MetalBuffer cGot = scratch(backend, uint64_t{rows} * width);
-      MetalBuffer sGot = scratch(backend, uint64_t{rows} * streams * 4);
-
-      CommandGraph graph;
-      graph.add("moe_combine", {expBuf, rrBuf, rwBuf, zeroRes, moeBranch}, MoeCombineParams{rows, hidden, routesPerRow},
-                {rows, hidden / 256u, 1u}, {256u, 1u, 1u});
-      ops::HyperConnection::addNorm(graph, stRef, nw, inject, normRef, wRef, shape, rows, moeBranch);
-      graph.add("plain8_quantize_rows_s4", {normRef, cRef, sRef}, Plain8QuantParams{width, rows}, {rows, 1, 1},
-                {128, 1, 1});
-      ops::HyperConnection::addMoeCombineNormPlain8(graph, stGot, nw, inject, normGot, wGot, shape, rows,
-                                                    {.input = cGot, .sums = sGot}, expBuf, rrBuf, rwBuf, routesPerRow,
-                                                    false, false);
-      run(backend, graph);
-
-      okMoe &= sameValues(false, stRef, stGot, uint64_t{rows} * width * 4, true);
-      okMoe &= sameValues(false, wRef, wGot, uint64_t{rows} * streams * 4, true);
-      okMoe &= sameValues(false, normRef, normGot, uint64_t{rows} * width * 2);
-      okMoe &= sameValues(false, sRef, sGot, uint64_t{rows} * streams * 4, true);
-      const auto *cr = static_cast<const int8_t *>(cRef.contents());
-      const auto *cg = static_cast<const int8_t *>(cGot.contents());
-      for (uint64_t i = 0; i < uint64_t{rows} * width; ++i) {
-        if (std::abs(int(cr[i]) - int(cg[i])) > 1) {
-          okMoe = false;
-          break;
-        }
-      }
-    }
-  }
-  check(okNorm, "hyper_connection_*_loaded_plain8[_q8only]_2048 2-barrier parity");
-  check(okMoe, "hyper_connection_moe_combine_norm_loaded_plain8_2048 simd_shuffle 2-barrier parity");
-}
-
 } // namespace
 
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
     try {
       const bool bitwise = argc == 3 && std::string(argv[2]) == "bitwise";
-      const bool quickW20c = argc == 3 && std::string(argv[2]) == "w20c";
-      if (argc != 2 && !bitwise && !quickW20c)
-        throw std::runtime_error("usage: qwen4-kernels METALLIB [bitwise|w20c]");
+      if (argc != 2 && !bitwise) throw std::runtime_error("usage: qwen4-kernels METALLIB [bitwise]");
       MetalBackend backend(argv[1]);
-      if (quickW20c) {
-        hyperPlain8LoadedTest(backend);
-      } else if (bitwise) {
+      if (bitwise) {
         // Uninstrumented: the norm's kernels alone, exact.
         if (std::getenv("MTL_SHADER_VALIDATION")) throw std::runtime_error("bitwise runs without shader validation");
         for (const uint32_t hidden : kNormWidths) {
@@ -2767,7 +2650,6 @@ int main(int argc, const char *argv[]) {
         pleHashTreeRows(backend);
         hyperExtentsTest(backend);
         pleExtentsTest(backend);
-        hyperPlain8LoadedTest(backend);
       }
     } catch (const std::exception &error) {
       std::cerr << "qwen4 kernel test error: " << error.what() << '\n';
