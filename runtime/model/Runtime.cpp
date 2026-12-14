@@ -4318,12 +4318,10 @@ Runtime::decodeAsync(const BatchPlan &plan,
     // rows below propose.
     const ops::SamplingPolicy policy = Impl::samplingPolicy(entry);
     const std::optional<ops::ThinkingCutoff> &cutoff = policy.thinkingCutoff;
-    // At >= 192 lanes DFlashDraft uses compactR4 (3 proposals + anchor = 4 rows/lane;
-    // at >= 448 lanes, 1 proposal + anchor = 2 rows/lane so totalRows <= 1280 at 640 lanes);
-    // keep per-lane depth within the tier cap so a lone lookup chain cannot force laneCap up
-    // across all lanes and disable verify_gdn_r4 + single-split fused attention.
-    const uint32_t maxLaneRows =
-        !impl_->forcedStep ? (width >= 448u ? 2u : width >= 192u ? 4u : kDecodeRows) : kDecodeRows;
+    // At >= 192..640 lanes DFlashDraft uses compactR4 (3 proposals + anchor = 4 rows/lane,
+    // totalRows <= 2560 at 640 lanes); keep per-lane depth within 4 rows so a lone lookup chain
+    // cannot force laneCap 4 -> 8 across all lanes and disable verify_gdn_r4 + single-split fused attention.
+    const uint32_t maxLaneRows = (width >= 192u && !impl_->forcedStep) ? 4u : kDecodeRows;
     const uint32_t left = impl_->verifyBudget ? remaining : maxLaneRows;
     depths[lane] = std::min({left, maxLaneRows, cutoff && cutoff->row ? cutoff->row + 1 : maxLaneRows}) - 1;
     proposals[lane] = impl_->proposeChain(entry, lane, policy, depths[lane], needCurves);
@@ -4929,8 +4927,7 @@ WarmupStepResult Runtime::warmupDecodeBatch(uint32_t width) {
       ~Forcing() { step = before; }
     } forcing{impl_->forcedStep,
               std::exchange(impl_->forcedStep,
-                            Impl::ForcedStep{std::min(width * (width >= 448u ? 2u : width >= 192u ? 4u : kDraftRows),
-                                                      impl_->mostStepRows),
+                            Impl::ForcedStep{std::min(width * (width >= 192u ? 4u : kDraftRows), impl_->mostStepRows),
                                              std::nullopt})};
     const auto phaseStart = AwakeClock::now();
     auto decoded = decode(plan, items);
