@@ -400,10 +400,9 @@ inline void gdn_fla_stage2_phase(
 }
 
 // Stage 3 (4 SGs, 128 threads, grid (chunks, KeyHeads), EXACTLY 16 KiB TGEM -> 2 TGs/core):
-//   - Zero-decay/zero-log/zero-exp factored M_h (exact LogG fallback when Gamma[63] <= 1e-30f).
-//   - 2x 32-row split (M_row=32, N=128) keeps O_half in disjoint upper 8 KiB while cutting peak
-//     live registers 96 -> 64 floats/thread AND cutting M@U_tilde FLOPs & reads by 25% via
-//     triangular K=32 on rows 0..31!
+//   - Single-pass M_row=64 (1x S_chunks & U_tilde read!) with zero-decay/zero-log/zero-exp
+//     factored M_h (exact LogG fallback when Gamma[63] <= 1e-30f), plus fused warp RMSNorm +
+//     SiLU/Sigmoid gate directly into hidden.
 template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim, uint PackedWidth, class W>
 inline void gdn_fla_stage3_gated_phase(
     device const bfloat *q, device const bfloat *k, device half *U_tilde, device half *S_chunks,
@@ -411,7 +410,6 @@ inline void gdn_fla_stage3_gated_phase(
     device bfloat *hidden, constant GDNFlaParams &p, threadgroup uint *scratch_u, uint2 gid, uint tid, uint lane,
     uint sg) {
   constexpr uint C = SPLASH_GDN_FLA_CHUNK; // 64
-  constexpr uint HalfC = C / 2u;           // 32
   constexpr uint D = HeadDim;              // 128
   constexpr uint HPK = ValueHeads / KeyHeads;
   const uint c = gid.x, kh = gid.y;
@@ -420,37 +418,32 @@ inline void gdn_fla_stage3_gated_phase(
   const bool sigmoid_gate = (p.flags & GDN_SIGMOID_GATE) != 0u;
 
   // 16 KiB scratch_u layout:
-  //   [0..8191 B]:     M_h[64 * 64] (bfloat)
-  //   [8192..16383 B]: Gamma[64] + InvG[64] during M_h build, then O_half[32 * 128] (bfloat) during output!
+  //   [0..8191 B]:   M_h[64 * 64] (bfloat)
+  //   [8192..8703]:  Gamma[64] + InvG[64] (or LogG in underflow fallback)
+  //   [0..16383 B]:  O_bf[64 * 128] (bfloat) after op_mu completes.
   threadgroup bfloat *M_h = reinterpret_cast<threadgroup bfloat *>(scratch_u);
-  threadgroup bfloat *O_half = reinterpret_cast<threadgroup bfloat *>(scratch_u + 2048u);
   threadgroup float *Gamma = reinterpret_cast<threadgroup float *>(scratch_u + 2048u);
   threadgroup float *InvG = reinterpret_cast<threadgroup float *>(scratch_u + 2112u);
 
   constexpr int kStride = int(KeyHeads * D);
   const ulong qk_base = (ulong(start) * KeyHeads + kh) * D;
-  tensor<device bfloat, dextents<int, 2>, tensor_inline> tQ_full(
+  tensor<device bfloat, dextents<int, 2>, tensor_inline> tQ(
       const_cast<device bfloat *>(q + qk_base), dextents<int, 2>{int(D), int(C)}, array<int, 2>{1, kStride});
-  tensor<device bfloat, dextents<int, 2>, tensor_inline> tK_full(
+  tensor<device bfloat, dextents<int, 2>, tensor_inline> tK(
       const_cast<device bfloat *>(k + qk_base), dextents<int, 2>{int(D), int(C)}, array<int, 2>{1, kStride});
-  tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> tM0(
-      M_h, dextents<int, 2>{int(HalfC), int(HalfC)}, array<int, 2>{1, int(C)});
-  tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> tM1(
-      M_h + HalfC * C, dextents<int, 2>{int(C), int(HalfC)}, array<int, 2>{1, int(C)});
+  tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> tM(
+      M_h, dextents<int, 2>{int(C), int(C)}, array<int, 2>{1, int(C)});
 
   constexpr auto desc_qk = matmul2d_descriptor(C, C, D, false, true, false, matmul2d_descriptor::mode::multiply);
-  constexpr auto desc_qs32 = matmul2d_descriptor(HalfC, D, D, false, true, false, matmul2d_descriptor::mode::multiply);
-  constexpr auto desc_mu32 =
-      matmul2d_descriptor(HalfC, D, HalfC, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
-  constexpr auto desc_mu64 =
-      matmul2d_descriptor(HalfC, D, C, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+  constexpr auto desc_qs = matmul2d_descriptor(C, D, D, false, true, false, matmul2d_descriptor::mode::multiply);
+  constexpr auto desc_mu =
+      matmul2d_descriptor(C, D, C, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc_qk, execution_simdgroups<4>> op_qk;
-  matmul2d<desc_qs32, execution_simdgroups<4>> op_qs32;
-  matmul2d<desc_mu32, execution_simdgroups<4>> op_mu32;
-  matmul2d<desc_mu64, execution_simdgroups<4>> op_mu64;
+  matmul2d<desc_qs, execution_simdgroups<4>> op_qs;
+  matmul2d<desc_mu, execution_simdgroups<4>> op_mu;
 
-  auto acc_qk = op_qk.template get_destination_cooperative_tensor<decltype(tQ_full), decltype(tK_full), float>();
-  op_qk.run(tQ_full, tK_full, acc_qk);
+  auto acc_qk = op_qk.template get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
+  op_qk.run(tQ, tK, acc_qk);
 
   const uint d4 = lane * 4u;
   const float4 nw = float4(*reinterpret_cast<device const vec<W, 4> *>(norm_weight + d4));
@@ -505,86 +498,46 @@ inline void gdn_fla_stage3_gated_phase(
 
     tensor<device half, dextents<int, 2>, tensor_inline> tS(
         S_chunks + s_base, dextents<int, 2>{int(D), int(D)}, array<int, 2>{1, int(D)});
-
-    auto emit_half = [&](uint row_off) {
-      for (uint rt = sg; rt < HalfC; rt += 4u) {
-        const uint token = start + row_off + rt;
-        const float4 val = float4(*reinterpret_cast<threadgroup const bfloat4 *>(O_half + rt * D + d4));
-        const float ss = simd_sum(val.x * val.x + val.y * val.y + val.z * val.z + val.w * val.w);
-        const float inv = rsqrt(ss / float(D) + kRmsEpsilon);
-        const bfloat4 norm_bf = bfloat4(val * inv * nw);
-        const float4 z = float4(*reinterpret_cast<device const bfloat4 *>(
-            packed + ulong(token) * PackedWidth + ConvDim + vh * D + d4));
-        const float4 g = sigmoid_gate
-                             ? float4(splash_sigmoid(z.x), splash_sigmoid(z.y), splash_sigmoid(z.z), splash_sigmoid(z.w))
-                             : float4(splash_silu(z.x), splash_silu(z.y), splash_silu(z.z), splash_silu(z.w));
-        const ulong hbase = (ulong(token) * ValueHeads + out_head) * D + d4;
-        *reinterpret_cast<device bfloat4 *>(hidden + hbase) = bfloat4(float4(norm_bf) * g);
-      }
-    };
-
-    // Half 0 (rows 0..31): triangular M_h[0..31, 0..31] @ U_tilde[0..31, 0..127] (half K = -50% FLOPs & U reads!).
-    {
-      tensor<device bfloat, dextents<int, 2>, tensor_inline> tQ0(
-          const_cast<device bfloat *>(q + qk_base), dextents<int, 2>{int(D), int(HalfC)}, array<int, 2>{1, kStride});
-      tensor<device half, dextents<int, 2>, tensor_inline> tU0(
-          U_tilde + chunk_base, dextents<int, 2>{int(D), int(HalfC)}, array<int, 2>{1, int(D)});
-      auto acc_o = op_qs32.template get_destination_cooperative_tensor<decltype(tQ0), decltype(tS), float>();
-      op_qs32.run(tQ0, tS, acc_o);
-      int prev_r = -1;
-      float prev_g = 1.0f;
+    tensor<device half, dextents<int, 2>, tensor_inline> tU(
+        U_tilde + chunk_base, dextents<int, 2>{int(D), int(C)}, array<int, 2>{1, int(D)});
+    auto acc_o = op_qs.template get_destination_cooperative_tensor<decltype(tQ), decltype(tS), float>();
+    op_qs.run(tQ, tS, acc_o);
+    int prev_r = -1;
+    float prev_g = 1.0f;
 #pragma unroll
-      for (ushort i = 0; i < acc_o.get_capacity(); ++i) {
-        if (!acc_o.is_valid_element(i)) continue;
-        const int r = acc_o.get_multidimensional_index(i)[1];
-        if (r != prev_r) {
-          prev_r = r;
-          prev_g = Gamma_in[g_base + uint(r)];
-        }
-        acc_o[i] *= prev_g;
+    for (ushort i = 0; i < acc_o.get_capacity(); ++i) {
+      if (!acc_o.is_valid_element(i)) continue;
+      const int r = acc_o.get_multidimensional_index(i)[1];
+      if (r != prev_r) {
+        prev_r = r;
+        prev_g = Gamma[uint(r)];
       }
-      op_mu32.run(tM0, tU0, acc_o);
-#pragma unroll
-      for (ushort i = 0; i < acc_o.get_capacity(); ++i) {
-        if (!acc_o.is_valid_element(i)) continue;
-        const auto idx = acc_o.get_multidimensional_index(i);
-        O_half[idx[1] * D + idx[0]] = bfloat(acc_o[i]);
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      emit_half(0u);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
+      acc_o[i] *= prev_g;
     }
+    op_mu.run(tM, tU, acc_o);
 
-    // Half 1 (rows 32..63): full K=64 M_h[32..63, 0..63] @ U_tilde[0..63, 0..127].
-    {
-      tensor<device bfloat, dextents<int, 2>, tensor_inline> tQ1(
-          const_cast<device bfloat *>(q + qk_base + ulong(HalfC) * kStride), dextents<int, 2>{int(D), int(HalfC)},
-          array<int, 2>{1, kStride});
-      tensor<device half, dextents<int, 2>, tensor_inline> tU1(
-          U_tilde + chunk_base, dextents<int, 2>{int(D), int(C)}, array<int, 2>{1, int(D)});
-      auto acc_o = op_qs32.template get_destination_cooperative_tensor<decltype(tQ1), decltype(tS), float>();
-      op_qs32.run(tQ1, tS, acc_o);
-      int prev_r = -1;
-      float prev_g = 1.0f;
+    threadgroup bfloat *O_bf = M_h;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 #pragma unroll
-      for (ushort i = 0; i < acc_o.get_capacity(); ++i) {
-        if (!acc_o.is_valid_element(i)) continue;
-        const int r = acc_o.get_multidimensional_index(i)[1];
-        if (r != prev_r) {
-          prev_r = r;
-          prev_g = Gamma_in[g_base + HalfC + uint(r)];
-        }
-        acc_o[i] *= prev_g;
-      }
-      op_mu64.run(tM1, tU1, acc_o);
-#pragma unroll
-      for (ushort i = 0; i < acc_o.get_capacity(); ++i) {
-        if (!acc_o.is_valid_element(i)) continue;
-        const auto idx = acc_o.get_multidimensional_index(i);
-        O_half[idx[1] * D + idx[0]] = bfloat(acc_o[i]);
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      emit_half(HalfC);
+    for (ushort i = 0; i < acc_o.get_capacity(); ++i) {
+      if (!acc_o.is_valid_element(i)) continue;
+      const auto idx = acc_o.get_multidimensional_index(i);
+      O_bf[idx[1] * D + idx[0]] = bfloat(acc_o[i]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint rt = sg; rt < C; rt += 4u) {
+      const uint token = start + rt;
+      const float4 val = float4(*reinterpret_cast<threadgroup const bfloat4 *>(O_bf + rt * D + d4));
+      const float ss = simd_sum(val.x * val.x + val.y * val.y + val.z * val.z + val.w * val.w);
+      const float inv = rsqrt(ss / float(D) + kRmsEpsilon);
+      const bfloat4 norm_bf = bfloat4(val * inv * nw);
+      const float4 z = float4(*reinterpret_cast<device const bfloat4 *>(
+          packed + ulong(token) * PackedWidth + ConvDim + vh * D + d4));
+      const float4 g = sigmoid_gate
+                           ? float4(splash_sigmoid(z.x), splash_sigmoid(z.y), splash_sigmoid(z.z), splash_sigmoid(z.w))
+                           : float4(splash_silu(z.x), splash_silu(z.y), splash_silu(z.z), splash_silu(z.w));
+      const ulong hbase = (ulong(token) * ValueHeads + out_head) * D + d4;
+      *reinterpret_cast<device bfloat4 *>(hidden + hbase) = bfloat4(float4(norm_bf) * g);
     }
   }
 }
