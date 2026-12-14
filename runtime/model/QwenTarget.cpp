@@ -68,8 +68,20 @@ void includeDenseFfn(QwenTargetGeometry &geometry, ops::SwiGluProjections ffn) {
 
 QwenTarget::QwenTarget(const QwenTargetWeightsBase &weights, const QwenTargetGeometry &geometry,
                        metal::MetalBackend &backend, const ops::ExecutionPlans &operators)
-    : weightsBase_(weights), geometry_(geometry), backend_(backend), operators_(operators) {
+    : weightsBase_(weights),
+      geometry_(geometry),
+      backend_(backend),
+      operators_(operators),
+      vocabularyProjection_(weights.logitsProjection) {
   if (!geometry_.valid()) throw std::invalid_argument("Qwen target weights do not match execution geometry");
+  if (ops::Linear::isPlain8Projection(vocabularyProjection_) && !vocabularyProjection_.plain8Shadow &&
+      backend_.capabilities().plannedGpuCores() >= 64) {
+    try {
+      vocabularyProjection_.plain8Shadow = ops::buildPlain8ShadowHead(backend_, vocabularyProjection_);
+    } catch (const metal::MetalBackendError &) {
+      // Minimal test metallibs without PLAIN8 shadow kernels fall back transparently to standard PLAIN8 argmax.
+    }
+  }
 }
 
 void QwenTarget::requireSharedAttention() const {
@@ -88,7 +100,7 @@ QwenTarget::~QwenTarget() = default;
 QwenTargetScratchBytes QwenTarget::allocatedScratchBytes() const noexcept { return {}; }
 
 const ops::Projection &QwenTarget::vocabularyProjection() const noexcept {
-  return weightsBase_.logitsProjection;
+  return vocabularyProjection_;
 }
 
 void QwenTarget::addInsideCapture(metal::CommandGraph &, metal::MetalBuffer, metal::MetalBuffer) const {}
@@ -429,14 +441,11 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
   const ops::LinearPlan outputPlan =
       linear.plan(mixer.outputProjection, step.outputRows(),
                   output.residual ? ops::LinearEpilogue::Residual : ops::LinearEpilogue::None, nullptr, step.rows);
-  const bool quantizeAttentionS4 =
-      !lastRows && step.decode && ops::Linear::isPlain8Projection(mixer.outputProjection) &&
-      step.outputRows() <= 32u && outputPlan.input() == ops::LinearInput::Plain;
   const ops::PreparedInput hidden = ops::PagedAttention::addAttention(
       step.graph, lastRows ? ops::PagedAttention::lastTiles(plan) : plan, b.fullQueries, b.attentionPartials,
       b.attentionStatistics, sequences, std::span(histories).first(sequences.size()), rows,
       {b.fullPacked, b.attentionHidden, lastRows ? ops::AttentionOutput::Last : ops::AttentionOutput::Every,
-       b.linearScratch, lastRows ? ops::LinearInput::Plain : outputPlan.input(), quantizeAttentionS4},
+       b.linearScratch, lastRows ? ops::LinearInput::Plain : outputPlan.input()},
       mixer.sinks, !lastRows);
   // The read rows' residual rows, gathered into the normalized rows the
   // input projection has read.

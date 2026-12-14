@@ -67,3 +67,50 @@ struct Plain8MoeNarrowParams {
   uint32_t routes_per_row;
 };
 static_assert(sizeof(Plain8MoeNarrowParams) == 40, "Plain8MoeNarrowParams is 40 bytes");
+
+// Wave 20G: Mathematically provable 0-bit-exact Q4-G64 Cauchy-Schwarz Shadow LM Head.
+#define PLAIN8_SHADOW_GROUP 64u
+#define PLAIN8_SHADOW_TILE_COLS 64u
+#define PLAIN8_SHADOW_MAX_ROWS 32u
+#define PLAIN8_SHADOW_MAX_GROUPS 64u
+#define PLAIN8_SHADOW_MAX_CANDS 4096u
+
+struct Plain8ShadowPackParams {
+  uint32_t input_size;        // K (multiple of 256, <= 4096)
+  uint32_t plane_input_size;  // K stride in weight plane0
+  uint32_t output_size;       // V (live vocab rows)
+  uint32_t padded_output;     // ceil(V / 64) * 64
+};
+static_assert(sizeof(Plain8ShadowPackParams) == 16, "Plain8ShadowPackParams is 16 bytes");
+
+struct Plain8ShadowTile {
+  float best_sh;     // max shadow_logit in this 64-col tile
+  float best_ub;     // max ub = shadow_logit + err_norm * x_norm in this tile
+  float second_ub;   // 2nd-largest ub in this tile (distinguishes 1-row vs multi-row tile rerank)
+  uint32_t packed;   // bits 0..7: best_sh local col, bits 8..15: best_ub local col
+};
+static_assert(sizeof(Plain8ShadowTile) == 16, "Plain8ShadowTile is 16 bytes");
+
+struct Plain8ShadowControl {
+  uint32_t rerank_grid[3];    // MTLDispatchThreadgroupsIndirectArguments for plain8_shadow_rerank_exact
+  uint32_t fallback_grid[3];  // MTLDispatchThreadgroupsIndirectArguments for exact PLAIN8 fallback
+  uint32_t cand_count;        // atomic counter into cand_list (capped at PLAIN8_SHADOW_MAX_CANDS)
+  uint32_t overflow_flag;     // non-zero if candidate buffer overflowed or row had NaN/zero norm
+};
+static_assert(sizeof(Plain8ShadowControl) == 32, "Plain8ShadowControl is 32 bytes");
+
+struct Plain8ShadowParams {
+  uint32_t input_size;        // K (multiple of 256, <= 4096)
+  uint32_t plane_input_size;  // K stride in weight plane0
+  uint32_t rows;              // M (1..32)
+  uint32_t output_size;       // V (live vocab rows)
+  uint32_t num_tiles;         // padded_output / 64
+  uint32_t shards;            // SPLASH_TARGET_SAMPLING_SHARDS (16)
+  uint32_t fallback_grid_x;   // fallback exact PLAIN8 dispatch grid.x
+  uint32_t fallback_grid_y;   // fallback exact PLAIN8 dispatch grid.y
+  uint32_t off_stats;         // byte offset into scratch: float x_norm[32] + float x_sum64[32 * 64]
+  uint32_t off_tiles;         // byte offset into scratch: Plain8ShadowTile[rows * num_tiles]
+  uint32_t off_ctrl;          // byte offset into scratch: Plain8ShadowControl
+  uint32_t off_cands;         // byte offset into scratch: uint2[PLAIN8_SHADOW_MAX_CANDS]
+};
+static_assert(sizeof(Plain8ShadowParams) == 48, "Plain8ShadowParams is 48 bytes");

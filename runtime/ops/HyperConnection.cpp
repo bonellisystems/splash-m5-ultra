@@ -154,7 +154,9 @@ PreparedInput HyperConnection::addNormPlain8(metal::CommandGraph &graph, metal::
                                            combines ? branch : norm.buffer,
                                            scratch.input,
                                            scratch.sums};
-  const bool quarters = !q8Only && injects && rows <= HYPER_CONNECTION_NORM_QUARTER_ROWS;
+  // Wave 20C-v2: For hidden == 2048, prefer the 2-barrier float4-vectorized 256-thread loaded kernel over the
+  // 1024-thread scalar mem_device-flushing quarters kernel (halves memory traffic, eliminates 4x x re-reads & L1 flush).
+  const bool quarters = !q8Only && injects && rows <= HYPER_CONNECTION_NORM_QUARTER_ROWS && shape.hidden != 2048u;
   const bool useQ8Only = q8Only && !quarters && shape.hidden == 2048u;
   const std::string kernel = std::string(combines ? "hyper_connection_combine_norm_" : "hyper_connection_norm_") +
                              (quarters ? "quarters_plain8_" : (useQ8Only ? "loaded_plain8_q8only_" : "loaded_plain8_")) +
@@ -197,7 +199,9 @@ PreparedInput HyperConnection::addMoeCombineNormPlain8(
                                            std::move(routingWeights),
                                            scratch.input,
                                            scratch.sums};
-  const bool quarters = !q8Only && injects && rows <= HYPER_CONNECTION_NORM_QUARTER_ROWS;
+  // Wave 20C-v2: Always use the 2-barrier float4-vectorized 256-thread loaded kernel (simd_shuffle MoE combine,
+  // zero b_tg scatter, zero mem_device flush, zero 4x x DRAM re-reads).
+  const bool quarters = false;
   const char *kernel =
       bf16Streams
           ? (quarters ? "hyper_connection_moe_combine_norm_quarters_plain8_bf16_2048"

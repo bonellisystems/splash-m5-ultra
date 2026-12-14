@@ -412,17 +412,9 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
   requireBytes(output.hidden, uint64_t{outputRows} * width * 2, "attention hidden");
   if (table) requireTableScratch(output.scratch, output.input, width, outputRows);
   const metal::MetalBuffer &gates = kernel.gated ? output.packed : output.hidden;
+  const metal::MetalBuffer &tableInput = table ? output.scratch.input : output.hidden;
+  const metal::MetalBuffer &tableSums = table ? output.scratch.sums : output.hidden;
   const std::string reducePipeline = std::string(plan.reducePipeline()) + tableSuffix(output.input);
-  const bool useReduceS4 = output.quantizePlain8S4 && !table && !last && !plan.sinks &&
-                           outputRows <= 32u && width == 4096u &&
-                           reducePipeline == "attention_sparse_reduce_kv2_g8_vt";
-  if (useReduceS4) {
-    requireBytes(output.scratch.input, uint64_t{outputRows} * width, "plain8 attention s4 codes");
-    requireBytes(output.scratch.sums, uint64_t{outputRows} * 4u * sizeof(float), "plain8 attention s4 scales");
-  }
-  const metal::MetalBuffer &tableInput = (table || useReduceS4) ? output.scratch.input : output.hidden;
-  const metal::MetalBuffer &tableSums = (table || useReduceS4) ? output.scratch.sums : output.hidden;
-  bool wroteReduceS4 = useReduceS4 && !plan.dispatches().empty();
   const AttentionWorkspace workspace = plan.workspace();
   requireBytes(partials, workspace.partialsBytes, "attention partials");
   requireBytes(statistics, workspace.statisticsBytes, "attention statistics");
@@ -499,7 +491,6 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
                    : std::string_view{})
             : std::string_view{};
     if (!fusedName.empty()) {
-      wroteReduceS4 = false;
       split.insert(split.end(), {gates, output.hidden});
       graph.add(std::string(fusedName), std::move(split), params, plan.splitGroups(dispatch));
       graph.addresses(laneTable(std::span(tables).first(dispatch.sequences)), false);
@@ -511,12 +502,7 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
             : std::string(splitName);
     graph.add(fallbackSplit, std::move(split), params, plan.splitGroups(dispatch));
     graph.addresses(laneTable(std::span(tables).first(dispatch.sequences)), false);
-    if (useReduceS4) {
-      graph.add("attention_sparse_reduce_kv2_g8_vt_s4", std::move(reduce), params,
-                {4u, kv::kAttentionTileRows, dispatch.tiles}, {256u, 1u, 1u});
-    } else {
-      graph.add(reducePipeline, std::move(reduce), params, plan.reduceGroups(dispatch), reduceThreads(plan.layout));
-    }
+    graph.add(reducePipeline, std::move(reduce), params, plan.reduceGroups(dispatch), reduceThreads(plan.layout));
     return slot;
   };
   for (const AttentionPlan::Dispatch &dispatch : plan.dispatches()) {
@@ -535,7 +521,6 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
       slot = encode(run, layer, slot);
     }
   }
-  if (wroteReduceS4) return PreparedInput{output.hidden, LinearInput::PrefillInt8};
   return table ? PreparedInput{output.hidden, output.input} : PreparedInput{};
 }
 

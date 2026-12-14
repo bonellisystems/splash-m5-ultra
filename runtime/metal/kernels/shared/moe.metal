@@ -212,313 +212,6 @@ MOE_ROUTE_SELECT_UNGATED_ENTRY(moe_route_select_f32_sigmoid_s2, SPLASH_MOE_EXPER
 #undef MOE_ROUTE_SELECT_ENTRY
 #undef MOE_ROUTE_SELECT_BODY
 
-// Fused BF16 decode router GEMV + shared-expert scalar gate + softmax + tie-broken top-K
-// (+ optional 0-bit exact plain8_quantize_rows_packed into out_packed):
-// Eliminates 40 router-logit DRAM round-trips + 40 moe_route_select_f32 + 40 plain8_quantize_rows_packed!
-// RowsPerTg = 1 (rows <= 16): Grid {rows, 1, 1}, Threads {512, 1, 1} (16 SGs, 4 experts/iter, 6.1 KiB TGEM).
-// RowsPerTg = 2 (17 <= rows <= 32): Grid {(rows + 1) / 2, 1, 1}, Threads {512, 1, 1} (halves weight reads,
-// 12.2 KiB TGEM, SG 0 & SG 1 select top-K for both rows in parallel!).
-template <uint RowsPerTg, bool EmitQ8>
-inline void moe_router_fused_bf16_impl(
-    device const bfloat *input, device const bfloat *router_weights,
-    device const float *shared_gate, device uint *selected,
-    device float *routing_weights, device uchar *out_packed,
-    constant MoeRouteParams &params, uint group, uint thread_index,
-    uint simd_lane, uint simd_group,
-    threadgroup bfloat *x_tg, threadgroup float *row_scores,
-    threadgroup float *ordered, threadgroup float *scalar_partials,
-    threadgroup float *sg_max, threadgroup uint *sg_fin) {
-#pragma clang fp reassociate(off)
-  constexpr uint Slots = SPLASH_MOE_EXPERT_SLOTS;
-  constexpr uint ExpertsPerLane = Slots / 32u;
-  const uint K = params.input_size;
-  const uint vec8 = K >> 3u;
-  const uint row0 = group * RowsPerTg;
-  if (row0 >= params.rows) return;
-  const bool has_r1 = (RowsPerTg == 2u) && (row0 + 1u < params.rows);
-
-  // Stage 1: Load input row(s) into x_tg, compute exact 256-thread shared_gate dot product,
-  // and (if EmitQ8) accumulate per-row amax/fin in the same pass!
-  const uint r_half = (RowsPerTg == 2u) ? (thread_index >> 8u) : 0u;
-  const uint ltid = thread_index & 255u;
-  const uint lsg = ltid >> 5u;
-  const bool active_half = (RowsPerTg == 1u) ? (thread_index < 256u) : (r_half == 0u || has_r1);
-  float4 qx0 = float4(0.0f), qx1 = float4(0.0f);
-  if (active_half) {
-    const uint row = row0 + r_half;
-    device const bfloat *row_in = input + ulong(row) * K;
-    threadgroup bfloat *xt = x_tg + r_half * 2048u;
-    float amax = 0.0f;
-    uint fin = 1u;
-    if (ltid < vec8) {
-      const uint4 xv = *reinterpret_cast<device const uint4 *>(row_in + ltid * 8u);
-      *reinterpret_cast<threadgroup uint4 *>(xt + ltid * 8u) = xv;
-      if constexpr (EmitQ8) {
-        qx0 = float4(as_type<bfloat4>(xv.xy));
-        qx1 = float4(as_type<bfloat4>(xv.zw));
-        if (!isfinite(qx0.x) || !isfinite(qx0.y) || !isfinite(qx0.z) || !isfinite(qx0.w) ||
-            !isfinite(qx1.x) || !isfinite(qx1.y) || !isfinite(qx1.z) || !isfinite(qx1.w)) {
-          fin = 0u;
-        }
-        amax = max(max(max(fabs(qx0.x), fabs(qx0.y)), max(fabs(qx0.z), fabs(qx0.w))),
-                   max(max(fabs(qx1.x), fabs(qx1.y)), max(fabs(qx1.z), fabs(qx1.w))));
-      }
-    }
-    if constexpr (EmitQ8) {
-      amax = simd_max(amax);
-      fin = simd_and(fin);
-      if (simd_lane == 0u) {
-        sg_max[r_half * 8u + lsg] = amax;
-        sg_fin[r_half * 8u + lsg] = fin;
-      }
-    }
-    float scalar = 0.0f;
-    for (uint d = ltid; d < K; d += 256u)
-      scalar += float(row_in[d]) * shared_gate[d];
-    scalar = simd_sum(scalar);
-    if (simd_lane == 0u) scalar_partials[r_half * 8u + lsg] = scalar;
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  // Stage 1b: Emit shared slice route and (if EmitQ8) exact plain8_quantize_rows_packed codes & scales.
-  if (active_half) {
-    const uint row = row0 + r_half;
-    if (ltid == 0u) {
-      float total = 0.0f;
-      for (uint partial = 0u; partial < 8u; ++partial)
-        total += scalar_partials[r_half * 8u + partial];
-      const ulong row_routes = ulong(row) * (params.top_k + 1u);
-      selected[row_routes + params.top_k] = params.experts;
-      routing_weights[row_routes + params.top_k] = splash_sigmoid(total);
-    }
-    if constexpr (EmitQ8) {
-      threadgroup const float *rm = sg_max + r_half * 8u;
-      threadgroup const uint *rf = sg_fin + r_half * 8u;
-      const float row_max = max(max(max(rm[0], rm[1]), max(rm[2], rm[3])),
-                                max(max(rm[4], rm[5]), max(rm[6], rm[7])));
-      const bool row_fin = (rf[0] & rf[1] & rf[2] & rf[3] & rf[4] & rf[5] & rf[6] & rf[7]) != 0u;
-      const float scale = row_fin ? (row_max / 127.0f) : NAN;
-      const float inv = (row_fin && row_max > 0.0f) ? (127.0f / row_max) : 0.0f;
-      device int8_t *out_codes = reinterpret_cast<device int8_t *>(out_packed);
-      device float *out_scales = reinterpret_cast<device float *>(out_packed + ulong(params.rows) * K);
-      if (ltid == 0u) out_scales[row] = scale;
-      if (ltid < vec8) {
-        const float4 q0 = clamp(rint(qx0 * inv), float4(-127.0f), float4(127.0f));
-        const float4 q1 = clamp(rint(qx1 * inv), float4(-127.0f), float4(127.0f));
-        device char4 *out4 = reinterpret_cast<device char4 *>(out_codes + ulong(row) * K + ltid * 8u);
-        out4[0] = char4(int(q0.x), int(q0.y), int(q0.z), int(q0.w));
-        out4[1] = char4(int(q1.x), int(q1.y), int(q1.z), int(q1.w));
-      }
-    }
-  }
-
-  // Stage 2: 16 SGs compute router BF16->FP32 dot products across all 256 experts (16 experts/SG).
-  const uint e0 = simd_group * 16u;
-  if constexpr (RowsPerTg == 1u) {
-    for (uint eb = 0u; eb < 16u; eb += 4u) {
-      const uint e = e0 + eb;
-      float4 a0_0 = float4(0.0f), a0_1 = float4(0.0f);
-      float4 a1_0 = float4(0.0f), a1_1 = float4(0.0f);
-      float4 a2_0 = float4(0.0f), a2_1 = float4(0.0f);
-      float4 a3_0 = float4(0.0f), a3_1 = float4(0.0f);
-      const bool v0 = (e + 0u) < params.experts;
-      const bool v1 = (e + 1u) < params.experts;
-      const bool v2 = (e + 2u) < params.experts;
-      const bool v3 = (e + 3u) < params.experts;
-      device const bfloat *w0 = router_weights + ulong(v0 ? (e + 0u) : 0u) * K;
-      device const bfloat *w1 = router_weights + ulong(v1 ? (e + 1u) : 0u) * K;
-      device const bfloat *w2 = router_weights + ulong(v2 ? (e + 2u) : 0u) * K;
-      device const bfloat *w3 = router_weights + ulong(v3 ? (e + 3u) : 0u) * K;
-      for (uint k_step = 0u; k_step < K; k_step += 256u) {
-        const uint k_off = k_step + simd_lane * 8u;
-        if (k_off < K) {
-          const uint4 xv = *reinterpret_cast<threadgroup const uint4 *>(x_tg + k_off);
-          const float4 x0 = float4(as_type<bfloat4>(xv.xy));
-          const float4 x1 = float4(as_type<bfloat4>(xv.zw));
-          if (v0) {
-            const uint4 wv = *reinterpret_cast<device const uint4 *>(w0 + k_off);
-            a0_0 = fma(x0, float4(as_type<bfloat4>(wv.xy)), a0_0);
-            a0_1 = fma(x1, float4(as_type<bfloat4>(wv.zw)), a0_1);
-          }
-          if (v1) {
-            const uint4 wv = *reinterpret_cast<device const uint4 *>(w1 + k_off);
-            a1_0 = fma(x0, float4(as_type<bfloat4>(wv.xy)), a1_0);
-            a1_1 = fma(x1, float4(as_type<bfloat4>(wv.zw)), a1_1);
-          }
-          if (v2) {
-            const uint4 wv = *reinterpret_cast<device const uint4 *>(w2 + k_off);
-            a2_0 = fma(x0, float4(as_type<bfloat4>(wv.xy)), a2_0);
-            a2_1 = fma(x1, float4(as_type<bfloat4>(wv.zw)), a2_1);
-          }
-          if (v3) {
-            const uint4 wv = *reinterpret_cast<device const uint4 *>(w3 + k_off);
-            a3_0 = fma(x0, float4(as_type<bfloat4>(wv.xy)), a3_0);
-            a3_1 = fma(x1, float4(as_type<bfloat4>(wv.zw)), a3_1);
-          }
-        }
-      }
-      const auto reduce_pair = [](float4 p0, float4 p1) -> float {
-        const float4 s = p0 + p1;
-        return simd_sum((s.x + s.y) + (s.z + s.w));
-      };
-      const float s0 = reduce_pair(a0_0, a0_1);
-      const float s1 = reduce_pair(a1_0, a1_1);
-      const float s2 = reduce_pair(a2_0, a2_1);
-      const float s3 = reduce_pair(a3_0, a3_1);
-      if (simd_lane == 0u) {
-        row_scores[e + 0u] = v0 ? s0 : -numeric_limits<float>::infinity();
-        row_scores[e + 1u] = v1 ? s1 : -numeric_limits<float>::infinity();
-        row_scores[e + 2u] = v2 ? s2 : -numeric_limits<float>::infinity();
-        row_scores[e + 3u] = v3 ? s3 : -numeric_limits<float>::infinity();
-      }
-    }
-  } else {
-    for (uint eb = 0u; eb < 16u; eb += 2u) {
-      const uint e = e0 + eb;
-      float4 r0_e0_0 = float4(0.0f), r0_e0_1 = float4(0.0f);
-      float4 r0_e1_0 = float4(0.0f), r0_e1_1 = float4(0.0f);
-      float4 r1_e0_0 = float4(0.0f), r1_e0_1 = float4(0.0f);
-      float4 r1_e1_0 = float4(0.0f), r1_e1_1 = float4(0.0f);
-      const bool v0 = (e + 0u) < params.experts;
-      const bool v1 = (e + 1u) < params.experts;
-      device const bfloat *w0 = router_weights + ulong(v0 ? (e + 0u) : 0u) * K;
-      device const bfloat *w1 = router_weights + ulong(v1 ? (e + 1u) : 0u) * K;
-      for (uint k_step = 0u; k_step < K; k_step += 256u) {
-        const uint k_off = k_step + simd_lane * 8u;
-        if (k_off < K) {
-          const uint4 x0v = *reinterpret_cast<threadgroup const uint4 *>(x_tg + k_off);
-          const float4 x0_0 = float4(as_type<bfloat4>(x0v.xy));
-          const float4 x0_1 = float4(as_type<bfloat4>(x0v.zw));
-          float4 x1_0 = float4(0.0f), x1_1 = float4(0.0f);
-          if (has_r1) {
-            const uint4 x1v = *reinterpret_cast<threadgroup const uint4 *>(x_tg + 2048u + k_off);
-            x1_0 = float4(as_type<bfloat4>(x1v.xy));
-            x1_1 = float4(as_type<bfloat4>(x1v.zw));
-          }
-          if (v0) {
-            const uint4 wv = *reinterpret_cast<device const uint4 *>(w0 + k_off);
-            const float4 w0f = float4(as_type<bfloat4>(wv.xy));
-            const float4 w1f = float4(as_type<bfloat4>(wv.zw));
-            r0_e0_0 = fma(x0_0, w0f, r0_e0_0);
-            r0_e0_1 = fma(x0_1, w1f, r0_e0_1);
-            if (has_r1) {
-              r1_e0_0 = fma(x1_0, w0f, r1_e0_0);
-              r1_e0_1 = fma(x1_1, w1f, r1_e0_1);
-            }
-          }
-          if (v1) {
-            const uint4 wv = *reinterpret_cast<device const uint4 *>(w1 + k_off);
-            const float4 w0f = float4(as_type<bfloat4>(wv.xy));
-            const float4 w1f = float4(as_type<bfloat4>(wv.zw));
-            r0_e1_0 = fma(x0_0, w0f, r0_e1_0);
-            r0_e1_1 = fma(x0_1, w1f, r0_e1_1);
-            if (has_r1) {
-              r1_e1_0 = fma(x1_0, w0f, r1_e1_0);
-              r1_e1_1 = fma(x1_1, w1f, r1_e1_1);
-            }
-          }
-        }
-      }
-      const auto reduce_pair = [](float4 p0, float4 p1) -> float {
-        const float4 s = p0 + p1;
-        return simd_sum((s.x + s.y) + (s.z + s.w));
-      };
-      const float s0_0 = reduce_pair(r0_e0_0, r0_e0_1);
-      const float s0_1 = reduce_pair(r0_e1_0, r0_e1_1);
-      const float s1_0 = has_r1 ? reduce_pair(r1_e0_0, r1_e0_1) : 0.0f;
-      const float s1_1 = has_r1 ? reduce_pair(r1_e1_0, r1_e1_1) : 0.0f;
-      if (simd_lane == 0u) {
-        row_scores[e + 0u] = v0 ? s0_0 : -numeric_limits<float>::infinity();
-        row_scores[e + 1u] = v1 ? s0_1 : -numeric_limits<float>::infinity();
-        if (has_r1) {
-          row_scores[Slots + e + 0u] = v0 ? s1_0 : -numeric_limits<float>::infinity();
-          row_scores[Slots + e + 1u] = v1 ? s1_1 : -numeric_limits<float>::infinity();
-        }
-      }
-    }
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-
-  // Stage 3: Exact tie-broken top-K + softmax (SG 0 handles row0, SG 1 handles row1 in parallel!).
-  if (simd_group >= RowsPerTg) return;
-  const uint row = row0 + simd_group;
-  if (row >= params.rows) return;
-  threadgroup const float *scores_r = row_scores + simd_group * Slots;
-  threadgroup float *ordered_r = ordered + simd_group * Slots;
-  const ulong row_routes = ulong(row) * (params.top_k + 1u);
-
-  float lane_scores[ExpertsPerLane];
-  for (uint slot = 0u; slot < ExpertsPerLane; ++slot)
-    lane_scores[slot] = scores_r[simd_lane + 32u * slot];
-  for (uint rank = 0u; rank < params.top_k; ++rank) {
-    float best = -numeric_limits<float>::infinity();
-    uint best_slot = 0u;
-    for (uint slot = 0u; slot < ExpertsPerLane; ++slot) {
-      if (lane_scores[slot] > best) {
-        best = lane_scores[slot];
-        best_slot = slot;
-      }
-    }
-    const float row_best = simd_max(best);
-    const uint candidate = best == row_best ? simd_lane + 32u * best_slot : 0xFFFFFFFFu;
-    const uint winner = simd_min(candidate);
-    if (candidate == winner) lane_scores[best_slot] = -numeric_limits<float>::infinity();
-    if (simd_lane == 0u) {
-      ordered_r[rank] = row_best;
-      selected[row_routes + rank] = winner;
-    }
-  }
-  simdgroup_barrier(mem_flags::mem_threadgroup);
-  for (uint rank = simd_lane; rank < params.top_k; rank += 32u) {
-    float denominator = 0.0f;
-    for (uint other = 0u; other < params.top_k; ++other)
-      denominator += fast::exp2((ordered_r[other] - ordered_r[0]) * 1.44269504089f);
-    routing_weights[row_routes + rank] =
-        fast::exp2((ordered_r[rank] - ordered_r[0]) * 1.44269504089f) / denominator;
-  }
-}
-
-#define MOE_ROUTER_FUSED_BF16_ENTRY(Name, RowsPerTg)                                                          \
-  kernel void Name(device const bfloat *input [[buffer(0)]], device const bfloat *router_weights [[buffer(1)]],\
-                   device const float *shared_gate [[buffer(2)]], device uint *selected [[buffer(3)]],        \
-                   device float *routing_weights [[buffer(4)]], constant MoeRouteParams &params [[buffer(5)]],\
-                   uint group [[threadgroup_position_in_grid]],                                               \
-                   uint thread_index [[thread_index_in_threadgroup]],                                         \
-                   uint simd_lane [[thread_index_in_simdgroup]],                                              \
-                   uint simd_group [[simdgroup_index_in_threadgroup]]) {                                      \
-    threadgroup bfloat x_tg[RowsPerTg * 2048];                                                                \
-    threadgroup float row_scores[RowsPerTg * SPLASH_MOE_EXPERT_SLOTS];                                        \
-    threadgroup float ordered[RowsPerTg * SPLASH_MOE_EXPERT_SLOTS];                                           \
-    threadgroup float scalar_partials[RowsPerTg * 8];                                                         \
-    moe_router_fused_bf16_impl<RowsPerTg, false>(input, router_weights, shared_gate, selected,                \
-                                                 routing_weights, nullptr, params, group, thread_index,       \
-                                                 simd_lane, simd_group, x_tg, row_scores, ordered,            \
-                                                 scalar_partials, nullptr, nullptr);                          \
-  }                                                                                                           \
-  kernel void Name##_q8(device const bfloat *input [[buffer(0)]],                                             \
-                        device const bfloat *router_weights [[buffer(1)]],                                    \
-                        device const float *shared_gate [[buffer(2)]], device uint *selected [[buffer(3)]],   \
-                        device float *routing_weights [[buffer(4)]], device uchar *out_packed [[buffer(5)]],  \
-                        constant MoeRouteParams &params [[buffer(6)]],                                        \
-                        uint group [[threadgroup_position_in_grid]],                                          \
-                        uint thread_index [[thread_index_in_threadgroup]],                                    \
-                        uint simd_lane [[thread_index_in_simdgroup]],                                         \
-                        uint simd_group [[simdgroup_index_in_threadgroup]]) {                                 \
-    threadgroup bfloat x_tg[RowsPerTg * 2048];                                                                \
-    threadgroup float row_scores[RowsPerTg * SPLASH_MOE_EXPERT_SLOTS];                                        \
-    threadgroup float ordered[RowsPerTg * SPLASH_MOE_EXPERT_SLOTS];                                           \
-    threadgroup float scalar_partials[RowsPerTg * 8];                                                         \
-    threadgroup float sg_max[RowsPerTg * 8];                                                                  \
-    threadgroup uint sg_fin[RowsPerTg * 8];                                                                   \
-    moe_router_fused_bf16_impl<RowsPerTg, true>(input, router_weights, shared_gate, selected,                 \
-                                                routing_weights, out_packed, params, group, thread_index,     \
-                                                simd_lane, simd_group, x_tg, row_scores, ordered,             \
-                                                scalar_partials, sg_max, sg_fin);                             \
-  }
-MOE_ROUTER_FUSED_BF16_ENTRY(moe_router_fused_bf16_f32, 1)
-MOE_ROUTER_FUSED_BF16_ENTRY(moe_router_fused_bf16_f32_r2, 2)
-#undef MOE_ROUTER_FUSED_BF16_ENTRY
-
 // The biased selection on SPLASH_MOE_EXPERT_SLOTS slots.
 kernel void moe_route_select_f32_sigmoid_biased_s0(device const float *scores [[buffer(0)]],
                                                    device const float *bias [[buffer(1)]],
@@ -725,6 +418,215 @@ MOE_GROUP_ROUTES_VERIFIED_ENTRY(moe_group_routes_verified_s0, SPLASH_MOE_EXPERT_
 #undef MOE_GROUP_ROUTES_VERIFIED_ENTRY
 #undef MOE_GROUP_ROUTES_ENTRY
 #undef MOE_GROUP_ROUTES_BODY
+
+// Wave 20C-v2: Fused decode moe_route_select_f32 + moe_group_routes_verified (rows <= 32, Shared == 1, Softmax,
+// gated shared expert). Runs as one lean 4-SG (128-thread) TG per layer, leaving gguf_float_bf16_f32 untouched,
+// eliminating 40 dispatches/cycle and the DRAM write->read roundtrip of `selected` in grouping (bit-exact!).
+template <uint Slots, uint Shared>
+inline void moe_route_select_group_verified_impl(
+    device const float *scores, device const bfloat *input, device const float *shared_gate,
+    device uint *selected, device float *routing_weights, device MoeTileDescriptor *tiles,
+    device MoeTileCount *tile_count, device uint *grouped_routes, device uint *route_rows,
+    device const uint *slots, device uint *expert_slots, device const SplashLaneRows *lane_rows,
+    constant MoeRouteGroupParams &rp, uint tid, uint lane, uint sg,
+    threadgroup atomic_uint *counts, threadgroup atomic_uint *cursors, threadgroup uint *first_rows,
+    threadgroup ushort *sel_tg, threadgroup float *sg_ordered, threadgroup uint4 *simd_totals,
+    threadgroup atomic_uint *row_valid_mask) {
+  constant MoeGroupParams &p = rp.group;
+  constexpr uint kPerThread = Slots / 128u;
+  constexpr uint kExpertsPerLane = Slots / 32u;
+  constexpr uint kGateSGs = Slots / 32u;
+  const uint rows = p.rows;
+  const uint top_k = p.top_k;
+  const uint experts = p.experts;
+  const uint routes_per_row = top_k + Shared;
+
+  // 1. Initialize per-expert state and build 32-bit row-valid bitmask (rows <= 32).
+  for (uint j = 0u; j < kPerThread; ++j) {
+    const uint e = tid * kPerThread + j;
+    uint slot = 0u;
+    if (p.streamed && e < experts) {
+      slot = slots[e];
+      expert_slots[e] = slot;
+    }
+    first_rows[e] = slot & MOE_SLOT_ABSENT;
+    atomic_store_explicit(&counts[e], 0u, memory_order_relaxed);
+    atomic_store_explicit(&cursors[e], 0u, memory_order_relaxed);
+  }
+  if (tid == 0u) atomic_store_explicit(row_valid_mask, 0u, memory_order_relaxed);
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  for (uint l = tid; l < p.lanes; l += 128u) {
+    const uint first = lane_rows[l].first;
+    const uint count = lane_rows[l].rows;
+    if (count > 0u && first < 32u) {
+      const uint end = min(first + count, 32u);
+      const uint n = end - first;
+      const uint bits = (n >= 32u ? 0xFFFFFFFFu : ((1u << n) - 1u)) << first;
+      atomic_fetch_or_explicit(row_valid_mask, bits, memory_order_relaxed);
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint valid_mask = atomic_load_explicit(row_valid_mask, memory_order_relaxed);
+
+  // 2. 4 SGs process 4 rows in parallel: exact shared_gate + exact tie-broken top-k + Softmax + histogram.
+  threadgroup float *ordered = sg_ordered + sg * 16u;
+  for (uint row = sg; row < rows; row += 4u) {
+    const ulong row_routes = ulong(row) * routes_per_row;
+    const bool row_valid = ((valid_mask >> row) & 1u) != 0u;
+
+    // 0-ULP identical shared-gate dot product order to moe_route_select_f32 (kGateSGs partial sums of 32 lanes).
+    device const bfloat *row_input = input + ulong(row) * rp.input_size;
+    float gate_total = 0.0f;
+    for (uint gsg = 0u; gsg < kGateSGs; ++gsg) {
+      float s = 0.0f;
+      for (uint d = gsg * 32u + lane; d < rp.input_size; d += Slots) {
+        s += float(row_input[d]) * shared_gate[d];
+      }
+      gate_total += simd_sum(s);
+    }
+    if (lane < Shared) {
+      const uint route = top_k + lane;
+      selected[row_routes + route] = experts + lane;
+      routing_weights[row_routes + route] = splash_sigmoid(gate_total);
+    }
+
+    // Load row scores directly into registers (exact same lane assignment as moe_route_select_f32).
+    const ulong score_base = ulong(row) * Slots;
+    float lane_scores[kExpertsPerLane];
+    for (uint slot = 0u; slot < kExpertsPerLane; ++slot) {
+      const uint e = lane + 32u * slot;
+      lane_scores[slot] = (e < experts) ? scores[score_base + e] : -numeric_limits<float>::infinity();
+    }
+    for (uint rank = 0u; rank < top_k; ++rank) {
+      float best = -numeric_limits<float>::infinity();
+      uint best_slot = 0u;
+      for (uint slot = 0u; slot < kExpertsPerLane; ++slot) {
+        if (lane_scores[slot] > best) {
+          best = lane_scores[slot];
+          best_slot = slot;
+        }
+      }
+      const float row_best = simd_max(best);
+      const uint candidate = (best == row_best) ? (lane + 32u * best_slot) : 0xFFFFFFFFu;
+      const uint winner = simd_min(candidate);
+      if (candidate == winner) lane_scores[best_slot] = -numeric_limits<float>::infinity();
+      if (lane == 0u) {
+        ordered[rank] = row_best;
+        selected[row_routes + rank] = winner;
+        sel_tg[row * 16u + rank] = ushort(winner);
+        if (row_valid) atomic_fetch_add_explicit(&counts[winner], 1u, memory_order_relaxed);
+      }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (lane < top_k) {
+      float denominator = 0.0f;
+      for (uint other = 0u; other < top_k; ++other) {
+        denominator += fast::exp2((ordered[other] - ordered[0]) * 1.44269504089f);
+      }
+      routing_weights[row_routes + lane] = fast::exp2((ordered[lane] - ordered[0]) * 1.44269504089f) / denominator;
+      if (!row_valid) route_rows[row_routes + lane] = ~0u;
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // 3. Exact 4-SG prefix sum over all Slots experts (kPerThread consecutive experts per thread).
+  uint cnt[kPerThread];
+  uint etiles[kPerThread];
+  bool absent[kPerThread];
+  uint4 own = uint4(0u);
+  for (uint j = 0u; j < kPerThread; ++j) {
+    const uint e = tid * kPerThread + j;
+    cnt[j] = atomic_load_explicit(&counts[e], memory_order_relaxed);
+    etiles[j] = (cnt[j] + p.tile_rows - 1u) / p.tile_rows;
+    absent[j] = first_rows[e] != 0u;
+    own += absent[j] ? uint4(0u, etiles[j], 0u, cnt[j]) : uint4(etiles[j], 0u, cnt[j], 0u);
+  }
+  uint4 prefix = simd_prefix_exclusive_sum(own);
+  if (lane == 31u) simd_totals[sg] = prefix + own;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  uint4 total = uint4(0u);
+  for (uint g = 0u; g < 4u; ++g) {
+    if (g < sg) prefix += simd_totals[g];
+    total += simd_totals[g];
+  }
+  const uint shared_tiles = (rows + p.tile_rows - 1u) / p.tile_rows;
+  const uint resident = total.x + Shared * shared_tiles;
+  const uint shared_first_row = total.z;
+  for (uint j = 0u; j < kPerThread; ++j) {
+    const uint e = tid * kPerThread + j;
+    const uint tile_offset = absent[j] ? (resident + prefix.y) : prefix.x;
+    const uint first_row = absent[j] ? (shared_first_row + Shared * rows + prefix.w) : prefix.z;
+    first_rows[e] = first_row;
+    for (uint tile = 0u; tile < etiles[j]; ++tile) {
+      tiles[tile_offset + tile] =
+          MoeTileDescriptor{e, min(p.tile_rows, cnt[j] - tile * p.tile_rows), first_row + tile * p.tile_rows};
+    }
+    prefix += absent[j] ? uint4(0u, etiles[j], 0u, cnt[j]) : uint4(etiles[j], 0u, cnt[j], 0u);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // 4. Scatter routed entries directly from TGEM sel_tg (ZERO DRAM readback of `selected`!).
+  const uint routed_total = rows * top_k;
+  for (uint i = tid; i < routed_total; i += 128u) {
+    const uint row = i / top_k;
+    if (((valid_mask >> row) & 1u) == 0u) continue;
+    const uint rank = i % top_k;
+    const uint route = row * routes_per_row + rank;
+    const uint expert = uint(sel_tg[row * 16u + rank]);
+    const uint dst = first_rows[expert] + atomic_fetch_add_explicit(&cursors[expert], 1u, memory_order_relaxed);
+    grouped_routes[dst] = route;
+    route_rows[route] = dst;
+  }
+  for (uint tile = tid; tile < shared_tiles; tile += 128u) {
+    for (uint slice = 0u; slice < Shared; ++slice) {
+      tiles[total.x + slice * shared_tiles + tile] =
+          MoeTileDescriptor{experts + slice, min(p.tile_rows, rows - tile * p.tile_rows),
+                            shared_first_row + slice * rows + tile * p.tile_rows};
+    }
+  }
+  for (uint row = tid; row < rows; row += 128u) {
+    for (uint slice = 0u; slice < Shared; ++slice) {
+      const uint route = row * routes_per_row + top_k + slice;
+      const uint grouped = shared_first_row + slice * rows + row;
+      grouped_routes[grouped] = route;
+      route_rows[route] = grouped;
+    }
+  }
+  if (tid == 0u) {
+    const uint live = resident + total.y;
+    *tile_count = MoeTileCount{live, resident,
+                               {p.gate_up_columns, live, 1u}, {p.down_columns, live, 1u},
+                               {p.gate_up_columns, resident, 1u}, {p.down_columns, resident, 1u},
+                               {p.gate_up_columns, total.y, 1u}, {p.down_columns, total.y, 1u}};
+  }
+}
+
+#define MOE_ROUTE_SELECT_GROUP_VERIFIED_ENTRY(Name, Slots, Shared)                                                     \
+  kernel void Name(                                                                                                    \
+      device const float *scores [[buffer(0)]], device const bfloat *input [[buffer(1)]],                              \
+      device const float *shared_gate [[buffer(2)]], device uint *selected [[buffer(3)]],                              \
+      device float *routing_weights [[buffer(4)]], device MoeTileDescriptor *tiles [[buffer(5)]],                      \
+      device MoeTileCount *tile_count [[buffer(6)]], device uint *grouped_routes [[buffer(7)]],                        \
+      device uint *route_rows [[buffer(8)]], device const uint *slots [[buffer(9)]],                                   \
+      device uint *expert_slots [[buffer(10)]], device const SplashLaneRows *lane_rows [[buffer(11)]],                 \
+      constant MoeRouteGroupParams &rp [[buffer(12)]], uint tid [[thread_index_in_threadgroup]],                       \
+      uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {                           \
+    threadgroup atomic_uint counts[Slots];                                                                             \
+    threadgroup atomic_uint cursors[Slots];                                                                            \
+    threadgroup uint first_rows[Slots];                                                                                \
+    threadgroup ushort sel_tg[32u * 16u];                                                                              \
+    threadgroup float sg_ordered[4u * 16u];                                                                            \
+    threadgroup uint4 simd_totals[4u];                                                                                 \
+    threadgroup atomic_uint row_valid_mask;                                                                            \
+    moe_route_select_group_verified_impl<Slots, Shared>(                                                               \
+        scores, input, shared_gate, selected, routing_weights, tiles, tile_count, grouped_routes, route_rows, slots,   \
+        expert_slots, lane_rows, rp, tid, lane, sg, counts, cursors, first_rows, sel_tg, sg_ordered, simd_totals,      \
+        &row_valid_mask);                                                                                              \
+  }
+MOE_ROUTE_SELECT_GROUP_VERIFIED_ENTRY(moe_route_select_group_verified_f32, SPLASH_MOE_EXPERT_SLOTS, 1)
+MOE_ROUTE_SELECT_GROUP_VERIFIED_ENTRY(moe_route_select_group_verified_f32_e512, SPLASH_MOE_WIDE_EXPERT_SLOTS, 1)
+#undef MOE_ROUTE_SELECT_GROUP_VERIFIED_ENTRY
 
 // Multi-threadgroup (16-TG) parallel counting sort for unverified prefill batches
 // (rows >= 256). Uses a (16 * Slots + 1)-uint scratch slice in grouped_input, which

@@ -107,6 +107,16 @@ struct MoeGroupParams {
 static_assert(sizeof(MoeGroupParams) == 32,
               "MoE grouping parameters are 32 bytes on both sides");
 
+// Wave 20C-v2: Fused decode route-select + verified-group parameters (rows <= 32, 4-SG 128 threads).
+struct MoeRouteGroupParams {
+  struct MoeGroupParams group;
+  uint32_t input_size;
+  uint32_t _pad;
+};
+
+static_assert(sizeof(MoeRouteGroupParams) == 40,
+              "MoE fused route-group parameters are 40 bytes on both sides");
+
 // The most rows of a narrow step (a verify block, ops::MoePlan::narrow),
 // whose gate/up pass reads its rows in place (MoeGgufGateUpParams): the rows
 // its matmul is compiled for, of which a GPU's narrow steps take

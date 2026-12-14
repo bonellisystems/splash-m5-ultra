@@ -63,6 +63,11 @@ void addGgufPrefillInt8Quantize(metal::CommandGraph &graph, const metal::MetalBu
                                 const metal::MetalBuffer &codes, const metal::MetalBuffer &scales, uint32_t inputSize,
                                 uint32_t rows, uint32_t scaleStride);
 
+// Wave 20G: Builds a pre-packed Q4-G64 Cauchy-Schwarz shadow copy for a PLAIN8 vocabulary head
+// on the GPU (< 1 ms at model load). Returns null if the projection is ineligible.
+[[nodiscard]] std::shared_ptr<const Plain8ShadowHead>
+buildPlain8ShadowHead(metal::MetalBackend &backend, const Projection &head);
+
 struct LinearMatrix final {
   uint32_t outputSize = 0;
   uint32_t inputSize = 0;
@@ -459,12 +464,10 @@ public:
                      const LinearPlan &plan, uint32_t hidden, uint32_t streams,
                      const metal::MetalBuffer &outCodes = {}, const metal::MetalBuffer &outScales = {},
                      const metal::MetalBuffer &normScales = {}) const;
-  // Fused hyper.down split + hyper.up + hyper_connection_mix directly from partials (rows <= 128),
-  // eliminating plain8_split_reduce_l_q8 dispatches and h.low/codes DRAM round-trips (0-bit parity).
-  bool tryAddPlain8HyperDownUpMix(metal::CommandGraph &graph, const LinearBuffers &downBuffers,
-                                  const Projection &down, const Projection &up, metal::MetalBuffer output,
-                                  metal::MetalBuffer normalized, uint32_t rows, uint32_t hidden,
-                                  uint32_t streams, const metal::MetalBuffer &normScales = {}) const;
+  bool tryAddPlain8HyperDownUpMixSgM8(metal::CommandGraph &graph, const LinearBuffers &downBuffers,
+                                      const Projection &down, const Projection &up, metal::MetalBuffer output,
+                                      metal::MetalBuffer normalized, uint32_t rows, uint32_t hidden,
+                                      uint32_t streams) const;
   // Returns what the scratch table describes after the dispatch.
   PreparedInput add(metal::CommandGraph &graph, LinearBuffers buffers,
                     const Projection &projection, const LinearPlan &plan,

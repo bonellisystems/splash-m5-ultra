@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <initializer_list>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -164,6 +165,18 @@ struct BlockWeights final {
   std::vector<QuantizedSegment> segments;
 };
 
+// Wave 20G: Pre-packed Q4-G64 Cauchy-Schwarz shadow copy of a PLAIN8 vocabulary head.
+// Guarantees 0-bit-exact argmax parity against full PLAIN8 via exact(v_shadow_top1) lower bound,
+// per-tile (best_ub, second_ub) pruning, exact PLAIN8 candidate rerank, and indirect full fallback.
+struct Plain8ShadowHead final {
+  metal::MetalBuffer q4Codes;   // [paddedOutput/16][K/64][16][32] split-32 4-bit nibbles
+  metal::MetalBuffer q4Sb;      // [paddedOutput/16][K/64][16] half2 (0.5*s, b_opt + 7.5*s) in int8 weight units
+  metal::MetalBuffer errNorm;   // [paddedOutput] float: exact upper bound ||W_plain8[v] - W_shadow[v]||_2 (+ FP32 eps)
+  uint32_t outputSize = 0;      // V (live vocab rows)
+  uint32_t inputSize = 0;       // K
+  uint32_t paddedOutput = 0;    // ceil(V / 64) * 64
+};
+
 // A projection of outputSize x inputSize. Its segments tile its leading
 // output columns in order: each takes every input and starts where the
 // previous one ends; the columns past the last are padding. A default value
@@ -253,6 +266,8 @@ public:
   // the bf16 plan.
   FloatOutput destination = FloatOutput::BFloat16;
   InputRotation rotation;
+  // Optional Wave 20G Q4-G64 Cauchy-Schwarz shadow copy attached to a PLAIN8 vocabulary head.
+  std::shared_ptr<const Plain8ShadowHead> plain8Shadow;
 
 private:
   BlockWeights weights_;
