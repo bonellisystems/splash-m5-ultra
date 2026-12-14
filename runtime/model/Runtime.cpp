@@ -4318,10 +4318,12 @@ Runtime::decodeAsync(const BatchPlan &plan,
     // rows below propose.
     const ops::SamplingPolicy policy = Impl::samplingPolicy(entry);
     const std::optional<ops::ThinkingCutoff> &cutoff = policy.thinkingCutoff;
-    // At >= 192 lanes DFlashDraft already uses compactR4 (3 proposals + anchor = 4 rows/lane);
-    // keep per-lane depth within 4 rows so a lone lookup chain cannot force laneCap 4 -> 8
+    // At >= 192 lanes DFlashDraft uses compactR4 (3 proposals + anchor = 4 rows/lane;
+    // at >= 448 lanes, 1 proposal + anchor = 2 rows/lane so totalRows <= 1280 at 640 lanes);
+    // keep per-lane depth within the tier cap so a lone lookup chain cannot force laneCap up
     // across all lanes and disable verify_gdn_r4 + single-split fused attention.
-    const uint32_t maxLaneRows = (width >= 192u && !impl_->forcedStep) ? 4u : kDecodeRows;
+    const uint32_t maxLaneRows =
+        !impl_->forcedStep ? (width >= 448u ? 2u : width >= 192u ? 4u : kDecodeRows) : kDecodeRows;
     const uint32_t left = impl_->verifyBudget ? remaining : maxLaneRows;
     depths[lane] = std::min({left, maxLaneRows, cutoff && cutoff->row ? cutoff->row + 1 : maxLaneRows}) - 1;
     proposals[lane] = impl_->proposeChain(entry, lane, policy, depths[lane], needCurves);
@@ -4392,13 +4394,14 @@ Runtime::decodeAsync(const BatchPlan &plan,
     const char *env = std::getenv("SPLASH_ZERO_DRAFT_LOOKUP");
     return !env || env[0] != '0';
   }();
+  const uint32_t lookupLaneRows = width == 1u ? step.rows : step.laneCap;
   bool lookupFastStep = zeroDraftLookupEnabled && !plainStep && !constrained && !impl_->forcedStep &&
-                        step.laneCap >= 2u && step.rows == width * step.laneCap;
+                        lookupLaneRows >= 2u && (width == 1u || step.rows == width * step.laneCap);
   for (uint32_t lane = 0; lane < width && lookupFastStep; ++lane) {
     const Impl::Request &entry = *requests[lane];
     const Impl::LaneProposals &prop = proposals[lane];
     const bool strongLookup = !entry.lookupChain.empty() && entry.lookupLength >= 14u;
-    if (Impl::samplingEnabled(entry) || (!prop.forced && !strongLookup) || prop.chain < step.laneCap - 1u)
+    if (Impl::samplingEnabled(entry) || (!prop.forced && !strongLookup) || prop.chain < lookupLaneRows - 1u)
       lookupFastStep = false;
   }
   CommandGraph draft = impl_->newGraph(Impl::GraphSite::DecodeDraft);
@@ -4408,7 +4411,7 @@ Runtime::decodeAsync(const BatchPlan &plan,
       throw std::logic_error("a plain decode step takes no constrained lane");
     impl_->layOutAnchors(entries, step.laneCap);
   } else if (lookupFastStep) {
-    impl_->layOutLookupChains(entries, step.laneCap);
+    impl_->layOutLookupChains(entries, lookupLaneRows);
   } else {
     // The draft's RoPE rows alone: the target's follow the layout the cycle's
     // selector writes (encodeBatchVerifyInput).
@@ -4926,7 +4929,8 @@ WarmupStepResult Runtime::warmupDecodeBatch(uint32_t width) {
       ~Forcing() { step = before; }
     } forcing{impl_->forcedStep,
               std::exchange(impl_->forcedStep,
-                            Impl::ForcedStep{std::min(width * (width >= 192u ? 4u : kDraftRows), impl_->mostStepRows),
+                            Impl::ForcedStep{std::min(width * (width >= 448u ? 2u : width >= 192u ? 4u : kDraftRows),
+                                                      impl_->mostStepRows),
                                              std::nullopt})};
     const auto phaseStart = AwakeClock::now();
     auto decoded = decode(plan, items);

@@ -250,12 +250,16 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenGdnWeights &mixer,
       mixer.outputProjection, step.rows, output.residual ? ops::LinearEpilogue::Residual : ops::LinearEpilogue::None);
   ops::PreparedInput hidden;
   if (const QwenTargetDecodeBuffers *d = step.decode) {
+    const bool quantizeGdnS4 =
+        ops::Linear::isPlain8Projection(mixer.outputProjection) && step.rows <= 32u &&
+        outputPlan.input() == ops::LinearInput::Plain;
     hidden = ops::GDN::addDecode(
         step.graph,
         {b.gdnPacked, mixer.convolutionWeights, d->currentGdnStates, d->nextGdnStates, d->gdnTape,
          std::span(d->gdnTapeLanes).first(d->step.lanes), b.laneRows, step.rows, d->step.laneCap, mixer.decay,
          mixer.timeBias, mixer.mixerNorm, b.gdnHidden, d->tree, b.linearScratch},
-        geometry_.gdnShape(), layer, geometry_.stateLayout.strides(), mixer.outputHeadOrder, outputPlan.input());
+        geometry_.gdnShape(), layer, geometry_.stateLayout.strides(), mixer.outputHeadOrder, outputPlan.input(),
+        quantizeGdnS4);
   } else {
     bool canBatch = step.sequences.size() > 1;
     uint32_t maxSeqRows = 0;

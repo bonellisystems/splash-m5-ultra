@@ -121,7 +121,8 @@ StepCosts::StepCosts(std::span<const std::vector<uint32_t>, kLanes> classesOf, u
     if (most <= lanes)
       throw std::invalid_argument("a step's most rows hold nothing past its lanes' anchors");
     // A class starts where the kernels change and where the cap does.
-    const uint32_t compact = lanes >= 192u && lanes * 4u < narrow ? lanes * 4u : 0u;
+    const uint32_t compactCap = lanes >= 448u ? 2u : lanes >= 192u ? 4u : 0u;
+    const uint32_t compact = compactCap && lanes * compactCap < narrow ? lanes * compactCap : 0u;
     std::vector<uint32_t> starts(classes.begin(), classes.end());
     if (compact)
       starts.push_back(compact + 1);
@@ -136,7 +137,7 @@ StepCosts::StepCosts(std::span<const std::vector<uint32_t>, kLanes> classesOf, u
       // beats it wherever a lane's best row has a chance of a few percent.
       if (first > lastRow || lastRow == lanes)
         continue;
-      const uint32_t cap = lastRow <= narrow ? (compact && lastRow <= compact ? 4u : kNarrowCap) : kWideCap;
+      const uint32_t cap = lastRow <= narrow ? (compact && lastRow <= compact ? compactCap : kNarrowCap) : kWideCap;
       if (rising && first < lastRow) {
         points.push_back({.first = first, .last = first, .cap = cap});
         points.push_back({.first = first + 1, .last = lastRow, .cap = cap, .rises = true});
@@ -279,7 +280,9 @@ ops::StepRows StepCosts::block(std::span<const uint32_t> holds) {
     maxHeld = std::max(maxHeld, clamped);
     step.rows += clamped;
   }
-  if (step.lanes >= 192u && maxHeld <= 4u)
+  if (step.lanes >= 448u && maxHeld <= 2u)
+    step.laneCap = 2u;
+  else if (step.lanes >= 192u && maxHeld <= 4u)
     step.laneCap = 4u;
   ops::requireStepRows(step);
   return step;
@@ -288,7 +291,9 @@ ops::StepRows StepCosts::block(std::span<const uint32_t> holds) {
 ops::StepRows StepCosts::forced(uint32_t lanes, uint32_t rows, std::optional<uint32_t> laneCap) {
   const uint32_t clamped = std::clamp(rows, lanes, lanes * laneCap.value_or(kWideCap));
   const uint32_t cap = laneCap.value_or(
-      (lanes >= 192u && clamped <= uint64_t{4u} * lanes) ? 4u : ops::verifyLaneCap(clamped, lanes));
+      (lanes >= 448u && clamped <= uint64_t{2u} * lanes) ? 2u
+      : (lanes >= 192u && clamped <= uint64_t{4u} * lanes) ? 4u
+                                                           : ops::verifyLaneCap(clamped, lanes));
   return {lanes, clamped, cap};
 }
 
@@ -376,7 +381,10 @@ StepCosts::Choice StepCosts::choose(std::span<const std::span<const float>> chan
   // than a draft's block.
   const auto capOf = [&](uint32_t rows) {
     const uint32_t w = pool.widest[rows - lanes];
-    return w > kNarrowCap ? kWideCap : (lanes >= 192u && w <= 4u) ? 4u : kNarrowCap;
+    return w > kNarrowCap ? kWideCap
+           : (lanes >= 448u && w <= 2u) ? 2u
+           : (lanes >= 192u && w <= 4u) ? 4u
+                                        : kNarrowCap;
   };
   // Every step the chances fill, at its price and its passes over history.
   Choice best{.step = {lanes, lanes, capOf(lanes)},
