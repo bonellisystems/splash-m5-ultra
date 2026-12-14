@@ -24,6 +24,7 @@
 //   streams); the GPU PLE hash against the CPU's;
 // - each buffer the hyper-connection and PLE kernels reach, at its extent and
 //   one element short, and their refusal of norms not F32.
+#include "AttentionFixture.hpp"
 #include "ChainRows.hpp"
 #include "GgufFormatReference.hpp"
 #include "../../../runtime/metal/CommandGraph.hpp"
@@ -880,6 +881,7 @@ struct QsaCase final {
   uint32_t lanes;
   uint32_t chunk;
   bool yarn = false;
+  uint32_t scoreRows = 8;
 };
 
 void qsaTest(MetalBackend &backend, QsaCase c) {
@@ -966,7 +968,7 @@ void qsaTest(MetalBackend &backend, QsaCase c) {
                        draftRope, draftRope, {laneRows, 0, ropeScale}, laneRows);
   ops::BlockIndexer::addProject(graph, upload(backend, query), upload(backend, stepKeys), {upload(backend, qnP), true},
                                 cosT, sinT, queries, keys, laneRowsOf(backend, blocks), {lanes, laneRows, rows});
-  constexpr uint32_t scoreRows = 8;
+  const uint32_t scoreRows = c.scoreRows;
   // Poisoned bitmaps: the select writes every word a tile's lists read.
   MetalBuffer scores = scratch(backend, uint64_t{scoreRows} * stride * 4),
               mask = upload(backend, std::vector<uint32_t>(uint64_t{laneRows} * words, ~0u));
@@ -2563,6 +2565,199 @@ void pleExtentsTest(MetalBackend &backend) {
   check(refused.empty(), "PLE buffers at their extents, and each bf16 norm refused");
 }
 
+// Parity test for Qwen4-35B-A3B INT8-query M=32 sparse attention (`attention_q8q_sparse_m32_fused_kv2_g8_vt`
+// and `attention_q8q_sparse_m32_kv2_g8_vt`): verifies L2/SLC-friendly grid remap, 256-thread query quantization,
+// double-buffered ballot loop, and DirectCapable zero-copy KV page reads on dense + mixed Direct/Gathered
+// sparse block lists + partial last tiles (sub_active=2 and part=1 early exit) against both non-fused
+// `q8q_sparse_m32` + `sparse_reduce` and BF16-query `q8_sparse_kv2_g8_vt` + FP64 exact oracle.
+void qsaSparseM32ParityTest(MetalBackend &backend) {
+  constexpr uint32_t QHeads = 16, KvHeads = 2, Group = 8, D = 256;
+  constexpr uint32_t PackedStride = 2 * QHeads * D + 2 * KvHeads * D;
+  const splash::test::AttentionShape shape{QHeads, KvHeads, D, splash::kv::Format::Int8, true, {}};
+  const splash::kv::Layout layout = splash::test::attentionLayout(shape, 1);
+
+  for (const uint32_t rows : {262u, 259u}) {
+    constexpr uint32_t history = 256u;
+    const uint32_t tiles = splash::kv::attentionTiles(rows);
+    const ops::AttentionWorkspace scratchWs = ops::PagedAttention::workspace(tiles * 2u, QHeads, layout);
+    const splash::test::AttentionFixturePlan::Histories hists{history};
+    const auto geom = splash::test::HostKvExtents::aligned(layout, 64u);
+    auto fixPlan = splash::test::AttentionFixturePlan::make(shape, 1u, rows, hists, scratchWs, {1u, 0u, geom.extentPages});
+    splash::test::AttentionFixture fixture(backend, fixPlan, "qsa-m32-test");
+    fixture.fill();
+
+    // Populate non-zero deterministic sigmoid gates in Tensor::Packed so fused epilogue gating is verified.
+    auto *packed = static_cast<uint16_t *>(fixture.buffer(splash::test::AttentionFixture::Tensor::Packed).contents());
+    for (uint32_t r = 0; r < rows; ++r) {
+      for (uint32_t qh = 0; qh < QHeads; ++qh) {
+        for (uint32_t d = 0; d < D; ++d) {
+          const float g = float(int((r * 29 + qh * 53 + d * 13) % 401) - 200) / 100.0f;
+          packed[uint64_t{r} * PackedStride + (qh * 2u + 1u) * D + d] = bf16(g);
+        }
+      }
+    }
+
+    const auto chunks = fixture.sequences();
+    const ops::AttentionCalibration cal = ops::kApple10Attention;
+    const ops::AttentionPlan q8qPlan =
+        ops::PagedAttention::plan(std::span(chunks).first(1), QHeads, layout, cal, ops::Int8Activations::On, scratchWs);
+    const ops::AttentionPlan bf16Plan =
+        ops::PagedAttention::plan(std::span(chunks).first(1), QHeads, layout, cal, ops::Int8Activations::Off, scratchWs);
+    check(q8qPlan.splitPipeline(false) == "attention_q8q_sparse_m32_kv2_g8_vt",
+          "QSA M32 plan selects attention_q8q_sparse_m32_kv2_g8_vt");
+
+    // Pattern 0: Dense (no block list) -> exercises 100% DirectCapable zero-copy page pairs + causal edge.
+    // Pattern 1: Mixed Direct -> Scattered (asymmetric part0/part1 masks) -> Direct -> Scattered -> Exit.
+    // Pattern 2: Pure Direct -> Exit (2 contiguous pages + 2 contiguous pages, no trailing gathered step).
+    const uint32_t totalBlocks = (history + rows + 3u) / 4u;
+    const uint32_t listStride = totalBlocks;
+    for (uint32_t pattern = 0u; pattern < 3u; ++pattern) {
+      ops::AttentionBlocks blocks{};
+      std::vector<std::vector<uint32_t>> hostLists(tiles);
+      if (pattern > 0u) {
+        std::vector<uint32_t> flatLists(uint64_t{tiles} * listStride, 0u);
+        std::vector<uint32_t> flatCounts(tiles, 0u);
+        for (uint32_t t = 0u; t < tiles; ++t) {
+          const uint32_t firstPos = history + t * 8u;
+          const uint32_t activeRows = std::min(8u, rows - t * 8u);
+          const uint32_t histBlocks = (firstPos + activeRows + 3u) / 4u;
+          auto &entries = hostLists[t];
+          if (pattern == 1u) {
+            // Blocks 0..15 (2 contiguous full pages -> Direct), all 8 rows attend.
+            for (uint32_t b = 0u; b < 16u && b < histBlocks; ++b) entries.push_back((b << 8u) | 0xFFu);
+            // Scattered blocks 17..45 with asymmetric part0 / part1 row masks -> Gathered.
+            for (uint32_t b = 17u; b < 46u && b < histBlocks; b += 2u) {
+              const uint32_t rmask = (b % 6u == 1u) ? 0x0Fu : (b % 6u == 3u) ? 0xF0u : ((b % 3u == 0u) ? 0x5Au : 0xFFu);
+              entries.push_back((b << 8u) | rmask);
+            }
+            // Blocks 48..63 (2 contiguous full pages -> Direct again!).
+            for (uint32_t b = 48u; b < 64u && b < histBlocks; ++b) entries.push_back((b << 8u) | 0xFFu);
+            // Tail blocks in causal window (scattered / causal edge -> Gathered).
+            for (uint32_t b = 65u; b < histBlocks; b += 3u) {
+              const uint32_t rmask = (b + 1u == histBlocks) ? 0xFFu : 0xDBu;
+              entries.push_back((b << 8u) | rmask);
+            }
+          } else {
+            // Pattern 2: Pure Direct -> Direct -> Exit (blocks 0..15 + blocks 32..47).
+            for (uint32_t b = 0u; b < 16u && b < histBlocks; ++b) entries.push_back((b << 8u) | 0xFFu);
+            for (uint32_t b = 32u; b < 48u && b < histBlocks; ++b) entries.push_back((b << 8u) | 0xFFu);
+          }
+          flatCounts[t] = uint32_t(entries.size());
+          std::copy(entries.begin(), entries.end(), flatLists.begin() + uint64_t{t} * listStride);
+        }
+        blocks = {upload(backend, flatLists), upload(backend, flatCounts), listStride, 0u, {}, {}, {}};
+      }
+
+      auto runWith = [&](const ops::AttentionPlan &plan, bool fused) {
+        const uint64_t outCount = uint64_t{rows} * QHeads * D;
+        auto *outPtr = static_cast<uint16_t *>(fixture.buffer(splash::test::AttentionFixture::Tensor::Output).contents());
+        std::fill_n(outPtr, outCount, uint16_t{0x7FC0u}); // poison NaN to ensure every active element is written
+        CommandGraph graph;
+        const std::array<ops::AttentionHistory, 1> histories{
+            {{fixture.pool().layer(0u), fixture.buffer(splash::test::AttentionFixturePlan::table(0u)), blocks}}};
+        (void)ops::PagedAttention::addAttention(
+            graph, plan, fixture.buffer(splash::test::AttentionFixture::Tensor::Queries),
+            fixture.buffer(splash::test::AttentionFixture::Tensor::Partials),
+            fixture.buffer(splash::test::AttentionFixture::Tensor::Statistics), std::span(chunks).first(1), histories,
+            fixture.rows(),
+            {fixture.buffer(splash::test::AttentionFixture::Tensor::Packed),
+             fixture.buffer(splash::test::AttentionFixture::Tensor::Output)},
+            {}, fused);
+        if (fused) {
+          check(graph.dispatches().size() == 1 &&
+                    graph.dispatches()[0].pipelineName == "attention_q8q_sparse_m32_fused_kv2_g8_vt",
+                "QSA M32 fused dispatch emits single attention_q8q_sparse_m32_fused_kv2_g8_vt");
+        }
+        run(backend, graph);
+        return download<uint16_t>(fixture.buffer(splash::test::AttentionFixture::Tensor::Output), outCount);
+      };
+
+      const std::vector<uint16_t> outFused = runWith(q8qPlan, true);
+      const std::vector<uint16_t> outSplit = runWith(q8qPlan, false);
+      const std::vector<uint16_t> outBf16 = runWith(bf16Plan, false);
+
+      auto cosAndMax = [&](const std::vector<uint16_t> &a, const std::vector<uint16_t> &b) {
+        double dot = 0.0, na = 0.0, nb = 0.0, maxErr = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+          const double va = f32(a[i]), vb = f32(b[i]);
+          if (!std::isfinite(va) || !std::isfinite(vb)) return std::pair{0.0, 1e9};
+          dot += va * vb;
+          na += va * va;
+          nb += vb * vb;
+          maxErr = std::max(maxErr, std::fabs(va - vb));
+        }
+        return std::pair{dot / std::sqrt(std::max(na * nb, 1e-30)), maxErr};
+      };
+      const auto [cosFS, errFS] = cosAndMax(outFused, outSplit);
+      const auto [cosFB, errFB] = cosAndMax(outFused, outBf16);
+
+      // Exact FP64 oracle on sampled rows covering tile 0 (part0 & part1), mid tile, and partial last tile.
+      const auto *queries = static_cast<const uint16_t *>(fixture.buffer(splash::test::AttentionFixture::Tensor::Queries).contents());
+      double oDot = 0.0, oNa = 0.0, oNb = 0.0, oMaxErr = 0.0;
+      const std::array<uint32_t, 5> sampleRows{0u, 4u, 128u, rows - 2u, rows - 1u};
+      for (const uint32_t r : sampleRows) {
+        const uint32_t t = r / 8u, inTile = r % 8u;
+        const uint32_t pos = history + r;
+        std::vector<uint32_t> attendedTokens;
+        if (pattern == 0u) {
+          attendedTokens.resize(pos + 1u);
+          std::iota(attendedTokens.begin(), attendedTokens.end(), 0u);
+        } else {
+          for (const uint32_t e : hostLists[t]) {
+            if (!((e >> inTile) & 1u)) continue;
+            const uint32_t blk = e >> 8u;
+            for (uint32_t k = 0u; k < 4u; ++k) {
+              const uint32_t tok = blk * 4u + k;
+              if (tok <= pos) attendedTokens.push_back(tok);
+            }
+          }
+        }
+        for (uint32_t qh = 0u; qh < QHeads; ++qh) {
+          const uint32_t kvh = qh / Group;
+          std::vector<double> scoresVec(attendedTokens.size());
+          double maxS = -std::numeric_limits<double>::infinity();
+          const double invSqrtD = 1.0 / std::sqrt(double(D));
+          for (size_t idx = 0; idx < attendedTokens.size(); ++idx) {
+            const uint32_t tok = attendedTokens[idx];
+            const int8_t *kRow = fixture.keyRow<int8_t>(0u, kvh, tok);
+            const double ks = double(*fixture.scale(0u, SPLASH_KV_KEY_SCALES, kvh, tok));
+            double s = 0.0;
+            for (uint32_t d = 0u; d < D; ++d)
+              s += double(f32(queries[fixPlan.queryIndex(0u, qh, r, d)])) * double(kRow[d]) * ks;
+            scoresVec[idx] = s * invSqrtD;
+            maxS = std::max(maxS, scoresVec[idx]);
+          }
+          double sumW = 0.0;
+          std::vector<double> acc(D, 0.0);
+          for (size_t idx = 0; idx < attendedTokens.size(); ++idx) {
+            const double w = std::exp(scoresVec[idx] - maxS);
+            sumW += w;
+            const uint32_t tok = attendedTokens[idx];
+            const double vs = double(*fixture.scale(0u, SPLASH_KV_VALUE_SCALES, kvh, tok));
+            for (uint32_t d = 0u; d < D; ++d)
+              acc[d] += w * double(*fixture.valueOf<int8_t>(0u, kvh, tok, d)) * vs;
+          }
+          for (uint32_t d = 0u; d < D; ++d) {
+            const double gate = sigmoid(double(f32(packed[uint64_t{r} * PackedStride + (qh * 2u + 1u) * D + d])));
+            const double ref = (sumW > 0.0 ? acc[d] / sumW : 0.0) * gate;
+            const double got = double(f32(outFused[(uint64_t{r} * QHeads + qh) * D + d]));
+            oDot += got * ref;
+            oNa += got * got;
+            oNb += ref * ref;
+            oMaxErr = std::max(oMaxErr, std::fabs(got - ref));
+          }
+        }
+      }
+      const double cosOracle = oDot / std::sqrt(std::max(oNa * oNb, 1e-30));
+      const std::string tag = "QSA M32 rows=" + std::to_string(rows) + " pat=" + std::to_string(pattern) +
+                              " (fused vs split cos=" + std::to_string(cosFS) + " err=" + std::to_string(errFS) +
+                              ", vs bf16 cos=" + std::to_string(cosFB) + " err=" + std::to_string(errFB) +
+                              ", vs fp64 cos=" + std::to_string(cosOracle) + " err=" + std::to_string(oMaxErr) + ")";
+      check(cosFS >= 0.999999 && errFS <= 0.01 && cosFB >= 0.9999 && cosOracle >= 0.9999, tag);
+    }
+  }
+}
+
 } // namespace
 
 int main(int argc, const char *argv[]) {
@@ -2625,6 +2820,11 @@ int main(int argc, const char *argv[]) {
         // 1,010,000 tokens it serves, past 252,000 blocks.
         qsaTest(backend, {2050, 8, 512, 0, SPLASH_MAXIMUM_BATCH_WIDTH, 1021, true});
         qsaTest(backend, {1'010'000, 8, 512, 0, 1, 2047, true});
+        // Wide-score (rows >= 64 -> block_indexer_score_wide 128x64 8-SG) + 2-scan radix select:
+        // partial row/block tails, in-TGEM exact tie-break (600 <= 768), and overflow fallback (950 > 768).
+        qsaTest(backend, {3100, 140, 512, 0, 1, 1024, false, 140});
+        qsaTest(backend, {4500, 192, 512, 600, 1, 2048, false, 192});
+        qsaTest(backend, {5200, 72, 512, 950, 1, 2048, false, 72});
         // A verify block's tree against its paths run as chains: past a
         // small budget, where rows drop blocks of their own, and around
         // Flash-Next's (2046: rows of depth 2 or less dense, deeper ones
@@ -2644,6 +2844,7 @@ int main(int argc, const char *argv[]) {
         qsaScratchCoversWindow(backend);
         qsaRollbackTest(backend);
         qsaSelectRefusesNarrowScratch(backend);
+        qsaSparseM32ParityTest(backend);
         streamMeanTest(backend);
         pleHashTest(backend);
         pleHashPackedLanes(backend);

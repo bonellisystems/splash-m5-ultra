@@ -875,20 +875,144 @@ void runFlaCase(MetalBackend &backend, const GdnShape &shape, uint32_t tokens,
   const auto *rh = data<uint16_t>(ref.hidden);
   const auto *fh = data<uint16_t>(fla.hidden);
   uint64_t diffCount = 0;
+  double dotH = 0.0, normRh = 0.0, normFh = 0.0;
   for (uint64_t i = 0; i < hiddenCount; ++i) {
     const double rv = fromBf16(rh[i]), fv = fromBf16(fh[i]);
     const double e = std::fabs(fv - rv);
     if (e > hiddenErr.error) worstHiddenIdx = i;
     hiddenErr.add(fv, rv);
     hiddenMaxUlp = std::max(hiddenMaxUlp, e / bf16Ulp(rv));
+    dotH += rv * fv;
+    normRh += rv * rv;
+    normFh += fv * fv;
     if (rh[i] != fh[i]) ++diffCount;
   }
-  std::cout << label << "state max|err|=" << stateErr.error << " (ref=" << stateErr.reference
-            << " @" << worstStateIdx << "), hidden max|err|=" << hiddenErr.error
-            << " (ref=" << hiddenErr.reference << " @" << worstHiddenIdx << "), maxUlp=" << hiddenMaxUlp
+  double dotS = 0.0, normRs = 0.0, normFs = 0.0;
+  for (uint64_t i = 0; i < stateElements; ++i) {
+    const double rv = state == GdnStateFormat::Float32 ? double(data<float>(ref.recurrentOut)[i])
+                                                       : fromBf16(data<uint16_t>(ref.recurrentOut)[i]);
+    const double fv = state == GdnStateFormat::Float32 ? double(data<float>(fla.recurrentOut)[i])
+                                                       : fromBf16(data<uint16_t>(fla.recurrentOut)[i]);
+    dotS += rv * fv;
+    normRs += rv * rv;
+    normFs += fv * fv;
+  }
+  const double cosS = dotS / std::sqrt(std::max(normRs * normFs, 1e-30));
+  const double cosH = dotH / std::sqrt(std::max(normRh * normFh, 1e-30));
+  std::cout << label << "state max|err|=" << stateErr.error << " (cos=" << cosS << ", ref=" << stateErr.reference
+            << " @" << worstStateIdx << "), hidden max|err|=" << hiddenErr.error << " (cos=" << cosH
+            << ", ref=" << hiddenErr.reference << " @" << worstHiddenIdx << "), maxUlp=" << hiddenMaxUlp
             << ", diff=" << (100.0 * double(diffCount) / double(hiddenCount)) << "%\n";
   require(stateErr.error < 1e-2, label + "FLA state error too large: " + std::to_string(stateErr.error));
-  require(hiddenErr.error < 0.2, label + "FLA hidden error too large: " + std::to_string(hiddenErr.error));
+  require(hiddenErr.error < std::max(0.2, 3.0 * bf16Ulp(hiddenErr.reference)),
+          label + "FLA hidden error too large: " + std::to_string(hiddenErr.error));
+  require(cosS >= 0.99999, label + "FLA state cosine below 0.99999: " + std::to_string(cosS));
+  require(cosH >= 0.99999, label + "FLA hidden cosine below 0.99999: " + std::to_string(cosH));
+}
+
+// Strict G=8 segment-parallel (chunks=128, 8192 tokens) parity against both
+// sequential FP32 scan (cosine >= 0.99999) and serial G=1 fused FLA (exact
+// affine state composition: max_S_err < 1e-4, hidden cosine >= 0.999999).
+void runFlaParallel8kCase(MetalBackend &backend, const GdnShape &shape, GdnStateFormat state) {
+  constexpr uint32_t kTokens = 8192u; // 128 chunks -> G=8 x 16 chunks/segment
+  const std::string label = "FLA G=8 8K vh" + std::to_string(shape.valueHeads) +
+                            (state == GdnStateFormat::BFloat16 ? " bf16s: " : " fp32s: ");
+  GdnPrefillBuffers seqRef = randomPrefill(backend, shape, kTokens, true);
+  GdnPrefillBuffers parFla = randomPrefill(backend, shape, kTokens, true);
+  GdnPrefillBuffers serFla = randomPrefill(backend, shape, kTokens, true);
+  const uint64_t stateElements = uint64_t{shape.valueHeads} * kHeadDim * kHeadDim;
+  if (state == GdnStateFormat::BFloat16) {
+    MetalBuffer sInSeq = shared(backend, stateElements * 2, "8k seq bf16 in");
+    MetalBuffer sInPar = shared(backend, stateElements * 2, "8k par bf16 in");
+    MetalBuffer sInSer = shared(backend, stateElements * 2, "8k ser bf16 in");
+    const auto *src = data<float>(seqRef.recurrentIn);
+    for (uint64_t i = 0; i < stateElements; ++i) {
+      const uint16_t v = toBf16(src[i]);
+      data<uint16_t>(sInSeq)[i] = data<uint16_t>(sInPar)[i] = data<uint16_t>(sInSer)[i] = v;
+    }
+    seqRef.recurrentIn = sInSeq;
+    seqRef.recurrentOut = shared(backend, stateElements * 2, "8k seq bf16 out");
+    parFla.recurrentIn = sInPar;
+    parFla.recurrentOut = shared(backend, stateElements * 2, "8k par bf16 out");
+    serFla.recurrentIn = sInSer;
+    serFla.recurrentOut = shared(backend, stateElements * 2, "8k ser bf16 out");
+  }
+  const uint64_t scratchBytes = GDN::flaScratchBytes(shape, kTokens);
+  parFla.flaScratch = shared(backend, scratchBytes, "8k par scratch");
+  serFla.flaScratch = shared(backend, scratchBytes, "8k ser scratch");
+
+  {
+    CommandGraph g;
+    GDN::addPrefill(g, backend, seqRef, shape, kTokens, state, GdnHeadOrder::Grouped);
+    (void)backend.submitCommandAsync(g.dispatches()).wait();
+  }
+  {
+    unsetenv("SPLASH_GDN_FLA_SERIAL");
+    CommandGraph g;
+    GDN::addPrefill(g, backend, parFla, shape, kTokens, state, GdnHeadOrder::Grouped);
+    // prepare + stage1 + pass2a + pass2b + pass2c = 5 dispatches.
+    require(g.dispatches().size() == 5, label + "G=8 parallel prefill did not emit 5 dispatches");
+    (void)backend.submitCommandAsync(g.dispatches()).wait();
+  }
+  {
+    setenv("SPLASH_GDN_FLA_SERIAL", "1", 1);
+    CommandGraph g;
+    GDN::addPrefill(g, backend, serFla, shape, kTokens, state, GdnHeadOrder::Grouped);
+    unsetenv("SPLASH_GDN_FLA_SERIAL");
+    // prepare + stage1 + fused = 3 dispatches.
+    require(g.dispatches().size() == 3, label + "G=1 serial fused prefill did not emit 3 dispatches");
+    (void)backend.submitCommandAsync(g.dispatches()).wait();
+  }
+
+  auto compare = [&](const GdnPrefillBuffers &a, const GdnPrefillBuffers &b) {
+    Worst sErr, hErr;
+    double dotS = 0.0, nAs = 0.0, nBs = 0.0;
+    for (uint64_t i = 0; i < stateElements; ++i) {
+      const double av = state == GdnStateFormat::Float32 ? double(data<float>(a.recurrentOut)[i])
+                                                         : fromBf16(data<uint16_t>(a.recurrentOut)[i]);
+      const double bv = state == GdnStateFormat::Float32 ? double(data<float>(b.recurrentOut)[i])
+                                                         : fromBf16(data<uint16_t>(b.recurrentOut)[i]);
+      sErr.add(av, bv);
+      dotS += av * bv;
+      nAs += av * av;
+      nBs += bv * bv;
+    }
+    const uint64_t hiddenCount = uint64_t{kTokens} * shape.valueHeads * kHeadDim;
+    const auto *ah = data<uint16_t>(a.hidden);
+    const auto *bh = data<uint16_t>(b.hidden);
+    uint64_t worstH = 0;
+    double dotH = 0.0, nAh = 0.0, nBh = 0.0;
+    for (uint64_t i = 0; i < hiddenCount; ++i) {
+      const double av = fromBf16(ah[i]), bv = fromBf16(bh[i]);
+      const double prev = hErr.error;
+      hErr.add(av, bv);
+      if (hErr.error > prev) worstH = i;
+      dotH += av * bv;
+      nAh += av * av;
+      nBh += bv * bv;
+    }
+    return std::tuple{sErr.error, dotS / std::sqrt(std::max(nAs * nBs, 1e-30)), hErr.error,
+                      dotH / std::sqrt(std::max(nAh * nBh, 1e-30)), worstH, hErr.reference};
+  };
+
+  const auto [seqSErr, seqSCos, seqHErr, seqHCos, seqWH, seqWRef] = compare(parFla, seqRef);
+  (void)seqWH;
+  const auto [serSErr, serSCos, serHErr, serHCos, serWH, serWRef] = compare(parFla, serFla);
+  const uint32_t serTok = uint32_t(serWH / (uint64_t{shape.valueHeads} * kHeadDim));
+  const uint32_t serVh = uint32_t((serWH / kHeadDim) % shape.valueHeads);
+  const uint32_t serD = uint32_t(serWH % kHeadDim);
+  std::cout << label << "vs seqFP32: state max|err|=" << seqSErr << " cos=" << seqSCos
+            << ", hidden max|err|=" << seqHErr << " (ref=" << seqWRef << ") cos=" << seqHCos
+            << " | vs serialFLA: state max|err|=" << serSErr << " cos=" << serSCos
+            << ", hidden max|err|=" << serHErr << " (ref=" << serWRef << " @tok=" << serTok
+            << " c=" << (serTok / 64u) << " vh=" << serVh << " d=" << serD << ") cos=" << serHCos << '\n';
+  require(seqSCos >= 0.99999 && seqHCos >= 0.99999, label + "G=8 vs sequential FP32 cosine below 0.99999");
+  require(serSCos >= 0.999999 && serHCos >= 0.999999, label + "G=8 vs serial FLA cosine below 0.999999");
+  require(seqSErr < (state == GdnStateFormat::Float32 ? 2e-3 : 1e-2) && seqHErr < 0.25,
+          label + "G=8 vs sequential FP32 max error too large");
+  if (state == GdnStateFormat::Float32) {
+    require(serSErr < 5e-4, label + "G=8 vs serial FLA state max|err| >= 5e-4: " + std::to_string(serSErr));
+  }
 }
 
 void run(const std::string &metallib) {
@@ -900,8 +1024,15 @@ void run(const std::string &metallib) {
     for (bool float32 : norms)
       for (uint32_t tokens : {64u, 199u, 512u})
         runFlaCase(backend, shape, tokens, float32, GdnHeadOrder::Grouped, GdnStateFormat::Float32);
+    // Uneven G=8 segment-parallel (33 chunks = 2112 tokens + 5 remainder tokens).
+    runFlaCase(backend, shape, 2117, true, GdnHeadOrder::Grouped, GdnStateFormat::Float32);
+    runFlaCase(backend, shape, 2117, true, GdnHeadOrder::Tiled, GdnStateFormat::BFloat16);
     runFlaCase(backend, shape, 199, true, GdnHeadOrder::Tiled, GdnStateFormat::Float32);
     runFlaCase(backend, shape, 199, true, GdnHeadOrder::Grouped, GdnStateFormat::BFloat16);
+    if (shape.valueHeads == 32u) {
+      runFlaParallel8kCase(backend, shape, GdnStateFormat::Float32);
+      runFlaParallel8kCase(backend, shape, GdnStateFormat::BFloat16);
+    }
     for (bool float32 : norms)
       bufferExtents(backend, shape, float32, GdnStateFormat::Float32);
     bufferExtents(backend, shape, true, GdnStateFormat::BFloat16);

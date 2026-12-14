@@ -363,14 +363,15 @@ inline void indexer_load_index(threadgroup IndexerScoreTile &tile, device const 
 }
 
 struct IndexerWideScoreTile {
-  alignas(16) bfloat k_tg[kScoreBlocks * kDimension];
-  alignas(16) float red[16u * kHeads * kScoreBlocks];
+  alignas(16) bfloat k_tg[64u * kDimension];
 };
+static_assert(sizeof(IndexerWideScoreTile) == 16384u, "Wide score tile must be 16 KiB for 2x occupancy");
 
-// Wide 64-row x 32-block FP32 prefill score kernel (4 SGs = 128 threads, 16 KiB TGEM -> 2 TGs/core):
-// Uses 4-SG cooperative 64x32x128 BF16 NAX matmul (16 rows x 4 heads per pass, 4 passes = 64 rows),
-// reusing 32 pooled block keys (8 KiB) across 64 query rows with full 80-core grid saturation
-// and writing exact FP32 scores (0-bit diff to FP32 reference).
+// Wide 128-row x 64-block FP32 prefill score kernel (8 SGs = 256 threads, 16 KiB TGEM -> 2 TGs/core):
+//   - Each SG owns one entire 8-block KV page (1 page-table lookup per SG, coalesced 512 B loads, 1 barrier total!).
+//   - Two passes of 64 rows x 64 blocks: 4 per-head 64x64x128 BF16 NAX matmuls (full 2x 16x16 tiles/SG)
+//     accumulating sum_h relu(q_h . k_b) directly in cooperative registers (ZERO tile.red TGEM, ZERO pass barriers!).
+//   - Fast-path cooperative store on full 64x64 tiles, bounds-checked scatter on partial row/block edges.
 kernel void block_indexer_score_wide(device const bfloat *queries [[buffer(0)]],
                                      device const SplashKvPage *index_table [[buffer(1)]],
                                      device float *scores [[buffer(2)]],
@@ -379,62 +380,101 @@ kernel void block_indexer_score_wide(device const bfloat *queries [[buffer(0)]],
                                      uint tid [[thread_index_in_threadgroup]],
                                      uint lane [[thread_index_in_simdgroup]],
                                      uint sg [[simdgroup_index_in_threadgroup]]) {
+  (void)tid;
   constexpr uint kWideRows = 128u;
-  constexpr uint kRowsPerPass = 16u;
-  constexpr uint kM = kRowsPerPass * kHeads; // 64
-  constexpr uint kN = kScoreBlocks;          // 32
+  constexpr uint kPassRows = 64u;
+  constexpr uint kWideN = 64u;
+  constexpr uint kPageChunks = kPageBlocks * kScoreChunks; // 8 * 16 = 128 uint4s per KV page
+  static_assert(kWideN == 8u * kPageBlocks && kPageChunks == 128u, "8 SGs load 8 full KV pages (64 blocks)");
+
   threadgroup IndexerWideScoreTile tile;
   const uint row0 = group.y * kWideRows;
-  const uint block0 = group.x * kN;
+  const uint block0 = group.x * kWideN;
   if (row0 >= p.rows) return;
   const uint last = min(p.rows, row0 + kWideRows);
   const uint complete = (p.first_position + p.row_offset + last) / kBlock;
   if (block0 >= complete || complete <= p.top_blocks) return;
 
-  // Load 32 pooled block keys (8 KiB = 512 uint4s = 4 uint4s/thread) once across all 128 query rows.
-  for (uint chunk = tid; chunk < kN * kScoreChunks; chunk += 128u) {
-    const uint block = block0 + chunk / kScoreChunks;
-    uint4 data = 0;
-    if (block < complete)
-      data = reinterpret_cast<device const uint4 *>(
-          indexer_block_key(index_table, p.index_offset, block))[chunk % kScoreChunks];
-    reinterpret_cast<threadgroup uint4 *>(tile.k_tg)[chunk] = data;
+  // Each SG loads 1 full KV page (8 pooled block keys = 2 KiB = 128 uint4s = 4 coalesced uint4s/lane).
+  const uint page_blk0 = block0 + sg * kPageBlocks;
+  device const uint4 *page_src = nullptr;
+  if (page_blk0 < complete) {
+    const SplashKvPage entry = index_table[page_blk0 / kPageBlocks];
+    const uint p_idx = splash_kv_page_index(entry);
+    page_src = reinterpret_cast<device const uint4 *>(
+        reinterpret_cast<device const bfloat *>(splash_kv_extent(entry, p_idx) + p.index_offset) +
+        ulong(p_idx) * kPageBlocks * kDimension);
+  }
+  threadgroup uint4 *k_dst = reinterpret_cast<threadgroup uint4 *>(tile.k_tg) + sg * kPageChunks;
+#pragma unroll
+  for (uint c = 0u; c < 4u; ++c) {
+    const uint chunk = c * 32u + lane;
+    const uint blk_in_page = chunk >> 4u; // 16 uint4s per 128-bfloat block key
+    k_dst[chunk] = (page_blk0 + blk_in_page < complete) ? page_src[chunk] : uint4(0);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> tK(tile.k_tg, dextents<int, 2>{int(kDimension), int(kN)},
-                                                                 array<int, 2>{1, int(kDimension)});
-  tensor<threadgroup float, dextents<int, 2>, tensor_inline> tR(tile.red, dextents<int, 2>{int(kN), int(kM)},
-                                                                array<int, 2>{1, int(kN)});
+  tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> tK(
+      tile.k_tg, dextents<int, 2>{int(kDimension), int(kWideN)}, array<int, 2>{1, int(kDimension)});
   constexpr auto desc =
-      matmul2d_descriptor(kM, kN, kDimension, false, true, false, matmul2d_descriptor::mode::multiply);
-  matmul2d<desc, execution_simdgroups<4>> op;
+      matmul2d_descriptor(kPassRows, kWideN, kDimension, false, true, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<desc, execution_simdgroups<8>> op;
   const float inv_sqrt_d = 1.0f / sqrt(float(kDimension));
-  const bool valid_col = (block0 + lane) < complete;
+  constexpr int kQRowStride = int(kHeads * kDimension);
 
-  for (uint pass = 0u; pass < kWideRows / kRowsPerPass; ++pass) {
-    const uint r0 = row0 + pass * kRowsPerPass;
+  for (uint pass = 0u; pass < kWideRows / kPassRows; ++pass) {
+    const uint r0 = row0 + pass * kPassRows;
     if (r0 >= p.rows) break;
-    const uint safe_r0 = min(r0, p.rows - kRowsPerPass);
-    auto tQ = tensor(const_cast<device bfloat *>(queries + (ulong(p.row_offset) + safe_r0) * kHeads * kDimension),
-                     extents<int, kDimension, kM>(), array<int, 2>{1, int(kDimension)});
-    auto dots = op.template get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
-    op.run(tQ, tK, dots);
-    dots.store(tR);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (valid_col) {
+    const uint safe_r0 = min(r0, p.rows - kPassRows);
+    const ulong q_base = (ulong(p.row_offset) + safe_r0) * kHeads * kDimension;
+
+    tensor<device bfloat, dextents<int, 2>, tensor_inline> tQ0(
+        const_cast<device bfloat *>(queries + q_base), dextents<int, 2>{int(kDimension), int(kPassRows)},
+        array<int, 2>{1, kQRowStride});
+    auto acc = op.template get_destination_cooperative_tensor<decltype(tQ0), decltype(tK), float>();
+    auto dots = op.template get_destination_cooperative_tensor<decltype(tQ0), decltype(tK), float>();
+    const bool full_acc = uint(acc.get_capacity()) * 256u == kPassRows * kWideN;
+
+    op.run(tQ0, tK, dots);
 #pragma unroll
-      for (uint ri = 0u; ri < 4u; ++ri) {
-        const uint r = sg * 4u + ri;
-        const uint row_out = safe_r0 + r;
-        if (row_out < r0 || row_out >= p.rows) continue;
-        const uint base = (r * kHeads) * kN + lane;
-        const float sc = max(tile.red[base], 0.0f) + max(tile.red[base + kN], 0.0f) +
-                         max(tile.red[base + 2u * kN], 0.0f) + max(tile.red[base + 3u * kN], 0.0f);
-        scores[ulong(row_out) * p.score_stride + block0 + lane] = sc * inv_sqrt_d;
+    for (ushort i = 0; i < acc.get_capacity(); ++i) {
+      if (!full_acc && !acc.is_valid_element(i)) continue;
+      acc[i] = max(dots[i], 0.0f);
+    }
+#pragma unroll
+    for (uint h = 1u; h < kHeads; ++h) {
+      tensor<device bfloat, dextents<int, 2>, tensor_inline> tQh(
+          const_cast<device bfloat *>(queries + q_base + h * kDimension),
+          dextents<int, 2>{int(kDimension), int(kPassRows)}, array<int, 2>{1, kQRowStride});
+      op.run(tQh, tK, dots);
+#pragma unroll
+      for (ushort i = 0; i < acc.get_capacity(); ++i) {
+        if (!full_acc && !acc.is_valid_element(i)) continue;
+        acc[i] += max(dots[i], 0.0f);
       }
     }
-    if (pass + 1u < kWideRows / kRowsPerPass) threadgroup_barrier(mem_flags::mem_threadgroup);
+#pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i) {
+      if (!full_acc && !acc.is_valid_element(i)) continue;
+      acc[i] *= inv_sqrt_d;
+    }
+
+    if (r0 + kPassRows <= p.rows && block0 + kWideN <= complete) {
+      tensor<device float, dextents<int, 2>, tensor_inline> tOut(
+          scores + ulong(r0) * p.score_stride + block0, dextents<int, 2>{int(kWideN), int(kPassRows)},
+          array<int, 2>{1, int(p.score_stride)});
+      acc.store(tOut);
+    } else {
+#pragma unroll
+      for (ushort i = 0; i < acc.get_capacity(); ++i) {
+        if (!full_acc && !acc.is_valid_element(i)) continue;
+        const auto c = acc.get_multidimensional_index(i);
+        const uint row_out = safe_r0 + uint(c[1]);
+        const uint col_out = block0 + uint(c[0]);
+        if (row_out >= r0 && row_out < p.rows && col_out < complete)
+          scores[ulong(row_out) * p.score_stride + col_out] = acc[i];
+      }
+    }
   }
 }
 
@@ -609,9 +649,18 @@ inline void indexer_threshold(threadgroup IndexerSelectScratch &x, uint bins, ui
 
 // Words [0, words) of the bitmap of a row with `complete` complete blocks,
 // whose scores `s` holds.
+// Two-scan radix select (2 DRAM reads of `s` in the 99.9% case):
+//   Scan 1: Run-length batched fine histogram over [2^-7, 2^8) (1920 bins = bits 30..16), slashing atomic contention.
+//   Scan 2: Fused provisional bitmap emit (`above` + tail bit) + warp-aggregated `(val, idx)` TGEM gather
+//           into aliased `candidates[1536]` (`kPairCandidates = 768` pairs -> preserves 14.1 KiB / 2x occupancy!).
+//   Finish: 100% in-TGEM bits 15..5 + bits 4..0 + exact deterministic `~idx` radix tie-break (smaller block index
+//           always wins ties) + `atomic_fetch_or` for the selected threshold-bin candidates!
+//   Fallback: Exact multi-pass path when threshold falls outside [2^-7, 2^8) or `bin_cnt > 768`.
 inline void indexer_select_row(device const float *s, uint complete, uint words, device uint *bits, uint top_blocks,
                                threadgroup IndexerSelectScratch &x, uint tid, uint lane, uint sg) {
   constexpr uint kBins = 1u << kSelectBits;
+  constexpr uint kSimdgroups = kSelectThreads / 32u;
+  constexpr uint kPairCandidates = kCandidates / 2u; // 768 (val, idx) pairs inside existing 6 KiB candidates[]
   if (complete <= top_blocks) {
     // Blocks 0..complete, the tail included; later bits stay clear.
     for (uint w = tid; w < words; w += kSelectThreads) {
@@ -625,23 +674,35 @@ inline void indexer_select_row(device const float *s, uint complete, uint words,
   bool gathered = false, all = false;
   int start_high = 30;
 
-  // Fine monotonic Pass 1: resolves bits 30..16 (7 mantissa bits = 16x finer!) in 1 DRAM scan.
+  // Scan 1: Run-length batched fine monotonic histogram (resolves bits 30..16 in 1 DRAM scan).
   for (uint i = tid; i < kFineTotalBins; i += kSelectThreads)
     atomic_store_explicit(&x.histogram[i], 0u, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
   const uint complete4 = complete & ~3u;
+  uint run_bin = 0xFFFFFFFFu;
+  uint run_cnt = 0u;
+  auto push_bin = [&](uint bin) {
+    if (bin == run_bin) {
+      ++run_cnt;
+    } else {
+      if (run_cnt != 0u) atomic_fetch_add_explicit(&x.histogram[run_bin], run_cnt, memory_order_relaxed);
+      run_bin = bin;
+      run_cnt = 1u;
+    }
+  };
   for (uint b4 = tid * 4u; b4 < complete4; b4 += kSelectThreads * 4u) {
     const uint4 v4 = *reinterpret_cast<device const uint4 *>(s + b4);
-    atomic_fetch_add_explicit(&x.histogram[indexer_fine_bin(v4.x)], 1u, memory_order_relaxed);
-    atomic_fetch_add_explicit(&x.histogram[indexer_fine_bin(v4.y)], 1u, memory_order_relaxed);
-    atomic_fetch_add_explicit(&x.histogram[indexer_fine_bin(v4.z)], 1u, memory_order_relaxed);
-    atomic_fetch_add_explicit(&x.histogram[indexer_fine_bin(v4.w)], 1u, memory_order_relaxed);
+    push_bin(indexer_fine_bin(v4.x));
+    push_bin(indexer_fine_bin(v4.y));
+    push_bin(indexer_fine_bin(v4.z));
+    push_bin(indexer_fine_bin(v4.w));
   }
   if (complete4 + tid < complete) {
-    const uint v = as_type<uint>(s[complete4 + tid]);
-    atomic_fetch_add_explicit(&x.histogram[indexer_fine_bin(v)], 1u, memory_order_relaxed);
+    push_bin(indexer_fine_bin(as_type<uint>(s[complete4 + tid])));
   }
+  if (run_cnt != 0u) atomic_fetch_add_explicit(&x.histogram[run_bin], run_cnt, memory_order_relaxed);
   threadgroup_barrier(mem_flags::mem_threadgroup);
+
   indexer_threshold(x, kFineTotalBins, wanted, tid, lane, sg);
   const uint fine_bin = x.threshold[0];
   if (fine_bin >= 1u && fine_bin <= kFineMidBins) {
@@ -650,9 +711,134 @@ inline void indexer_select_row(device const float *s, uint complete, uint words,
     wanted = x.threshold[1];
     all = x.threshold[2] != 0u;
     start_high = 15;
-    // Fused Scan 2: histogram bits 15..5 AND gather candidates simultaneously in ONE DRAM scan!
-    if (!all) {
-      const uint bin_cnt = atomic_load_explicit(&x.histogram[fine_bin], memory_order_relaxed);
+    const uint bin_cnt = atomic_load_explicit(&x.histogram[fine_bin], memory_order_relaxed);
+    const uint per = (words + kSimdgroups - 1u) / kSimdgroups;
+    const uint w0 = min(sg * per, words), w1 = min(w0 + per, words);
+
+    if (all) {
+      // Exact fine-bin boundary: single Scan 2 writes final bitmap directly (2 DRAM scans total).
+      for (uint w = w0; w < w1; ++w) {
+        const uint b = w * 32u + lane;
+        const bool take = (b < complete) && ((as_type<uint>(s[b]) & 0xFFFF0000u) >= prefix);
+        uint word = uint(static_cast<simd_vote::vote_t>(simd_ballot(take)));
+        if (w == complete / 32u) word |= 1u << (complete % 32u);
+        if (lane == 0u) bits[w] = word;
+      }
+      return;
+    }
+
+    if (bin_cnt <= kPairCandidates) {
+      // 2-Scan Fast Path: Scan 2 writes provisional `above` + tail bits AND gathers `(val, idx)` into TGEM!
+      if (tid == 0u) atomic_store_explicit(&x.candidate_count, 0u, memory_order_relaxed);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+
+      for (uint w = w0; w < w1; ++w) {
+        const uint b = w * 32u + lane;
+        const bool valid = b < complete;
+        const uint v = valid ? as_type<uint>(s[b]) : 0u;
+        const uint v_hi = v & 0xFFFF0000u;
+        const bool above = valid && (v_hi > prefix);
+        const bool in_bin = valid && (v_hi == prefix);
+        uint word = uint(static_cast<simd_vote::vote_t>(simd_ballot(above)));
+        if (w == complete / 32u) word |= 1u << (complete % 32u);
+        if (lane == 0u) bits[w] = word;
+        const uint bm = uint(static_cast<simd_vote::vote_t>(simd_ballot(in_bin)));
+        if (bm != 0u) {
+          uint base = 0u;
+          if (lane == 0u) base = atomic_fetch_add_explicit(&x.candidate_count, popcount(bm), memory_order_relaxed);
+          base = simd_broadcast(base, 0u);
+          if (in_bin) {
+            const uint pos = base + popcount(bm & ((1u << lane) - 1u));
+            x.candidates[pos] = v;
+            x.candidates[kPairCandidates + pos] = b;
+          }
+        }
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      const uint cand_cnt = atomic_load_explicit(&x.candidate_count, memory_order_relaxed);
+
+      // In-TGEM Pass A (bits 15..5) over cand_cnt <= 768 elements (0 DRAM reads!).
+      for (uint i = tid; i < kBins; i += kSelectThreads)
+        atomic_store_explicit(&x.histogram[i], 0u, memory_order_relaxed);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      for (uint i = tid; i < cand_cnt; i += kSelectThreads)
+        atomic_fetch_add_explicit(&x.histogram[(x.candidates[i] >> 5u) & (kBins - 1u)], 1u, memory_order_relaxed);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      indexer_threshold(x, kBins, wanted, tid, lane, sg);
+      prefix |= x.threshold[0] << 5u;
+      prefix_mask |= (kBins - 1u) << 5u;
+      wanted = x.threshold[1];
+      all = x.threshold[2] != 0u;
+
+      // In-TGEM Pass B (bits 4..0) if still split within a 5-bit bucket.
+      if (!all) {
+        if (tid < 32u) atomic_store_explicit(&x.histogram[tid], 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint i = tid; i < cand_cnt; i += kSelectThreads) {
+          const uint v = x.candidates[i];
+          if ((v & prefix_mask) == prefix)
+            atomic_fetch_add_explicit(&x.histogram[v & 31u], 1u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        indexer_threshold(x, 32u, wanted, tid, lane, sg);
+        prefix |= x.threshold[0];
+        prefix_mask |= 31u;
+        wanted = x.threshold[1];
+        all = x.threshold[2] != 0u;
+      }
+
+      // In-TGEM deterministic tie-break on exact FP32 score ties: smaller block index wins (`~idx` highest).
+      uint inv_prefix = 0u, inv_mask = 0u;
+      if (!all) {
+        uint idx_wanted = wanted;
+        bool idx_all = false;
+        for (int high = 31; high >= 0 && !idx_all; high -= int(kSelectBits)) {
+          const uint width = min(kSelectBits, uint(high) + 1u);
+          const uint shift = uint(high) + 1u - width;
+          const uint bins = 1u << width;
+          for (uint i = tid; i < bins; i += kSelectThreads)
+            atomic_store_explicit(&x.histogram[i], 0u, memory_order_relaxed);
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          for (uint i = tid; i < cand_cnt; i += kSelectThreads) {
+            if (x.candidates[i] == prefix) {
+              const uint inv_idx = ~x.candidates[kPairCandidates + i];
+              if ((inv_idx & inv_mask) == inv_prefix)
+                atomic_fetch_add_explicit(&x.histogram[(inv_idx >> shift) & (bins - 1u)], 1u, memory_order_relaxed);
+            }
+          }
+          threadgroup_barrier(mem_flags::mem_threadgroup);
+          indexer_threshold(x, bins, idx_wanted, tid, lane, sg);
+          inv_prefix |= x.threshold[0] << shift;
+          inv_mask |= (bins - 1u) << shift;
+          idx_wanted = x.threshold[1];
+          idx_all = x.threshold[2] != 0u;
+        }
+      }
+
+      // Ensure provisional `bits[w]` writes from Scan 2 are visible before atomic OR updates.
+      threadgroup_barrier(mem_flags::mem_device);
+      device atomic_uint *atomic_bits = reinterpret_cast<device atomic_uint *>(bits);
+      for (uint i = tid; i < cand_cnt; i += kSelectThreads) {
+        const uint v = x.candidates[i] & prefix_mask;
+        bool take = (v > prefix);
+        if (!take && v == prefix) {
+          if (all) {
+            take = true;
+          } else {
+            const uint inv_idx = ~x.candidates[kPairCandidates + i];
+            take = (inv_idx & inv_mask) >= inv_prefix;
+          }
+        }
+        if (take) {
+          const uint b = x.candidates[kPairCandidates + i];
+          atomic_fetch_or_explicit(&atomic_bits[b >> 5u], 1u << (b & 31u), memory_order_relaxed);
+        }
+      }
+      return;
+    }
+
+    // Fallback when bin_cnt > 768: histogram bits 15..5 (+ gather up to kCandidates if <= 1536).
+    {
       const bool do_gather = bin_cnt <= kCandidates;
       for (uint i = tid; i < kBins; i += kSelectThreads)
         atomic_store_explicit(&x.histogram[i], 0u, memory_order_relaxed);
@@ -759,7 +945,6 @@ inline void indexer_select_row(device const float *s, uint complete, uint words,
   // Each simdgroup writes a run of whole words, a ballot of 32 consecutive
   // scores each. Unless every score equal to the threshold is taken, a pass
   // first counts each run's, so that the earliest are.
-  constexpr uint kSimdgroups = kSelectThreads / 32;
   const uint per = (words + kSimdgroups - 1) / kSimdgroups;
   const uint w0 = min(sg * per, words), w1 = min(w0 + per, words);
   uint before = 0;
