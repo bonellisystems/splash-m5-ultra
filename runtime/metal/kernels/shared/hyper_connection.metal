@@ -1153,80 +1153,42 @@ inline void hyper_moe_combine_norm_loaded_plain8_row(
   const uint width = kStreams * kNormHidden;
 
   // 1. Fuse moe_combine directly into registers (0-bit exact BF16 match to moe_combine_vec8; 0 barriers).
+  // Lean 3-way 6-load bursts keep peak vector regs at 20 (matching combine_norm's high Apple10 occupancy).
   float4 b[kVecs];
   const ulong route_base = ulong(row) * mp.routes_per_row;
   if (mp.routes_per_row == 9u && kVecs == 2u) {
     const uint g_lane = (lane < 9u) ? route_rows[route_base + lane] : ~0u;
     const float w_lane = (lane < 9u) ? routing_weights[route_base + lane] : 0.0f;
-    const uint g0 = simd_broadcast(g_lane, ushort(0));
-    const uint g1 = simd_broadcast(g_lane, ushort(1));
-    const uint g2 = simd_broadcast(g_lane, ushort(2));
-    const uint g3 = simd_broadcast(g_lane, ushort(3));
-    const uint g4 = simd_broadcast(g_lane, ushort(4));
-    const uint g5 = simd_broadcast(g_lane, ushort(5));
-    const uint g6 = simd_broadcast(g_lane, ushort(6));
-    const uint g7 = simd_broadcast(g_lane, ushort(7));
-    const uint g8 = simd_broadcast(g_lane, ushort(8));
-    const float rw0 = simd_broadcast(w_lane, ushort(0));
-    const float rw1 = simd_broadcast(w_lane, ushort(1));
-    const float rw2 = simd_broadcast(w_lane, ushort(2));
-    const float rw3 = simd_broadcast(w_lane, ushort(3));
-    const float rw4 = simd_broadcast(w_lane, ushort(4));
-    const float rw5 = simd_broadcast(w_lane, ushort(5));
-    const float rw6 = simd_broadcast(w_lane, ushort(6));
-    const float rw7 = simd_broadcast(w_lane, ushort(7));
-    const float rw8 = simd_broadcast(w_lane, ushort(8));
     const uint c0 = tid * 4u;
     const uint c1 = (tid + kRowThreads) * 4u;
     const bfloat4 zbf = bfloat4(bfloat(0.0f));
-    // Hoist all 18 cold DRAM bfloat4 loads (9 scattered expert rows x 2 vecs) for maximum DRAM MLP.
-    const bfloat4 e0_0 =
-        (g0 != ~0u) ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g0) * kNormHidden + c0) : zbf;
-    const bfloat4 e0_1 =
-        (g0 != ~0u) ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g0) * kNormHidden + c1) : zbf;
-    const bfloat4 e1_0 =
-        (g1 != ~0u) ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g1) * kNormHidden + c0) : zbf;
-    const bfloat4 e1_1 =
-        (g1 != ~0u) ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g1) * kNormHidden + c1) : zbf;
-    const bfloat4 e2_0 =
-        (g2 != ~0u) ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g2) * kNormHidden + c0) : zbf;
-    const bfloat4 e2_1 =
-        (g2 != ~0u) ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g2) * kNormHidden + c1) : zbf;
-    const bfloat4 e3_0 =
-        (g3 != ~0u) ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g3) * kNormHidden + c0) : zbf;
-    const bfloat4 e3_1 =
-        (g3 != ~0u) ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g3) * kNormHidden + c1) : zbf;
-    const bfloat4 e4_0 =
-        (g4 != ~0u) ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g4) * kNormHidden + c0) : zbf;
-    const bfloat4 e4_1 =
-        (g4 != ~0u) ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g4) * kNormHidden + c1) : zbf;
-    const bfloat4 e5_0 =
-        (g5 != ~0u) ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g5) * kNormHidden + c0) : zbf;
-    const bfloat4 e5_1 =
-        (g5 != ~0u) ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g5) * kNormHidden + c1) : zbf;
-    const bfloat4 e6_0 =
-        (g6 != ~0u) ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g6) * kNormHidden + c0) : zbf;
-    const bfloat4 e6_1 =
-        (g6 != ~0u) ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g6) * kNormHidden + c1) : zbf;
-    const bfloat4 e7_0 =
-        (g7 != ~0u) ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g7) * kNormHidden + c0) : zbf;
-    const bfloat4 e7_1 =
-        (g7 != ~0u) ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g7) * kNormHidden + c1) : zbf;
-    const bfloat4 e8_0 =
-        (g8 != ~0u) ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g8) * kNormHidden + c0) : zbf;
-    const bfloat4 e8_1 =
-        (g8 != ~0u) ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g8) * kNormHidden + c1) : zbf;
     float4 b0 = float4(0.0f);
     float4 b1 = float4(0.0f);
-    if (g0 != ~0u) { b0 = fma(rw0, float4(e0_0), b0); b1 = fma(rw0, float4(e0_1), b1); }
-    if (g1 != ~0u) { b0 = fma(rw1, float4(e1_0), b0); b1 = fma(rw1, float4(e1_1), b1); }
-    if (g2 != ~0u) { b0 = fma(rw2, float4(e2_0), b0); b1 = fma(rw2, float4(e2_1), b1); }
-    if (g3 != ~0u) { b0 = fma(rw3, float4(e3_0), b0); b1 = fma(rw3, float4(e3_1), b1); }
-    if (g4 != ~0u) { b0 = fma(rw4, float4(e4_0), b0); b1 = fma(rw4, float4(e4_1), b1); }
-    if (g5 != ~0u) { b0 = fma(rw5, float4(e5_0), b0); b1 = fma(rw5, float4(e5_1), b1); }
-    if (g6 != ~0u) { b0 = fma(rw6, float4(e6_0), b0); b1 = fma(rw6, float4(e6_1), b1); }
-    if (g7 != ~0u) { b0 = fma(rw7, float4(e7_0), b0); b1 = fma(rw7, float4(e7_1), b1); }
-    if (g8 != ~0u) { b0 = fma(rw8, float4(e8_0), b0); b1 = fma(rw8, float4(e8_1), b1); }
+#pragma unroll
+    for (uint grp = 0u; grp < 3u; ++grp) {
+      const uint r0 = grp * 3u;
+      const uint g0 = simd_broadcast(g_lane, ushort(r0 + 0u));
+      const uint g1 = simd_broadcast(g_lane, ushort(r0 + 1u));
+      const uint g2 = simd_broadcast(g_lane, ushort(r0 + 2u));
+      const float rw0 = simd_broadcast(w_lane, ushort(r0 + 0u));
+      const float rw1 = simd_broadcast(w_lane, ushort(r0 + 1u));
+      const float rw2 = simd_broadcast(w_lane, ushort(r0 + 2u));
+      const bfloat4 e0_0 =
+          (g0 != ~0u) ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g0) * kNormHidden + c0) : zbf;
+      const bfloat4 e0_1 =
+          (g0 != ~0u) ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g0) * kNormHidden + c1) : zbf;
+      const bfloat4 e1_0 =
+          (g1 != ~0u) ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g1) * kNormHidden + c0) : zbf;
+      const bfloat4 e1_1 =
+          (g1 != ~0u) ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g1) * kNormHidden + c1) : zbf;
+      const bfloat4 e2_0 =
+          (g2 != ~0u) ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g2) * kNormHidden + c0) : zbf;
+      const bfloat4 e2_1 =
+          (g2 != ~0u) ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g2) * kNormHidden + c1) : zbf;
+      if (g0 != ~0u) { b0 = fma(rw0, float4(e0_0), b0); b1 = fma(rw0, float4(e0_1), b1); }
+      if (g1 != ~0u) { b0 = fma(rw1, float4(e1_0), b0); b1 = fma(rw1, float4(e1_1), b1); }
+      if (g2 != ~0u) { b0 = fma(rw2, float4(e2_0), b0); b1 = fma(rw2, float4(e2_1), b1); }
+    }
     b[0] = float4(bfloat4(b0));
     b[1] = float4(bfloat4(b1));
   } else {

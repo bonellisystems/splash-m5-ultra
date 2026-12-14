@@ -2252,8 +2252,8 @@ int stagedTiles(MetalBackend &backend, const char *metallib) {
   return failures;
 }
 
-// Wave 20A: Verify PLAIN8 MoE BM=64 (4-SG) and BM=128 (8-SG) true tile grouping, 2-row unrolled plain8_moe_gather,
-// single-pass BM=128xBN=128 plain8_moe_gate_up_g4_m128, and barrier-free register-folded plain8_moe_down_g4_fast_m{64,128}
+// Wave 20A-v2: Verify zero-spill 4-SG single-acc PLAIN8 MoE BM=64 and BM=128 true tile grouping, 2-row unrolled
+// plain8_moe_gather, L1-warm reversed-half2 plain8_moe_gate_up_g4_m128, and plain8_moe_down_g4_fast_m{64,128}
 // across full & ragged tile heights (<=32, 33..64, 65..127, 128) against CPU reference and 0-bit m64==m128 parity.
 int plain8MoeM64M128Test(MetalBackend &backend) {
   if (kShape.selectionBias || kShape.sharedSlices != 1u || !kShape.sharedGate) return 0;

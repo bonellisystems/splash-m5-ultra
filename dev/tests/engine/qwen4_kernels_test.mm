@@ -2590,8 +2590,8 @@ Plain8Fixture makePlain8Fixture(MetalBackend &backend, std::mt19937 &rng, uint32
   return f;
 }
 
-// Wave 20A: Verify 8-SG wide dense PLAIN8 NAX tiles (64x128, 128x128, 256x64) against 4-SG 128x64 reference
-// across full & ragged row counts and all 4 epilogues (a, r, g, l), plus ops::Linear::add dispatch routing.
+// Wave 20A-v2: Verify single-acc zero-spill wide dense PLAIN8 NAX tiles (4-SG 64x128 & 8-SG 128x128) against
+// 4-SG 128x64 reference across full & ragged row counts (including tail <= 64 and > 64) and all 4 epilogues (a, r, g, l).
 void plain8DenseWideTest(MetalBackend &backend) {
   std::mt19937 rng(20261);
   constexpr uint32_t kK = 512u;
@@ -2638,119 +2638,59 @@ void plain8DenseWideTest(MetalBackend &backend) {
               "): dispatched and 0-bit match to 128x64");
   };
 
-  // 64x128 (M >= 256, N=2048 -> 16*10 = 160 TGs @ M=640; ragged M=645)
+  // 4-SG 64x128 (M >= 256, N=2048 -> 16*10 = 160 TGs @ M=640; ragged M=645)
   checkShape(2048u, 640u, "plain8_gemm_64x128_a", ops::LinearEpilogue::None, 'a');
   checkShape(2048u, 645u, "plain8_gemm_64x128_r", ops::LinearEpilogue::Residual, 'r');
-  // 128x128 (M >= 512, N=4096 -> 32*5 = 160 TGs @ M=640; ragged M=650)
-  checkShape(4096u, 640u, "plain8_gemm_128x128_a", ops::LinearEpilogue::None, 'a');
-  checkShape(4096u, 650u, "plain8_gemm_128x128_g", ops::LinearEpilogue::UpWithGate, 'g');
-  // 256x64 (M >= 1024, N=4096 -> 64*4 = 256 >= 240 TGs @ M=1024; ragged M=1050)
-  checkShape(4096u, 1024u, "plain8_gemm_256x64_a", ops::LinearEpilogue::None, 'a');
-  checkShape(4096u, 1050u, "plain8_gemm_256x64_l", ops::LinearEpilogue::HyperLow, 'l');
+  // 8-SG single-acc 128x128 (M >= 512, N=4096 -> 32*10 = 320 TGs @ M=1280; tail<=64 M=1300; tail>64 M=1365; g @ M=1290)
+  checkShape(4096u, 1280u, "plain8_gemm_128x128_a", ops::LinearEpilogue::None, 'a');
+  checkShape(4096u, 1300u, "plain8_gemm_128x128_a", ops::LinearEpilogue::None, 'a');
+  checkShape(4096u, 1290u, "plain8_gemm_128x128_g", ops::LinearEpilogue::UpWithGate, 'g');
+  checkShape(4096u, 1365u, "plain8_gemm_128x128_l", ops::LinearEpilogue::HyperLow, 'l');
 }
 
-// Wave 20A: Verify barrier-free s4_64x64 / s4_128x64, prefill s4_128x64_split2 + split_reduce_l_q8 (fused k256
-// quantize), and 8-SG plain8_hmix_128x64 / plain8_hmix_q8_128x64 against 4-SG 64x64 references.
+// Wave 20A-v2: Verify zero-spill 4-SG s4_64x64_l and upgraded 4-SG 16B-uint4 plain8_hmix_q8_64x64
+// (both full tiles and ragged tails <= 32 and > 32) bit-for-bit against 32x64 references.
 void plain8HyperDownUpTest(MetalBackend &backend) {
   std::mt19937 rng(20262);
   constexpr uint32_t kHiddenLocal = 2048u, kKDown = 8192u, kRankLocal = 256u;
   const ops::Linear linear(backend.capabilities(), ops::Int8Activations::On, ops::StepKind::Prefill);
 
-  // 1. s4_128x64 (non-split) vs s4_64x64 AND s4_128x64_split2 + plain8_split_reduce_l_q8 vs s4_64x64_l + k256 quant.
+  // 1. 4-SG single-acc s4_64x64_l via ops::Linear::add vs s4_32x64_l (0-bit exact).
   {
-    const uint32_t rows = 1605u; // ragged > 1536 -> triggers split2 + split_reduce_l_q8!
+    const uint32_t rows64 = 2605u; // ragged, cols64 * rt64 = 4 * 41 = 164 >= 160 -> s4_64x64_l
     const Plain8Fixture down = makePlain8Fixture(backend, rng, kRankLocal, kKDown);
-    const ops::LinearPlan plan = linear.plan(down.projection, rows, ops::LinearEpilogue::HyperLow);
+    const ops::LinearPlan plan = linear.plan(down.projection, rows64, ops::LinearEpilogue::HyperLow);
     const uint32_t storage = plan.storageRows();
     const MetalBuffer input = upload(backend, bf16s(randoms(rng, uint64_t{storage} * kKDown, 0.75f)));
-    const ops::LinearScratchSize ss = linear.scratchSize(down.projection.shape(), rows);
+    const ops::LinearScratchSize ss = linear.scratchSize(down.projection.shape(), rows64);
     const ops::LinearScratch ls{scratch(backend, std::max<uint64_t>(ss.input, 16)),
                                 scratch(backend, std::max<uint64_t>(ss.sums, 16)),
                                 scratch(backend, std::max<uint64_t>(ss.partials, 16)),
                                 scratch(backend, std::max<uint64_t>(ss.counters, 16))};
-    MetalBuffer outSplit2 = scratch(backend, uint64_t{storage} * kRankLocal * 2u);
-    MetalBuffer outQ8Codes = scratch(backend, uint64_t{storage} * kRankLocal);
-    MetalBuffer outQ8Scales = scratch(backend, uint64_t{storage} * 4u);
-    MetalBuffer outS4_128 = scratch(backend, uint64_t{storage} * kRankLocal * 2u);
-    MetalBuffer outS4_64 = scratch(backend, uint64_t{storage} * kRankLocal * 2u);
-    MetalBuffer refQ8Codes = scratch(backend, uint64_t{storage} * kRankLocal);
-    MetalBuffer refQ8Scales = scratch(backend, uint64_t{storage} * 4u);
+    MetalBuffer outGot = scratch(backend, uint64_t{storage} * kRankLocal * 2u);
+    MetalBuffer outRef = scratch(backend, uint64_t{storage} * kRankLocal * 2u);
 
-    CommandGraph gSplit;
-    const ops::PreparedInput prep = linear.add(
-        gSplit,
-        {.input = input, .output = outSplit2, .scratch = ls, .outQ8Codes = outQ8Codes, .outQ8Scales = outQ8Scales},
-        down.projection, plan);
-    bool sawSplit2 = false, sawReduceQ8 = false;
-    for (const auto &d : gSplit.dispatches()) {
-      sawSplit2 |= (d.pipelineName == "plain8_gemm_s4_128x64_split2");
-      sawReduceQ8 |= (d.pipelineName == "plain8_split_reduce_l_q8");
-    }
-    run(backend, gSplit);
-    check(sawSplit2 && sawReduceQ8 && prep.layout == ops::LinearInput::PrefillInt8 && prep.source.sameView(outSplit2),
-          "plain8 hyper.down M=1605: dispatches s4_128x64_split2 + split_reduce_l_q8 and returns prepared output");
+    CommandGraph gGot;
+    static_cast<void>(linear.add(gGot, {.input = input, .output = outGot, .scratch = ls}, down.projection, plan));
+    bool sawS4_64 = false;
+    for (const auto &d : gGot.dispatches()) sawS4_64 |= (d.pipelineName == "plain8_gemm_s4_64x64_l");
+    run(backend, gGot);
 
-    // Compare direct s4_128x64_l and s4_64x64_l on the same s4 codes/scales in ls.
-    const uint32_t cols64 = kRankLocal / 64u;
-    const uint32_t rt128 = (rows + 127u) / 128u, rt64 = (rows + 63u) / 64u;
-    CommandGraph gDirect;
-    gDirect.add("plain8_gemm_s4_128x64_l",
-                {ls.input, ls.sums, down.segment.plane0, down.segment.meta, outS4_128, outS4_128},
-                Plain8GemmParams{kKDown, rows, kRankLocal, 0u, kKDown, kRankLocal, 1u,
-                                 HYPER_CONNECTION_MAXIMUM_STREAMS},
-                {cols64 * rt128, 1u, 1u}, {256, 1, 1});
-    gDirect.add("plain8_gemm_s4_64x64_l",
-                {ls.input, ls.sums, down.segment.plane0, down.segment.meta, outS4_64, outS4_64},
-                Plain8GemmParams{kKDown, rows, kRankLocal, 0u, kKDown, kRankLocal, 1u,
-                                 HYPER_CONNECTION_MAXIMUM_STREAMS},
-                {16u, (cols64 * rt64 + 15u) / 16u, 1u}, {128, 1, 1});
-    // Reference k256 quantize of outSplit2 (must be 0-bit identical to split_reduce_l_q8's fused q8 output!).
-    gDirect.add("plain8_quantize_rows_k256", {outSplit2, refQ8Codes, refQ8Scales}, Plain8QuantParams{kRankLocal, rows},
-                {(rows + 3u) / 4u, 1u, 1u}, {128, 1, 1});
-    run(backend, gDirect);
+    const uint32_t cols64 = kRankLocal / 64u, rt32 = (rows64 + 31u) / 32u;
+    CommandGraph gRef;
+    gRef.add("plain8_gemm_s4_32x64_l",
+             {ls.input, ls.sums, down.segment.plane0, down.segment.meta, outRef, outRef},
+             Plain8GemmParams{kKDown, rows64, kRankLocal, 0u, kKDown, kRankLocal, 1u,
+                              HYPER_CONNECTION_MAXIMUM_STREAMS},
+             {16u, (cols64 * rt32 + 15u) / 16u, 1u}, {128, 1, 1});
+    run(backend, gRef);
 
-    const bool s4Exact = std::memcmp(outS4_128.contents(), outS4_64.contents(), uint64_t{rows} * kRankLocal * 2u) == 0;
-    check(s4Exact, "plain8 s4_128x64_l vs barrier-free s4_64x64_l (M=1605): 0-bit identical");
-
-    // Also verify EpNone split2 vs s4_64x64_a has strictly <= 1 BF16 ULP on every element, and EpHyperLow matches
-    // within closeBf16 (pairwise vs sequential FP32 sum can flip bfloat(v) by 1 ULP in deep negative SiLU tail)
-    // while fused k256 Q8 codes & scales are 0-bit identical to plain8_quantize_rows_k256.
-    MetalBuffer outSplitA = scratch(backend, uint64_t{storage} * kRankLocal * 2u);
-    MetalBuffer outRefA = scratch(backend, uint64_t{storage} * kRankLocal * 2u);
-    CommandGraph gA;
-    gA.add("plain8_split_reduce_a", {ls.partials, outSplitA, outSplitA, down.segment.meta},
-           Plain8SplitReduceParams{rows, kRankLocal, 0u, kRankLocal, 2u, HYPER_CONNECTION_MAXIMUM_STREAMS,
-                                   kKDown / 256u, 0u},
-           {(kRankLocal / 4u + 63u) / 64u, (rows + 3u) / 4u, 1u}, {64, 4, 1});
-    gA.add("plain8_gemm_s4_64x64_a", {ls.input, ls.sums, down.segment.plane0, down.segment.meta, outRefA, outRefA},
-           Plain8GemmParams{kKDown, rows, kRankLocal, 0u, kKDown, kRankLocal, 1u, HYPER_CONNECTION_MAXIMUM_STREAMS},
-           {16u, (cols64 * rt64 + 15u) / 16u, 1u}, {128, 1, 1});
-    run(backend, gA);
-
-    const auto bf16Ulp = [](uint16_t a, uint16_t b) -> int {
-      const auto ord = [](uint16_t u) -> int { return (u & 0x8000u) ? -int(u & 0x7FFFu) : int(u); };
-      return std::abs(ord(a) - ord(b));
-    };
-    const auto *gotA = static_cast<const uint16_t *>(outSplitA.contents());
-    const auto *refA = static_cast<const uint16_t *>(outRefA.contents());
-    size_t badA = 0;
-    for (size_t i = 0; i < size_t{rows} * kRankLocal; ++i)
-      if (bf16Ulp(gotA[i], refA[i]) > 1) ++badA;
-
-    const auto *gotBf = static_cast<const uint16_t *>(outSplit2.contents());
-    const auto *refBf = static_cast<const uint16_t *>(outS4_64.contents());
-    size_t badL = 0;
-    for (size_t i = 0; i < size_t{rows} * kRankLocal; ++i)
-      if (!closeBf16(f32(gotBf[i]), f32(refBf[i]))) ++badL;
-    const bool q8Exact = std::memcmp(outQ8Codes.contents(), refQ8Codes.contents(), uint64_t{rows} * kRankLocal) == 0 &&
-                         std::memcmp(outQ8Scales.contents(), refQ8Scales.contents(), uint64_t{rows} * 4u) == 0;
-    check(badA == 0 && badL == 0 && q8Exact,
-          "plain8 s4_128x64_split2 + split_reduce_l_q8 (M=1605): <=1 ULP BF16 (EpNone), closeBf16 (EpHyperLow), 0-bit k256 Q8");
+    const bool exact = std::memcmp(outGot.contents(), outRef.contents(), uint64_t{rows64} * kRankLocal * 2u) == 0;
+    check(sawS4_64 && exact, "plain8 s4_64x64_l vs s4_32x64_l (M=2605): dispatched and 0-bit identical");
   }
 
-  // 2. 8-SG plain8_hmix_128x64 & plain8_hmix_q8_128x64 vs 4-SG 64x64 references (full & ragged rows >= 256).
-  {
-    const uint32_t rows = 305u; // ragged > 256 -> tests both full 128-row tiles and tail tile (49 rows)!
+  // 2. 4-SG 16B-uint4 plain8_hmix_q8_64x64 & plain8_hmix_64x64 vs 32x64 references (ragged tails <= 32 and > 32).
+  for (const uint32_t rows : {525u, 555u}) { // 525 = 8*64+13 (tail<=32), 555 = 8*64+43 (tail>32)
     const Plain8Fixture up = makePlain8Fixture(backend, rng, kHiddenLocal * kStreams, kRankLocal);
     const ops::LinearPlan upPlan = linear.plan(up.projection, rows);
     const uint32_t storage = upPlan.storageRows();
@@ -2765,52 +2705,41 @@ void plain8HyperDownUpTest(MetalBackend &backend) {
                                 scratch(backend, std::max<uint64_t>(ss.partials, 16)),
                                 scratch(backend, std::max<uint64_t>(ss.counters, 16))};
 
-    // Quantize normalized streams into s4 codes/scales for hmix_q8.
     CommandGraph gPrep;
     gPrep.add("plain8_quantize_rows_s4", {normalized, normCodes, normScales},
               Plain8QuantParams{kHiddenLocal * kStreams, rows}, {rows, 1u, 1u}, {128, 1, 1});
     run(backend, gPrep);
 
-    MetalBuffer outBf128 = scratch(backend, uint64_t{storage} * kHiddenLocal * 2u);
     MetalBuffer outBf64 = scratch(backend, uint64_t{storage} * kHiddenLocal * 2u);
-    MetalBuffer outQ8_128 = scratch(backend, uint64_t{storage} * kHiddenLocal * 2u);
+    MetalBuffer outBf32 = scratch(backend, uint64_t{storage} * kHiddenLocal * 2u);
     MetalBuffer outQ8_64 = scratch(backend, uint64_t{storage} * kHiddenLocal * 2u);
+    MetalBuffer outQ8_32 = scratch(backend, uint64_t{storage} * kHiddenLocal * 2u);
 
     CommandGraph gHmix;
-    linear.addHyperUpMix(gHmix, {.input = low, .output = outBf128, .residual = normalized, .scratch = ls},
+    linear.addHyperUpMix(gHmix, {.input = low, .output = outBf64, .residual = normalized, .scratch = ls},
                          up.projection, upPlan, kHiddenLocal, kStreams);
-    linear.addHyperUpMix(gHmix, {.input = low, .output = outQ8_128, .residual = normCodes, .scratch = ls},
+    linear.addHyperUpMix(gHmix, {.input = low, .output = outQ8_64, .residual = normCodes, .scratch = ls},
                          up.projection, upPlan, kHiddenLocal, kStreams, {}, {}, normScales);
-    bool sawBf128 = false, sawQ8_128 = false;
+    bool sawBf64 = false, sawQ8_64 = false;
     for (const auto &d : gHmix.dispatches()) {
-      sawBf128 |= (d.pipelineName == "plain8_hmix_128x64");
-      sawQ8_128 |= (d.pipelineName == "plain8_hmix_q8_128x64");
+      sawBf64 |= (d.pipelineName == "plain8_hmix_64x64");
+      sawQ8_64 |= (d.pipelineName == "plain8_hmix_q8_64x64");
     }
-    const uint32_t cols64 = kHiddenLocal / 64u, rt64 = (rows + 63u) / 64u;
-    gHmix.add("plain8_hmix_64x64", {ls.input, ls.sums, up.segment.plane0, up.segment.meta, outBf64, normalized},
+    const uint32_t cols64 = kHiddenLocal / 64u, rt32 = (rows + 31u) / 32u;
+    gHmix.add("plain8_hmix_32x64", {ls.input, ls.sums, up.segment.plane0, up.segment.meta, outBf32, normalized},
               Plain8GemmParams{kRankLocal, rows, kHiddenLocal, 0u, kRankLocal, kHiddenLocal, 1u, kStreams},
-              {16u, (cols64 * rt64 + 15u) / 16u, 1u}, {128, 1, 1});
-    gHmix.add("plain8_hmix_q8_64x64",
-              {ls.input, ls.sums, up.segment.plane0, up.segment.meta, outQ8_64, normCodes, normScales},
+              {16u, (cols64 * rt32 + 15u) / 16u, 1u}, {128, 1, 1});
+    gHmix.add("plain8_hmix_q8_32x64",
+              {ls.input, ls.sums, up.segment.plane0, up.segment.meta, outQ8_32, normCodes, normScales},
               Plain8GemmParams{kRankLocal, rows, kHiddenLocal, 0u, kRankLocal, kHiddenLocal, 1u, kStreams},
-              {16u, (cols64 * rt64 + 15u) / 16u, 1u}, {128, 1, 1});
+              {16u, (cols64 * rt32 + 15u) / 16u, 1u}, {128, 1, 1});
     run(backend, gHmix);
 
-    const auto bf16Ulp = [](uint16_t a, uint16_t b) -> int {
-      const auto ord = [](uint16_t u) -> int { return (u & 0x8000u) ? -int(u & 0x7FFFu) : int(u); };
-      return std::abs(ord(a) - ord(b));
-    };
-    const auto checkBf16Ulp1 = [&](const MetalBuffer &a, const MetalBuffer &b, size_t count) -> bool {
-      const auto *x = static_cast<const uint16_t *>(a.contents());
-      const auto *y = static_cast<const uint16_t *>(b.contents());
-      for (size_t i = 0; i < count; ++i)
-        if (bf16Ulp(x[i], y[i]) > 1) return false;
-      return true;
-    };
-    const bool bfMatch = checkBf16Ulp1(outBf128, outBf64, size_t{rows} * kHiddenLocal);
-    const bool q8Match = checkBf16Ulp1(outQ8_128, outQ8_64, size_t{rows} * kHiddenLocal);
-    check(sawBf128 && bfMatch, "plain8_hmix_128x64 vs 64x64 (M=305): dispatched and <=1 ULP BF16");
-    check(sawQ8_128 && q8Match, "plain8_hmix_q8_128x64 vs 64x64 (M=305): dispatched and <=1 ULP BF16");
+    const bool bfMatch = std::memcmp(outBf64.contents(), outBf32.contents(), uint64_t{rows} * kHiddenLocal * 2u) == 0;
+    const bool q8Match = std::memcmp(outQ8_64.contents(), outQ8_32.contents(), uint64_t{rows} * kHiddenLocal * 2u) == 0;
+    check(sawBf64 && bfMatch, "plain8_hmix_64x64 vs 32x64 (M=" + std::to_string(rows) + "): dispatched and 0-bit exact");
+    check(sawQ8_64 && q8Match,
+          "plain8_hmix_q8_64x64 (16B uint4) vs 32x64 (M=" + std::to_string(rows) + "): dispatched and 0-bit exact");
   }
 }
 

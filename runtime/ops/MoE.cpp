@@ -582,23 +582,22 @@ void addPlain8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, con
             {tiles, (hidden + 511u) / 512u, 1u}, {256, 1, 1});
   if ((group.tile_rows == 64u || group.tile_rows == 128u) && intermediate == 512u &&
       group.gate_up_columns == intermediate / 128u) {
-    // Zero-intermediate fused BN=128 gate+up+g4-quantize -> barrier-free register-folded g4 down.
-    // At rows >= 2048 (tile_rows=128): true 8-SG BM=128x128 gate_up + 8-SG BM=128x64 down (halves expert weight reads!).
+    // Zero-spill 4-SG single-acc BN=128 gate+up+g4-quantize -> zero-spill 4-SG single-acc g4 down.
+    // At rows >= 2048 (tile_rows=128): 2 x 64-row halves per TG halve expert tiles & keep weights L1/L2-warm!
     const bool m128 = group.tile_rows == 128u;
-    const uint32_t threads = m128 ? 256u : 128u;
     graph.add(m128 ? "plain8_moe_gate_up_g4_m128" : "plain8_moe_gate_up_g4_m64",
               {scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount, gateSw0, gateSmeta, upSw0, upSmeta,
                scratch.expertIntermediate, weights.slotTable, weights.expertScales},
               Plain8MoeParams{hidden, intermediate, shape.experts, floorSlots, chunkSlots, MOE_TILES_ALL, routes,
                               shape.sharedSlices},
-              {group.gate_up_columns, tiles, 1u}, gateUpGrid, {threads, 1, 1});
+              {group.gate_up_columns, tiles, 1u}, gateUpGrid, {128, 1, 1});
     graph.addresses(weights.chunks.planes());
     graph.add(m128 ? "plain8_moe_down_g4_fast_m128" : "plain8_moe_down_g4_fast_m64",
               {scratch.expertIntermediate, scratch.tileDescriptors, scratch.tileCount, downSw0, downSmeta,
                scratch.expertOutput, weights.slotTable, weights.expertScales},
               Plain8MoeParams{intermediate, hidden, shape.experts, floorSlots, chunkSlots, MOE_TILES_ALL, routes,
                               shape.sharedSlices},
-              {group.down_columns, tiles, 1u}, downGrid, {threads, 1, 1});
+              {group.down_columns, tiles, 1u}, downGrid, {128, 1, 1});
     graph.addresses(weights.chunks.planes());
     return;
   }
