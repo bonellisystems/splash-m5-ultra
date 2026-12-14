@@ -39,7 +39,7 @@ DEFAULT_QUEUE_SIZE = 32
 # says otherwise (ExecutionLimits::defaultLanes), and the most it can
 # (SPLASH_MAXIMUM_BATCH_WIDTH).
 DEFAULT_CONCURRENT_REQUESTS = 4
-MAX_CONCURRENT_REQUESTS = 384
+MAX_CONCURRENT_REQUESTS = 448
 # The port both commands serve on unless --port names another, or for the
 # launcher SPLASH_PORT does.
 DEFAULT_PORT = 8000

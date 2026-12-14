@@ -45,10 +45,16 @@ std::string hyperNormKernel(bool quarters, uint32_t hidden, bool combines) {
 }
 
 void HyperConnection::addInit(metal::CommandGraph &graph, metal::MetalBuffer embedding, metal::MetalBuffer streams,
-                              HyperShape shape, uint32_t rows) {
+                              HyperShape shape, uint32_t rows, bool bf16Streams) {
   requireShape(shape);
   requireBytes(embedding, bfloat16Bytes(rows, shape.hidden), "hyper-connection embedding");
-  requireBytes(streams, streamBytes(shape, rows), "hyper-connection streams");
+  requireBytes(streams, bf16Streams ? bfloat16Bytes(rows, shape.width()) : streamBytes(shape, rows),
+               "hyper-connection streams");
+  if (bf16Streams && shape.hidden % 4u == 0u) {
+    graph.add("hyper_connection_init_bf16", {std::move(embedding), std::move(streams)}, hyperParams(shape, rows),
+              {rows, groups(shape.hidden / 4u), 1}, {kThreads, 1, 1});
+    return;
+  }
   graph.add("hyper_connection_init", {std::move(embedding), std::move(streams)}, hyperParams(shape, rows),
             {rows, groups(shape.hidden), 1}, {kThreads, 1, 1});
 }
@@ -122,13 +128,16 @@ PreparedInput HyperConnection::addNormPlain8(metal::CommandGraph &graph, metal::
                                              const NormWeights &norm, metal::MetalBuffer inject,
                                              metal::MetalBuffer normalized, metal::MetalBuffer weights,
                                              HyperShape shape, uint32_t rows, LinearScratch scratch,
-                                             metal::MetalBuffer branch) {
+                                             metal::MetalBuffer branch, bool q8Only, bool bf16Streams) {
   requireShape(shape);
   if (shape.streams != HYPER_CONNECTION_MAXIMUM_STREAMS || !hyper_connection_norm_compiled(shape.hidden))
     throw std::invalid_argument("no hyper-connection norm kernel for the shape");
   if (!norm.float32) throw std::invalid_argument("the hyper-connection norm is not F32");
+  if (bf16Streams && shape.hidden != 2048u)
+    throw std::invalid_argument("bf16 streams require hidden 2048");
   const bool injects = static_cast<bool>(inject), combines = static_cast<bool>(branch);
-  requireBytes(streams, streamBytes(shape, rows), "hyper-connection streams");
+  requireBytes(streams, bf16Streams ? bfloat16Bytes(rows, shape.width()) : streamBytes(shape, rows),
+               "hyper-connection streams");
   requireBytes(norm.buffer, norm.bytes(shape.width()), "hyper-connection norm");
   requireBytes(normalized, bfloat16Bytes(rows, shape.width()), "hyper-connection normalized");
   requireBytes(scratch.input, uint64_t{rows} * shape.width(), "plain8 hyper codes");
@@ -145,9 +154,11 @@ PreparedInput HyperConnection::addNormPlain8(metal::CommandGraph &graph, metal::
                                            combines ? branch : norm.buffer,
                                            scratch.input,
                                            scratch.sums};
-  const bool quarters = injects && rows <= HYPER_CONNECTION_NORM_QUARTER_ROWS;
+  const bool quarters = !q8Only && injects && rows <= HYPER_CONNECTION_NORM_QUARTER_ROWS;
+  const bool useQ8Only = q8Only && !quarters && shape.hidden == 2048u;
   const std::string kernel = std::string(combines ? "hyper_connection_combine_norm_" : "hyper_connection_norm_") +
-                             (quarters ? "quarters_plain8_" : "loaded_plain8_") + std::to_string(shape.hidden);
+                             (quarters ? "quarters_plain8_" : (useQ8Only ? "loaded_plain8_q8only_" : "loaded_plain8_")) +
+                             (bf16Streams ? "bf16_" : "") + std::to_string(shape.hidden);
   graph.add(kernel, std::move(bindings), hyperParams(shape, rows, injects), {rows, 1, 1},
             {quarters ? HYPER_CONNECTION_NORM_QUARTER_THREADS : kThreads, 1, 1});
   return {std::move(normalized), LinearInput::PrefillInt8};
@@ -157,13 +168,14 @@ PreparedInput HyperConnection::addMoeCombineNormPlain8(
     metal::CommandGraph &graph, metal::MetalBuffer streams, const NormWeights &norm, metal::MetalBuffer inject,
     metal::MetalBuffer normalized, metal::MetalBuffer weights, HyperShape shape, uint32_t rows, LinearScratch scratch,
     metal::MetalBuffer expertOutput, metal::MetalBuffer routeRows, metal::MetalBuffer routingWeights,
-    uint32_t routesPerRow) {
+    uint32_t routesPerRow, bool q8Only, bool bf16Streams) {
   requireShape(shape);
   if (shape.streams != HYPER_CONNECTION_MAXIMUM_STREAMS || shape.hidden != 2048u || !routesPerRow)
     throw std::invalid_argument("no fused MoE hyper-connection norm kernel for the shape");
   if (!norm.float32) throw std::invalid_argument("the hyper-connection norm is not F32");
   const bool injects = static_cast<bool>(inject);
-  requireBytes(streams, streamBytes(shape, rows), "hyper-connection streams");
+  requireBytes(streams, bf16Streams ? bfloat16Bytes(rows, shape.width()) : streamBytes(shape, rows),
+               "hyper-connection streams");
   requireBytes(norm.buffer, norm.bytes(shape.width()), "hyper-connection norm");
   requireBytes(normalized, bfloat16Bytes(rows, shape.width()), "hyper-connection normalized");
   requireBytes(weights, weightBytes(shape, rows), "hyper-connection weight");
@@ -185,11 +197,17 @@ PreparedInput HyperConnection::addMoeCombineNormPlain8(
                                            std::move(routingWeights),
                                            scratch.input,
                                            scratch.sums};
-  const bool quarters = injects && rows <= HYPER_CONNECTION_NORM_QUARTER_ROWS;
-  graph.add(quarters ? "hyper_connection_moe_combine_norm_quarters_plain8_2048"
-                     : "hyper_connection_moe_combine_norm_loaded_plain8_2048",
-            std::move(bindings), HyperConnectionMoeParams{hyperParams(shape, rows, injects), routesPerRow}, {rows, 1, 1},
-            {quarters ? HYPER_CONNECTION_NORM_QUARTER_THREADS : kThreads, 1, 1});
+  const bool quarters = !q8Only && injects && rows <= HYPER_CONNECTION_NORM_QUARTER_ROWS;
+  const char *kernel =
+      bf16Streams
+          ? (quarters ? "hyper_connection_moe_combine_norm_quarters_plain8_bf16_2048"
+                      : (q8Only ? "hyper_connection_moe_combine_norm_loaded_plain8_q8only_bf16_2048"
+                                : "hyper_connection_moe_combine_norm_loaded_plain8_bf16_2048"))
+          : (quarters ? "hyper_connection_moe_combine_norm_quarters_plain8_2048"
+                      : (q8Only ? "hyper_connection_moe_combine_norm_loaded_plain8_q8only_2048"
+                                : "hyper_connection_moe_combine_norm_loaded_plain8_2048"));
+  graph.add(kernel, std::move(bindings), HyperConnectionMoeParams{hyperParams(shape, rows, injects), routesPerRow},
+            {rows, 1, 1}, {quarters ? HYPER_CONNECTION_NORM_QUARTER_THREADS : kThreads, 1, 1});
   return {std::move(normalized), LinearInput::PrefillInt8};
 }
 
@@ -246,27 +264,37 @@ PreparedInput HyperConnection::addMix(metal::CommandGraph &graph, metal::MetalBu
 }
 
 void HyperConnection::addCombine(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer branch,
-                                 metal::MetalBuffer weights, HyperShape shape, uint32_t rows) {
+                                 metal::MetalBuffer weights, HyperShape shape, uint32_t rows, bool bf16Streams) {
   requireShape(shape);
-  requireBytes(streams, streamBytes(shape, rows), "hyper-connection streams");
+  requireBytes(streams, bf16Streams ? bfloat16Bytes(rows, shape.width()) : streamBytes(shape, rows),
+               "hyper-connection streams");
   requireBytes(branch, bfloat16Bytes(rows, shape.hidden), "hyper-connection branch");
   requireBytes(weights, weightBytes(shape, rows), "hyper-connection weight");
   if (rows >= 64 && shape.hidden % 4 == 0) {
-    graph.add("hyper_connection_combine_vec4", {std::move(streams), std::move(branch), std::move(weights)},
+    graph.add(bf16Streams ? "hyper_connection_combine_vec4_bf16" : "hyper_connection_combine_vec4",
+              {std::move(streams), std::move(branch), std::move(weights)},
               hyperParams(shape, rows), {rows, groups(shape.hidden / 4), 1}, {kThreads, 1, 1});
   } else {
-    graph.add("hyper_connection_combine", {std::move(streams), std::move(branch), std::move(weights)},
+    graph.add(bf16Streams ? "hyper_connection_combine_bf16" : "hyper_connection_combine",
+              {std::move(streams), std::move(branch), std::move(weights)},
               hyperParams(shape, rows), {rows, groups(shape.hidden), 1}, {kThreads, 1, 1});
   }
 }
 
 void HyperConnection::addStreamMean(metal::CommandGraph &graph, metal::MetalBuffer streams,
-                                    metal::MetalBuffer destination, RowRegion to, HyperShape shape, uint32_t rows) {
+                                    metal::MetalBuffer destination, RowRegion to, HyperShape shape, uint32_t rows,
+                                    bool bf16Streams) {
   requireShape(shape);
   if (!rows || uint64_t{to.column} + shape.hidden > to.stride) throw std::invalid_argument("invalid stream mean");
-  requireBytes(streams, streamBytes(shape, rows), "stream mean input");
+  requireBytes(streams, bf16Streams ? bfloat16Bytes(rows, shape.width()) : streamBytes(shape, rows),
+               "stream mean input");
   requireBytes(destination, (uint64_t{to.row} + rows) * to.stride * sizeof(uint16_t), "stream mean output");
   const HyperStreamMeanParams mean{rows, shape.hidden, shape.streams, to.row, to.stride, to.column};
+  if (bf16Streams && shape.hidden % 4u == 0u) {
+    graph.add("hyper_connection_stream_mean_bf16", {std::move(streams), std::move(destination)}, mean,
+              {rows, groups(shape.hidden / 4u), 1}, {kThreads, 1, 1});
+    return;
+  }
   graph.add("hyper_connection_stream_mean", {std::move(streams), std::move(destination)}, mean,
             {rows, groups(shape.hidden), 1}, {kThreads, 1, 1});
 }

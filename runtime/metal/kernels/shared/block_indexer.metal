@@ -379,7 +379,7 @@ kernel void block_indexer_score_wide(device const bfloat *queries [[buffer(0)]],
                                      uint tid [[thread_index_in_threadgroup]],
                                      uint lane [[thread_index_in_simdgroup]],
                                      uint sg [[simdgroup_index_in_threadgroup]]) {
-  constexpr uint kWideRows = 64u;
+  constexpr uint kWideRows = 128u;
   constexpr uint kRowsPerPass = 16u;
   constexpr uint kM = kRowsPerPass * kHeads; // 64
   constexpr uint kN = kScoreBlocks;          // 32

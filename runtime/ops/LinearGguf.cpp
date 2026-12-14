@@ -380,7 +380,9 @@ PreparedInput Linear::addPlain8(metal::CommandGraph &graph, const LinearBuffers 
                                    HYPER_CONNECTION_MAXIMUM_STREAMS},
                   {s.outputSize / 32u, 1u, 8u}, {128, 1, 1});
         if (fuseHyperLowQ8) {
-          graph.add("plain8_split_reduce_l_q8", {b.scratch.partials, output, b.scratch.input, b.scratch.sums, s.meta},
+          const metal::MetalBuffer &q8Codes = b.outQ8Codes ? b.outQ8Codes : b.scratch.input;
+          const metal::MetalBuffer &q8Scales = b.outQ8Scales ? b.outQ8Scales : b.scratch.sums;
+          graph.add("plain8_split_reduce_l_q8", {b.scratch.partials, output, q8Codes, q8Scales, s.meta},
                     Plain8SplitReduceParams{w.rows, n, s.columnOffset, s.outputSize, 8u,
                                             HYPER_CONNECTION_MAXIMUM_STREAMS, 0u, 0u},
                     {(w.rows + 3u) / 4u, 1u, 1u}, {128, 1, 1});
@@ -437,7 +439,9 @@ PreparedInput Linear::addPlain8(metal::CommandGraph &graph, const LinearBuffers 
                                  HYPER_CONNECTION_MAXIMUM_STREAMS},
                 {cols64, rowTiles, splits}, {128, 1, 1});
       if (fuseHyperLowQ8) {
-        graph.add("plain8_split_reduce_l_q8", {b.scratch.partials, output, b.scratch.input, b.scratch.sums, s.meta},
+        const metal::MetalBuffer &q8Codes = b.outQ8Codes ? b.outQ8Codes : b.scratch.input;
+        const metal::MetalBuffer &q8Scales = b.outQ8Scales ? b.outQ8Scales : b.scratch.sums;
+        graph.add("plain8_split_reduce_l_q8", {b.scratch.partials, output, q8Codes, q8Scales, s.meta},
                   Plain8SplitReduceParams{w.rows, n, s.columnOffset, s.outputSize, splits,
                                           HYPER_CONNECTION_MAXIMUM_STREAMS, pK / 256u, 0u},
                   {(w.rows + 3u) / 4u, 1u, 1u}, {128, 1, 1});
@@ -1045,7 +1049,8 @@ bool Linear::tryAddPlain8HyperDownUpMixSgM8(metal::CommandGraph &graph, const Li
 
 void Linear::addHyperUpMix(metal::CommandGraph &graph, const LinearBuffers &b, const Projection &p,
                            const LinearPlan &plan, uint32_t hidden, uint32_t streams,
-                           const metal::MetalBuffer &outCodes, const metal::MetalBuffer &outScales) const {
+                           const metal::MetalBuffer &outCodes, const metal::MetalBuffer &outScales,
+                           const metal::MetalBuffer &normScales) const {
   const LinearWorkload w = plan.workload();
   const QuantizedSegment &s = p.blocks().segments.front();
   const uint32_t k = w.matrix.inputSize;
@@ -1060,17 +1065,23 @@ void Linear::addHyperUpMix(metal::CommandGraph &graph, const LinearBuffers &b, c
                   {w.rows, 1, 1}, {128, 1, 1});
       }
     }
-    if (w.rows <= 16u && k == 256u && hidden % 32u == 0u) {
+    if (!normScales && w.rows <= 16u && k == 256u && hidden % 32u == 0u) {
       graph.add(w.rows <= 8u ? "plain8_hmix_sg_m8" : "plain8_hmix_sg_m16",
                 {b.scratch.input, b.scratch.sums, s.plane0, s.meta, b.output, b.residual},
                 Plain8GemmParams{k, w.rows, hidden, 0u, k, hidden, 1u, streams}, {hidden / 32u, 1u, 1u}, {128, 1, 1});
       return;
     }
-    const uint32_t bm = w.rows <= 32u ? 16u : w.rows >= 2048u ? 64u : 32u;
+    const uint32_t bm = w.rows <= 32u ? 16u : w.rows >= 512u ? 64u : 32u;
     const uint32_t rowTiles = (w.rows + bm - 1u) / bm;
     const metal::DispatchSize grid =
         bm >= 32u ? metal::DispatchSize{16u, (columnTiles * rowTiles + 15u) / 16u, 1u}
                   : metal::DispatchSize{columnTiles, rowTiles, 1u};
+    if (normScales) {
+      graph.add("plain8_hmix_q8_" + std::to_string(bm) + "x64",
+                {b.scratch.input, b.scratch.sums, s.plane0, s.meta, b.output, b.residual, normScales},
+                Plain8GemmParams{k, w.rows, hidden, 0u, k, hidden, 1u, streams}, grid, {128, 1, 1});
+      return;
+    }
     graph.add("plain8_hmix_" + std::to_string(bm) + "x64",
               {b.scratch.input, b.scratch.sums, s.plane0, s.meta, b.output, b.residual},
               Plain8GemmParams{k, w.rows, hidden, 0u, k, hidden, 1u, streams}, grid, {128, 1, 1});

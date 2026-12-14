@@ -472,8 +472,10 @@ PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffer
   if (prepare)
     bindings.insert(bindings.end(), {buffers.linearScratch.input, buffers.linearScratch.sums});
   const std::string name = std::string("verify_gdn_fused") + tableSuffix(input) + std::string(kernel.suffix);
-  graph.add(stateKernel(normKernel(name, buffers.mixerNorm, shape.headDimension), state.format) +
-                (most > SPLASH_GDN_NARROW_ROWS ? "_r16" : ""),
+  const std::string fullName = stateKernel(normKernel(name, buffers.mixerNorm, shape.headDimension), state.format);
+  const bool useR4 = (most <= 4u && kernel.suffix == "_vh32" && !prepare &&
+                      buffers.mixerNorm.float32 && state.format == GdnStateFormat::BFloat16);
+  graph.add(fullName + (useR4 ? "_r4" : (most > SPLASH_GDN_NARROW_ROWS ? "_r16" : "")),
             std::move(bindings), params, {shape.valueHeads, lanes, 1});
   graph.addresses(laneTable(buffers.currentStates, buffers.nextStates), true);
   if (!prepare) return {};

@@ -149,6 +149,8 @@ private:
   std::vector<const Qwen4ExpLayerWeights *> applications_;
   // The step scratch and the inputs the target makes of a step's tokens.
   Qwen4Steps steps_;
+  // Store 4x2048 hyper-connection residual streams in bf16 (FP32 compute in registers) on pure PLAIN8 non-looped targets.
+  bool bf16Streams_ = false;
 };
 
 } // namespace splash::model

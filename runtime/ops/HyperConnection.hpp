@@ -47,7 +47,7 @@ struct HyperLoopEntry final {
 struct HyperConnection final {
   // streams[r] = rows of fp32 [streams][hidden], each a copy of embedding[r].
   static void addInit(metal::CommandGraph &graph, metal::MetalBuffer embedding, metal::MetalBuffer streams,
-                      HyperShape shape, uint32_t rows);
+                      HyperShape shape, uint32_t rows, bool bf16Streams = false);
   // The normalized streams (bf16) and, with inject, the injection weights
   // (fp32 [rows][streams]), of a shape its kernels are compiled for
   // (hyper_connection_norm_compiled). With `branch`, the streams first take
@@ -67,14 +67,16 @@ struct HyperConnection final {
   static PreparedInput addNormPlain8(metal::CommandGraph &graph, metal::MetalBuffer streams, const NormWeights &norm,
                                      metal::MetalBuffer inject, metal::MetalBuffer normalized,
                                      metal::MetalBuffer weights, HyperShape shape, uint32_t rows,
-                                     LinearScratch scratch, metal::MetalBuffer branch = {});
+                                     LinearScratch scratch, metal::MetalBuffer branch = {}, bool q8Only = false,
+                                     bool bf16Streams = false);
   // Fused MoE combine (zero residual) + hyper-connection combine + RMSNorm + per-stream PLAIN8 INT8 quantization.
   static PreparedInput addMoeCombineNormPlain8(metal::CommandGraph &graph, metal::MetalBuffer streams,
                                                const NormWeights &norm, metal::MetalBuffer inject,
                                                metal::MetalBuffer normalized, metal::MetalBuffer weights,
                                                HyperShape shape, uint32_t rows, LinearScratch scratch,
                                                metal::MetalBuffer expertOutput, metal::MetalBuffer routeRows,
-                                               metal::MetalBuffer routingWeights, uint32_t routesPerRow);
+                                               metal::MetalBuffer routingWeights, uint32_t routesPerRow,
+                                               bool q8Only = false, bool bf16Streams = false);
   // silu(low / streams) in place or, with a table layout, into the table
   // alone, leaving `low` as it was: a mix's low step, where its down
   // projection does not apply it (LinearEpilogue::HyperLow).
@@ -91,12 +93,12 @@ struct HyperConnection final {
   // Every stream plus the block's output scaled by the stream's injection
   // weight.
   static void addCombine(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer branch,
-                         metal::MetalBuffer weights, HyperShape shape, uint32_t rows);
+                         metal::MetalBuffer weights, HyperShape shape, uint32_t rows, bool bf16Streams = false);
   // The mean of each of `rows` rows' streams, as bf16 into `destination` at
   // `to`: Qwen3.8-Flash-Next's capture of a layer's output for its DFlash2
   // draft.
   static void addStreamMean(metal::CommandGraph &graph, metal::MetalBuffer streams, metal::MetalBuffer destination,
-                            RowRegion to, HyperShape shape, uint32_t rows);
+                            RowRegion to, HyperShape shape, uint32_t rows, bool bf16Streams = false);
   // A looped Qwen4's entry (HyperLoopEntry), and a mixer of the streams:
   // kappa streams + gamma delta, delta scaled to each stream's RMS, kappa and
   // gamma fp32 [streams][hidden]; of a shape the norm's kernels are compiled for.

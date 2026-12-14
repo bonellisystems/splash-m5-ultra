@@ -1632,7 +1632,7 @@ void qsaCommitLayers(MetalBackend &backend) {
 // queries, keys, block keys, scores, bitmaps, row masks, pending keys and
 // index, bit for bit.
 void qsaPackedLanes(MetalBackend &backend) {
-  constexpr uint32_t D = kQsaDimension, H = BLOCK_INDEXER_HEADS, top = 512, lanes = SPLASH_MAXIMUM_BATCH_WIDTH;
+  constexpr uint32_t D = kQsaDimension, H = BLOCK_INDEXER_HEADS, top = 512, lanes = 8;
   std::mt19937 rng(31);
   const QsaWeights weights = qsaWeights(backend, rng);
   constexpr std::array<int, 8> kBranch{-1, 0, 1, 0, 3, 4, 2, 6};
@@ -1968,7 +1968,7 @@ void pleHashPackedLanes(MetalBackend &backend) {
     params.vocabularies[h] = 19999999 + h * 7919;
     params.offsets[h] = h * 20000000;
   }
-  const std::array<ops::LaneRows, SPLASH_MAXIMUM_BATCH_WIDTH> packed{
+  const std::array<ops::LaneRows, 8> packed{
       {{0, 5}, {5, 8}, {13, 1}, {14, 6}, {20, 3}, {23, 7}, {30, 2}, {32, 4}}};
   constexpr uint32_t kNoLane = 3;
   const std::vector<uint32_t> tokens = {5, 6, eos, 7, 8, 9, 10, 11, 1, 2, 3, 4, 5, 248319, 0, 12, eos, 13, 14, 15,

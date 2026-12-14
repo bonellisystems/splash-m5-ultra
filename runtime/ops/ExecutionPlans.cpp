@@ -172,7 +172,7 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
     throw std::invalid_argument("a decode step takes one to the most lanes");
   const FloatTileCalibration &floats = calibration().floatTile;
   std::vector<uint32_t> first;
-  std::tuple<LinearTile, uint32_t, bool, uint32_t, bool, bool, uint32_t, uint32_t, uint32_t, bool, uint32_t> last{};
+  std::tuple<LinearTile, uint32_t, bool, uint32_t, bool, bool, uint32_t, uint32_t, uint32_t, bool, uint32_t, uint32_t> last{};
   for (uint32_t rows = 1; rows <= mostRows; ++rows) {
     const LinearPlan plan = decodeLinear_.plan({{GGUF_TILE_COLUMNS, GGUF_TILE_COLUMNS}, rows});
     const LinearTile tile = plan.configuration().tile;
@@ -181,6 +181,7 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
     MoeConfig config{};
     if (moe)
       config = selectMoe(calibration(), linear_.int8Activations(), StepKind::Decode, moe->first, moe->second, rows);
+    const uint32_t plain8Bucket = rows <= 8u ? 0u : rows <= 16u ? 1u : 2u;
     const std::tuple key{tile, named ? plan.storageRows() : 0, floats.neuralAccelerator && rows >= floats.minimumRows,
                          uint32_t(config.expertTile), config.int8Passes,
                          moe && MoE::plan(moe->first, rows, config).narrow(),
@@ -189,7 +190,8 @@ std::vector<uint32_t> ExecutionPlans::decodeRowClasses(uint32_t mostRows,
                          kernels.blockResidualMixes && BlockResidualMix::rowKernels(rows),
                          kernels.relativeAttention
                              ? RelativeAttention::decodeTileRows(StepRows{lanes, rows, SPLASH_TARGET_VERIFY_ROWS})
-                             : 0u};
+                             : 0u,
+                         plain8Bucket};
     if (first.empty() || key != last) first.push_back(rows);
     last = key;
   }
@@ -210,7 +212,9 @@ constexpr uint32_t kDraftAttentionSplits = 4;
 
 DraftAttentionPlan ExecutionPlans::draftAttention(DraftAttentionShape shape,
                                                  uint32_t lanes) const {
-  return DraftAttention::plan(shape, lanes, kDraftAttentionSplits);
+  // At >= 32 lanes (32 * 4 = 128+ query-group TGs already saturate 80 GPU cores),
+  // single-split eliminates 4x redundant TGs and 4x partial memory traffic.
+  return DraftAttention::plan(shape, lanes, lanes >= 32u ? 1u : kDraftAttentionSplits);
 }
 
 uint32_t ExecutionPlans::draftSelectorShards(uint32_t lanes) const {

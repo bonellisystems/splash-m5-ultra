@@ -548,6 +548,13 @@ inline bfloat splash_attention_combine_splits(
   static_assert(D >= SPLASH_ATTENTION_MAXIMUM_SPLITS, "a thread per split");
   if (fused_row / QueryHeadsPerKVHead >= active_rows)
     return bfloat(0.0f);
+  if constexpr (!Sinks) {
+    if (written == 1u) {
+      const ulong base = head_slot * M + fused_row;
+      const float denominator = statistics[base * 2 + 1];
+      return bfloat(denominator > 0.0f ? partials[base * D + thread_index] / denominator : 0.0f);
+    }
+  }
   const uint lane = thread_index % 32, sg = thread_index / 32;
   const ulong stat = ((head_slot + thread_index) * M + fused_row) * 2;
   const float maximum = thread_index < written ? statistics[stat] : -INFINITY;

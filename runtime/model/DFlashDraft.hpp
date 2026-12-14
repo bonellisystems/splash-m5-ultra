@@ -362,9 +362,13 @@ private:
   ops::DraftSelector selector_;
   const ops::Projection &head_;
   ops::DraftVocabulary subset_;
+  ops::DraftVocabulary midSubset_;
+  ops::DraftVocabulary fastSubset_;
   ops::LogitFinishValues finish_;
-  // The head's rows of the subset's tokens.
+  // The head's rows of the subset's tokens (and tiered fast shortlists).
   ops::Projection subsetHead_;
+  ops::Projection midSubsetHead_;
+  ops::Projection fastSubsetHead_;
   // Each layer's key and value rows of its QKV projection, views of its
   // planes, which the context writers project with.
   std::vector<ops::Projection> contextKvProjections_;

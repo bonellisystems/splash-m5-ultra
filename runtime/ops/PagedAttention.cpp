@@ -254,6 +254,16 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
   const bool sparse = selectsBlocks(layout);
   AttentionPlan plan(layout, queryHeads, sparse, kernel.sinks,
                      static_cast<uint32_t>(std::min<uint64_t>(slots, std::numeric_limits<uint32_t>::max())));
+  const bool highBatchSingleTile =
+      sparse && sequences.size() * layout.kvHeads >= 160 &&
+      std::all_of(sequences.begin(), sequences.end(), [](const kv::ChunkedPrefillParams &c) {
+        return kv::attentionTiles(c.chunk_tokens) == 1;
+      });
+  const bool highBatchM32 =
+      highBatchSingleTile && layout.format == kv::Format::Int8 && queryHeads / layout.kvHeads == 8 &&
+      std::all_of(sequences.begin(), sequences.end(), [](const kv::ChunkedPrefillParams &c) {
+        return c.chunk_tokens <= 4;
+      });
   uint64_t splitReads = 0;
   for (const kv::ChunkedPrefillParams &chunk : sequences) {
     const uint32_t tiles = kv::attentionTiles(chunk.chunk_tokens);
@@ -261,12 +271,15 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
     // its history: a sequence of more than one tile keeps the shared splits
     // (by its history it ran up to 47% slower: Qwen3.8-Flash-Next's 64-row
     // chunk after 64K tokens), and a decode lane's one tile splits by its
-    // history, which caps how far a long list spreads.
+    // history, which caps how far a long list spreads. At high batch widths
+    // (>= 160 KV-head TGs across 80 cores), every sparse tile reads <= 512
+    // blocks, so splits=1 eliminates 31/32 empty split TGs and enables fused reduce.
     const uint64_t pages = sparse && tiles > 1
                                ? 0
                                : readPages(uint64_t{chunk.committed_tokens} + chunk.chunk_tokens,
                                            variant.windowTokens);
-    const uint32_t splits = attentionSplits(tiles, pages, variant.windowTokens, calibration.pagesPerSplit);
+    const uint32_t splits =
+        highBatchSingleTile ? 1u : attentionSplits(tiles, pages, variant.windowTokens, calibration.pagesPerSplit);
     splitReads = std::max(splitReads, (pages + splits - 1) / splits);
     plan.sequences_[plan.sequenceCount_++] = {chunk.chunk_tokens, chunk.committed_tokens, 0, splits};
   }
@@ -274,12 +287,13 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
   const bool sparseInt8Q =
       sparse && int8Activations == Int8Activations::On && layout.format == kv::Format::Int8 &&
       queryHeads / layout.kvHeads == 8 && sequences.size() == 1 && sequences[0].chunk_tokens >= 256;
-  const bool sparseInt8QM32 = sparseInt8Q && sequences[0].committed_tokens >= 8192;
+  const bool sparseInt8QM32 = sparseInt8Q && sequences[0].committed_tokens > 0;
   const bool int8Queries = (!sparse && int8Activations == Int8Activations::On && layout.format == kv::Format::Int8 &&
                             splitReads >= calibration.int8QueriesFromPages) ||
                            sparseInt8Q;
   plan.splitPipeline_ =
       sparseInt8QM32 ? kernelName("q8q_sparse_m32", suffix)
+      : highBatchM32 ? kernelName("q8_sparse_m32_decode", suffix)
                      : kernelName((int8Queries ? "q8q" : kernelFormat(layout)) + (sparse ? "_sparse" : "_split"),
                                   suffix);
   if (sparse) plan.locatedSplitPipeline_ = kernelName(kernelFormat(layout) + "_sparse_located", kernel.suffix);
@@ -469,15 +483,24 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
     }
     if (plan.sinks) reduce.push_back(sinks);
     const std::string_view splitName = plan.splitPipeline(static_cast<bool>(blocks.locations));
-    const bool fused = fuseSingleSplit && !table && !last && !plan.sinks && !blocks.locations && dispatch.splits == 1 &&
-                       splitName == "attention_q8q_sparse_m32_kv2_g8_vt";
-    if (fused) {
+    const std::string_view fusedName =
+        (fuseSingleSplit && !table && !last && !plan.sinks && !blocks.locations && dispatch.splits == 1)
+            ? (splitName == "attention_q8q_sparse_m32_kv2_g8_vt" ? std::string_view("attention_q8q_sparse_m32_fused_kv2_g8_vt")
+               : splitName == "attention_q8_sparse_m32_decode_kv2_g8_vt"
+                   ? std::string_view("attention_q8_sparse_m32_fused_kv2_g8_vt")
+                   : std::string_view{})
+            : std::string_view{};
+    if (!fusedName.empty()) {
       split.insert(split.end(), {gates, output.hidden});
-      graph.add("attention_q8q_sparse_m32_fused_kv2_g8_vt", std::move(split), params, plan.splitGroups(dispatch));
+      graph.add(std::string(fusedName), std::move(split), params, plan.splitGroups(dispatch));
       graph.addresses(laneTable(std::span(tables).first(dispatch.sequences)), false);
       return slot;
     }
-    graph.add(std::string(splitName), std::move(split), params, plan.splitGroups(dispatch));
+    const std::string fallbackSplit =
+        (splitName == "attention_q8_sparse_m32_decode_kv2_g8_vt")
+            ? std::string("attention_q8_sparse_kv2_g8_vt")
+            : std::string(splitName);
+    graph.add(fallbackSplit, std::move(split), params, plan.splitGroups(dispatch));
     graph.addresses(laneTable(std::span(tables).first(dispatch.sequences)), false);
     graph.add(reducePipeline, std::move(reduce), params, plan.reduceGroups(dispatch), reduceThreads(plan.layout));
     return slot;

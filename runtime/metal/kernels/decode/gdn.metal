@@ -62,10 +62,11 @@ template <uint HeadDim, uint Rows> struct alignas(16) GdnPendingShared {
 // HeadDim values and up to 1.4% faster than with rows padded to HeadDim + 2
 // (0.3% slower in one case of eight), 8-row trees within 1.3% of either.
 template <uint HeadDim, uint Rows> struct alignas(16) GdnDecodeShared {
-  static_assert(Rows % kDecodeSimdgroups == 0 && Rows <= SPLASH_TARGET_VERIFY_ROWS && Rows <= 32,
-                "whole rows a simdgroup, and a lane of the simdgroup a row");
-  // The rows each simdgroup holds.
-  static constexpr constant uint Passes = Rows / kDecodeSimdgroups;
+  static_assert((Rows % kDecodeSimdgroups == 0 || kDecodeSimdgroups % Rows == 0) &&
+                    Rows <= SPLASH_TARGET_VERIFY_ROWS && Rows <= 32,
+                "rows tile or divide simdgroups, and a lane of the simdgroup a row");
+  // The rows each simdgroup holds (at least 1 pass when Rows < kDecodeSimdgroups).
+  static constexpr constant uint Passes = (Rows + kDecodeSimdgroups - 1) / kDecodeSimdgroups;
   bfloat queries[Rows * HeadDim];
   bfloat keys[Rows * HeadDim];
   bfloat values[HeadDim * Rows];
@@ -187,6 +188,9 @@ inline void gdn_decode_prologue(
     if (token < uint(popcount(pending_path)))
       gdn_load_pending<KeyHeads, ValueHeads, HeadDim, Rows>(
           pending_tape, shared.pending, token, splash_path_row(pending_path, token), value_head, lane);
+    if constexpr (Rows < kDecodeSimdgroups) {
+      if (token >= rows) continue;
+    }
 
     // A simdgroup past the block's rows computes the block's last row again
     // and writes none of it: it reads no packed row of the next block's, or
@@ -379,6 +383,7 @@ inline void gdn_decode_scan(device const State *state_in,
     };
     threadgroup const float *transformed = reinterpret_cast<threadgroup const float *>(shared.queries);
     float4 state_lo[HalfRows], state_hi[HalfRows];
+    const bool write_state = (pending != 0u) || (state_in != state_out);
 #pragma unroll
     for (uint r = 0; r < HalfRows; ++r) {
       const uint4 raw = *reinterpret_cast<device const uint4 *>(state_in + base8(0, r));
@@ -401,12 +406,14 @@ inline void gdn_decode_scan(device const State *state_in,
           up_hi[r] = float4(as_type<bfloat4>(raw.zw));
         }
       }
+      if (write_state) {
 #pragma unroll
-      for (uint r = 0; r < HalfRows; ++r) {
-        const bfloat4 blo = bfloat4(state_lo[r]);
-        const bfloat4 bhi = bfloat4(state_hi[r]);
-        *reinterpret_cast<device uint4 *>(state_out + base8(batch, r)) =
-            uint4(as_type<uint2>(blo), as_type<uint2>(bhi));
+        for (uint r = 0; r < HalfRows; ++r) {
+          const bfloat4 blo = bfloat4(state_lo[r]);
+          const bfloat4 bhi = bfloat4(state_hi[r]);
+          *reinterpret_cast<device uint4 *>(state_out + base8(batch, r)) =
+              uint4(as_type<uint2>(blo), as_type<uint2>(bhi));
+        }
       }
       constexpr bool kValuesOnce = Rows == 16u;
       float lane_values[HalfRows];
@@ -1058,6 +1065,15 @@ GDN_DECODE_TABLE_ENTRY(verify_gdn_fused_table16, 16, 48, 128, 10240, 16640, gguf
 GDN_DECODE_TABLE_ENTRY(verify_gdn_fused_table16_vh32, 16, 32, 128, 8192, 12544, gguf_sg::Table16, bfloat)
 GDN_DECODE_ENTRY(verify_gdn_fused_f32, 16, 48, 128, 10240, 16640, float)
 GDN_DECODE_ENTRY(verify_gdn_fused_vh32_f32, 16, 32, 128, 8192, 12544, float)
+// Ultra-low-TGEM (6.3 KiB) + double-buffered prefetch RowsInFlight=1 specialization for high-batch B192..B448 (lane-rows <= 4).
+kernel void verify_gdn_fused_vh32_f32_bf16_state_r4(
+    GDN_DECODE_BUFFERS(float), constant GDNDecodeBatchParams &params [[buffer(9)]],
+    constant ulong *lane_ptrs [[buffer(10)]], GDN_DECODE_THREADS) {
+  threadgroup GdnDecodeShared<128, 4> shared;
+  gdn_decode_batch_phase<16, 32, 128, 8192, 12544, 4, 1, gguf_sg::Table16, float, bfloat>(
+      packed, conv_weights, lane_ptrs, tape, a_scale, dt_bias, gdn_norm_weight, gdn_hidden, tree, lane_rows, params,
+      group, lane, simd_group, shared, nullptr, nullptr);
+}
 GDN_DECODE_TABLE_ENTRY(verify_gdn_fused_table16_f32, 16, 48, 128, 10240, 16640, gguf_sg::Table16, float)
 GDN_DECODE_TABLE_ENTRY(verify_gdn_fused_table16_vh32_f32, 16, 32, 128, 8192, 12544, gguf_sg::Table16, float)
 // Qwen3.5-122B-A10B (64 value heads).

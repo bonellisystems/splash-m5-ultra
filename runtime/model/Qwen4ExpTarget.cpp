@@ -13,6 +13,7 @@
 #include "ops/RowCopy.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
 #include <utility>
 #include <variant>
@@ -65,12 +66,13 @@ std::vector<uint32_t> indexOffsets(const kv::PageStorage &kv, uint32_t layers) {
 // the captured hidden rows from row `destinationRow`.
 void addStreamCapture(metal::CommandGraph &graph, const QwenTargetGeometry &geometry, uint32_t slot,
                       metal::MetalBuffer streams, metal::MetalBuffer captured, uint32_t destinationRow,
-                      uint32_t rows) {
+                      uint32_t rows, bool bf16Streams) {
   const uint32_t width = geometry.hiddenSize, capturedWidth = geometry.capturedHiddenSize();
   if (slot >= capturedWidth / width)
     throw std::logic_error("Qwen target capture slot past the captured hidden rows");
   ops::HyperConnection::addStreamMean(graph, std::move(streams), std::move(captured),
-                                      {destinationRow, capturedWidth, slot * width}, hyperShape(geometry), rows);
+                                      {destinationRow, capturedWidth, slot * width}, hyperShape(geometry), rows,
+                                      bf16Streams);
 }
 
 } // namespace
@@ -93,6 +95,18 @@ Qwen4ExpTarget::Qwen4ExpTarget(const Qwen4ExpWeights &weights, const QwenTargetG
                 })));
   requireSharedAttention();
   requireDraftRows(false, false);
+  // Opt-in 16-bit residual streams (SPLASH_BF16_STREAMS=1): halves residual stream DRAM (-22 ms @ 8K, -3.4 ms @ B360)
+  // while keeping 36/36 canonical JSON, but defaults OFF (FP32 streams) to preserve 36/36 byte-exact JSON vs Pure BF16.
+  const char *bf16Env = std::getenv("SPLASH_BF16_STREAMS");
+  const bool allowBf16Streams = bf16Env && bf16Env[0] == '1';
+  if (allowBf16Streams && !weights_.loop && geometry_.hyperConnections == HYPER_CONNECTION_MAXIMUM_STREAMS &&
+      geometry_.hiddenSize == 2048u && ops::Linear::isPlain8Projection(weights_.finalHyper.down) &&
+      std::ranges::all_of(applications_, [](const Qwen4ExpLayerWeights *layer) {
+        return ops::Linear::isPlain8Projection(layer->mixerHyper.down) &&
+               ops::Linear::isPlain8Projection(layer->ffnHyper.down);
+      })) {
+    bf16Streams_ = true;
+  }
 }
 
 QwenTargetScratchBytes Qwen4ExpTarget::allocatedScratchBytes() const noexcept { return steps_.allocatedBytes(); }
@@ -150,29 +164,6 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
   const ops::Linear &linear = this->linear(step);
   const ops::HyperShape hs = hyperShape(geometry_);
   const ops::LinearPlan downPlan = linear.plan(hyper.down, step.rows), upPlan = linear.plan(hyper.up, step.rows);
-  ops::PreparedInput downPrepared{};
-  if (combines && step.deferredMoeCombine) {
-    step.deferredMoeCombine = false;
-    downPrepared = ops::HyperConnection::addMoeCombineNormPlain8(
-        step.graph, h.streams, hyper.norm, hyper.inject, h.normalized, h.weights, hs, step.rows, scratch,
-        step.buffers.moe.expertOutput, step.buffers.moe.routeRows, step.buffers.moe.routingWeights,
-        step.deferredMoeRoutesPerRow);
-  } else if (downPlan.configuration().tile == ops::LinearTile::GgufPrefillInt8 && !hyper.down.rotation &&
-             step.rows > HYPER_CONNECTION_NORM_QUARTER_ROWS && hs.streams == HYPER_CONNECTION_MAXIMUM_STREAMS &&
-             hyper_connection_norm_compiled(hs.hidden)) {
-    downPrepared = ops::HyperConnection::addNormPrefillInt8(
-        step.graph, h.streams, hyper.norm, hyper.inject, h.normalized, h.weights, hs, step.rows, scratch,
-        downPlan.storageRows(), combines ? h.branch : metal::MetalBuffer{});
-  } else if (ops::Linear::isPlain8Projection(hyper.down) &&
-             hs.streams == HYPER_CONNECTION_MAXIMUM_STREAMS &&
-             hyper_connection_norm_compiled(hs.hidden)) {
-    downPrepared = ops::HyperConnection::addNormPlain8(
-        step.graph, h.streams, hyper.norm, hyper.inject, h.normalized, h.weights, hs, step.rows, scratch,
-        combines ? h.branch : metal::MetalBuffer{});
-  } else {
-    ops::HyperConnection::addNorm(step.graph, h.streams, hyper.norm, hyper.inject, h.normalized, h.weights, hs,
-                                  step.rows, combines ? h.branch : metal::MetalBuffer{});
-  }
   const ops::LinearInput nextInput = next ? linear.plan(*next, step.rows).input() : ops::LinearInput::Plain;
   const bool upInt8 = upPlan.configuration().tile == ops::LinearTile::GgufPrefillInt8 && !hyper.up.rotation;
   const bool canFuseHmix =
@@ -192,6 +183,44 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
                           hs.hidden % GGUF_PREFILL_INT8_GROUP == 0 &&
                           scratch.input.sizeBytes() >= hiddenCodesBytes + lowCodesBytes &&
                           scratch.sums.sizeBytes() >= hiddenScalesBytes + lowScalesBytes;
+  const bool plain8NormQ8Only =
+      step.rows > 16u && canFuseHmix && !fuseExternalQ8 && !fuseNextQ8 &&
+      ops::Linear::isPlain8Projection(hyper.down) && ops::Linear::isPlain8Projection(hyper.up) &&
+      !hyper.down.rotation && !hyper.up.rotation && hs.streams == HYPER_CONNECTION_MAXIMUM_STREAMS &&
+      hs.hidden == 2048u;
+  ops::LinearScratch downScratch = scratch;
+  metal::MetalBuffer normQ8Codes, normQ8Scales;
+  if (plain8NormQ8Only) {
+    const uint64_t codesBytes = uint64_t{step.rows} * hs.width();
+    const uint64_t scalesBytes = uint64_t{step.rows} * hs.streams * sizeof(float);
+    normQ8Codes = backend_.view(h.normalized, 0, codesBytes);
+    normQ8Scales = backend_.view(h.normalized, codesBytes, scalesBytes);
+    downScratch.input = normQ8Codes;
+    downScratch.sums = normQ8Scales;
+  }
+  ops::PreparedInput downPrepared{};
+  if (combines && step.deferredMoeCombine) {
+    step.deferredMoeCombine = false;
+    downPrepared = ops::HyperConnection::addMoeCombineNormPlain8(
+        step.graph, h.streams, hyper.norm, hyper.inject, h.normalized, h.weights, hs, step.rows, downScratch,
+        step.buffers.moe.expertOutput, step.buffers.moe.routeRows, step.buffers.moe.routingWeights,
+        step.deferredMoeRoutesPerRow, plain8NormQ8Only, bf16Streams_);
+  } else if (ops::Linear::isPlain8Projection(hyper.down) &&
+             hs.streams == HYPER_CONNECTION_MAXIMUM_STREAMS &&
+             hyper_connection_norm_compiled(hs.hidden)) {
+    downPrepared = ops::HyperConnection::addNormPlain8(
+        step.graph, h.streams, hyper.norm, hyper.inject, h.normalized, h.weights, hs, step.rows, downScratch,
+        combines ? h.branch : metal::MetalBuffer{}, plain8NormQ8Only, bf16Streams_);
+  } else if (downPlan.configuration().tile == ops::LinearTile::GgufPrefillInt8 && !hyper.down.rotation &&
+             step.rows > HYPER_CONNECTION_NORM_QUARTER_ROWS && hs.streams == HYPER_CONNECTION_MAXIMUM_STREAMS &&
+             hyper_connection_norm_compiled(hs.hidden)) {
+    downPrepared = ops::HyperConnection::addNormPrefillInt8(
+        step.graph, h.streams, hyper.norm, hyper.inject, h.normalized, h.weights, hs, step.rows, scratch,
+        downPlan.storageRows(), combines ? h.branch : metal::MetalBuffer{});
+  } else {
+    ops::HyperConnection::addNorm(step.graph, h.streams, hyper.norm, hyper.inject, h.normalized, h.weights, hs,
+                                  step.rows, combines ? h.branch : metal::MetalBuffer{});
+  }
   ops::LinearScratch upScratch = scratch;
   if (fuseNextQ8) {
     upScratch.input = backend_.view(scratch.input, hiddenCodesBytes, lowCodesBytes);
@@ -213,7 +242,13 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
     return {};
   }
   const ops::PreparedInput downOut = linear.add(
-      step.graph, {.input = h.normalized, .output = h.low, .scratch = scratch, .prepared = std::move(downPrepared)},
+      step.graph,
+      {.input = h.normalized,
+       .output = h.low,
+       .scratch = downScratch,
+       .prepared = std::move(downPrepared),
+       .outQ8Codes = plain8NormQ8Only ? scratch.input : metal::MetalBuffer{},
+       .outQ8Scales = plain8NormQ8Only ? scratch.sums : metal::MetalBuffer{}},
       hyper.down, lowInDown ? linear.plan(hyper.down, step.rows, ops::LinearEpilogue::HyperLow) : downPlan);
   ops::PreparedInput prepared = (lowInDown && downOut.source.sameView(h.low)) ? downOut : ops::PreparedInput{};
   if (!lowInDown) {
@@ -248,10 +283,11 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
     linear.addHyperUpMix(step.graph,
                          {.input = h.low,
                           .output = std::move(output),
-                          .residual = h.normalized,
+                          .residual = plain8NormQ8Only ? std::move(normQ8Codes) : h.normalized,
                           .scratch = upScratch,
                           .prepared = std::move(prepared)},
-                         hyper.up, upPlan, hs.hidden, hs.streams);
+                         hyper.up, upPlan, hs.hidden, hs.streams, {}, {},
+                         plain8NormQ8Only ? normQ8Scales : metal::MetalBuffer{});
     return {};
   }
   linear.add(step.graph, {.input = h.low, .output = h.gate, .scratch = upScratch, .prepared = std::move(prepared)},
@@ -262,7 +298,7 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
 
 void Qwen4ExpTarget::addPrefillBegin(PrefillStep &step) const {
   ops::HyperConnection::addInit(step.graph, step.buffers.hidden[0], step.scratch.streams, hyperShape(geometry_),
-                                step.rows);
+                                step.rows, bf16Streams_);
 }
 
 bool Qwen4ExpTarget::attends(uint32_t index) const {
@@ -309,7 +345,7 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
     linear.add(step.graph, {.input = h.pleRows, .output = h.pleValue, .scratch = b.linearScratch, .prepared = plePrepared},
                ple.value, linear.plan(ple.value, rows));
     ops::NgramEmbedding::addGate(step.graph, h.gate, h.pleValue, h.streams, ple.keyNorm, ple.queryNorm,
-                                 ple.convolutionNorm, h.pleGated, h.pleConvolution, ps, rows);
+                                 ple.convolutionNorm, h.pleGated, h.pleConvolution, ps, rows, bf16Streams_);
     // Every sequence's rows after its history in one dispatch, by the step's
     // layout: a prompt sequence's in order, writing its history after them
     // (and a state captured inside the command the history after its row),
@@ -330,7 +366,9 @@ void Qwen4ExpTarget::addPrefillLayer(PrefillStep &step, uint32_t index) const {
     }
     ops::NgramEmbedding::addConvolution(step.graph, u16Rows(h.pleConvolution, 0, rows, ps.width()), historyIn,
                                         historyOut, ple.convolution, f32Rows(h.pleGated, 0, rows, ps.width()),
-                                        f32Rows(h.streams, 0, rows, ps.width()), ps, b.laneRows, layoutRows, tree);
+                                        bf16Streams_ ? u16Rows(h.streams, 0, rows, ps.width())
+                                                     : f32Rows(h.streams, 0, rows, ps.width()),
+                                        ps, b.laneRows, layoutRows, tree, bf16Streams_);
     for (const QwenTargetPrefillSequence &sequence : step.sequences)
       for (const QwenTargetStateCapture &capture : sequence.stateCaptures)
         addCaptureHistory(step.graph, h, sequence.rowBegin, sequence.auxiliaryIn, capture);
@@ -444,19 +482,23 @@ void Qwen4ExpTarget::addPrefillExperts(PrefillStep &step, uint32_t index) const 
   step.deferredMoeCombine = fuseMoeCombine;
   if (fuseMoeCombine) step.deferredMoeRoutesPerRow = step.moe->shape().routesPerToken();
   if (!defersCombine(step, index))
-    ops::HyperConnection::addCombine(step.graph, h.streams, h.branch, h.weights, hyperShape(geometry_), step.rows);
+    ops::HyperConnection::addCombine(step.graph, h.streams, h.branch, h.weights, hyperShape(geometry_), step.rows,
+                                     bf16Streams_);
   // The draft reads a decode step's every row of the layers it captures: the
   // mean of their streams, unless it reads the next layer's mix
   // (addPrefillLayer).
   if (geometry_.draftReadsNextMix) return;
   if (step.decode) {
     if (const auto slot = geometry_.captureSlot(index))
-      addStreamCapture(step.graph, geometry_, *slot, h.streams, step.decode->capturedTargetHidden, 0, step.rows);
+      addStreamCapture(step.graph, geometry_, *slot, h.streams, step.decode->capturedTargetHidden, 0, step.rows,
+                       bf16Streams_);
     return;
   }
   forEachPrefillCapture(step, index, [&](uint32_t slot, uint32_t source, uint32_t destination, uint32_t rows) {
-    addStreamCapture(step.graph, geometry_, slot, rowsOf<float>(h.streams, source, rows, geometry_.streamWidth()),
-                     step.buffers.captured, destination, rows);
+    addStreamCapture(step.graph, geometry_, slot,
+                     bf16Streams_ ? rowsOf<uint16_t>(h.streams, source, rows, geometry_.streamWidth())
+                                  : rowsOf<float>(h.streams, source, rows, geometry_.streamWidth()),
+                     step.buffers.captured, destination, rows, bf16Streams_);
   });
 }
 

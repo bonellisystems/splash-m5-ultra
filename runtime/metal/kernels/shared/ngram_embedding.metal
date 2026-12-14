@@ -21,29 +21,22 @@ using namespace metal;
 // streams) and their per-stream normalization (bf16), which the dilated
 // convolution reads.
 constant constexpr float kNgramScoreFloor = 1e-6f;
-kernel void ngram_embedding_gate(device const bfloat *key [[buffer(0)]],
-                                 device const bfloat *value [[buffer(1)]],
-                                 device const float *streams [[buffer(2)]],
-                                 device const float *key_norm [[buffer(3)]],
-                                 device const float *query_norm [[buffer(4)]],
-                                 device const float *convolution_norm [[buffer(5)]],
-                                 device float *gated [[buffer(6)]],
-                                 device bfloat *convolution_input [[buffer(7)]],
-                                 constant NgramEmbeddingParams &p [[buffer(8)]],
-                                 uint row [[threadgroup_position_in_grid]],
-                                 uint tid [[thread_index_in_threadgroup]],
-                                 uint lane [[thread_index_in_simdgroup]],
-                                 uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float scratch[kSimdgroups * kStreams];
+template <class Stream>
+inline void ngram_embedding_gate_impl(device const bfloat *key, device const bfloat *value,
+                                      device const Stream *streams, device const float *key_norm,
+                                      device const float *query_norm, device const float *convolution_norm,
+                                      device float *gated, device bfloat *convolution_input,
+                                      constant NgramEmbeddingParams &p, uint row, uint tid, uint lane, uint sg,
+                                      threadgroup float *scratch) {
   if (row >= p.rows) return;
   const uint width = p.streams * p.hidden;
   device const bfloat *k = key + ulong(row) * width;
-  device const float *x = streams + ulong(row) * width;
+  device const Stream *x = streams + ulong(row) * width;
   device const bfloat *v = value + ulong(row) * p.hidden;
   float key_sums[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f}, query_sums[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f};
   for (uint s = 0; s < p.streams; ++s)
     for (uint d = tid; d < p.hidden; d += kRowThreads) {
-      const float kv = float(k[s * p.hidden + d]), qv = x[s * p.hidden + d];
+      const float kv = float(k[s * p.hidden + d]), qv = float(x[s * p.hidden + d]);
       key_sums[s] += kv * kv;
       query_sums[s] += qv * qv;
     }
@@ -55,7 +48,7 @@ kernel void ngram_embedding_gate(device const bfloat *key [[buffer(0)]],
     const float qs = rsqrt(query_sums[s] / p.hidden + kRmsEpsilon);
     for (uint d = tid; d < p.hidden; d += kRowThreads) {
       const uint c = s * p.hidden + d;
-      dots[s] += (float(k[c]) * ks * key_norm[c]) * (x[c] * qs * query_norm[c]);
+      dots[s] += (float(k[c]) * ks * key_norm[c]) * (float(x[c]) * qs * query_norm[c]);
     }
   }
   reduce_streams(dots, p.streams, scratch, lane, sg);
@@ -85,6 +78,42 @@ kernel void ngram_embedding_gate(device const bfloat *key [[buffer(0)]],
   }
 }
 
+kernel void ngram_embedding_gate(device const bfloat *key [[buffer(0)]],
+                                 device const bfloat *value [[buffer(1)]],
+                                 device const float *streams [[buffer(2)]],
+                                 device const float *key_norm [[buffer(3)]],
+                                 device const float *query_norm [[buffer(4)]],
+                                 device const float *convolution_norm [[buffer(5)]],
+                                 device float *gated [[buffer(6)]],
+                                 device bfloat *convolution_input [[buffer(7)]],
+                                 constant NgramEmbeddingParams &p [[buffer(8)]],
+                                 uint row [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]],
+                                 uint lane [[thread_index_in_simdgroup]],
+                                 uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float scratch[kSimdgroups * kStreams];
+  ngram_embedding_gate_impl<float>(key, value, streams, key_norm, query_norm, convolution_norm, gated,
+                                   convolution_input, p, row, tid, lane, sg, scratch);
+}
+
+kernel void ngram_embedding_gate_bf16(device const bfloat *key [[buffer(0)]],
+                                      device const bfloat *value [[buffer(1)]],
+                                      device const bfloat *streams [[buffer(2)]],
+                                      device const float *key_norm [[buffer(3)]],
+                                      device const float *query_norm [[buffer(4)]],
+                                      device const float *convolution_norm [[buffer(5)]],
+                                      device float *gated [[buffer(6)]],
+                                      device bfloat *convolution_input [[buffer(7)]],
+                                      constant NgramEmbeddingParams &p [[buffer(8)]],
+                                      uint row [[threadgroup_position_in_grid]],
+                                      uint tid [[thread_index_in_threadgroup]],
+                                      uint lane [[thread_index_in_simdgroup]],
+                                      uint sg [[simdgroup_index_in_threadgroup]]) {
+  threadgroup float scratch[kSimdgroups * kStreams];
+  ngram_embedding_gate_impl<bfloat>(key, value, streams, key_norm, query_norm, convolution_norm, gated,
+                                    convolution_input, p, row, tid, lane, sg, scratch);
+}
+
 // The depthwise convolution over each of a command's sequences' rows (a
 // prompt chunk's sequences, or a verify step's lanes), threadgroup (row,
 // channel group, sequence) of sequence s's rows its entry of the command's
@@ -96,16 +125,12 @@ kernel void ngram_embedding_gate(device const bfloat *key [[buffer(0)]],
 // count back along their paths; a prompt's bind another buffer for the
 // tree, which they do not read. A row past its sequence's rows and history,
 // or a sequence whose rows run past the command's, writes nothing.
-kernel void ngram_embedding_conv(device const bfloat *input [[buffer(0)]],
-                                 device const float *taps [[buffer(1)]],
-                                 device const float *gated [[buffer(2)]],
-                                 device float *streams [[buffer(3)]],
-                                 device const SplashLaneRows *layout [[buffer(4)]],
-                                 device const SplashTreeRow *tree [[buffer(5)]],
-                                 constant NgramEmbeddingParams &p [[buffer(6)]],
-                                 constant ulong *lane_ptrs [[buffer(7)]],
-                                 uint3 group [[threadgroup_position_in_grid]],
-                                 uint tid [[thread_index_in_threadgroup]]) {
+template <class Stream>
+inline void ngram_embedding_conv_impl(device const bfloat *input, device const float *taps,
+                                      device const float *gated, device Stream *streams,
+                                      device const SplashLaneRows *layout, device const SplashTreeRow *tree,
+                                      constant NgramEmbeddingParams &p, constant ulong *lane_ptrs,
+                                      uint3 group, uint tid) {
   const uint width = p.streams * p.hidden;
   const uint c = group.y * kRowThreads + tid, row = group.x, s = group.z;
   if (c >= width || s >= min(p.sequences, SPLASH_MAXIMUM_BATCH_WIDTH)) return;
@@ -128,7 +153,7 @@ kernel void ngram_embedding_conv(device const bfloat *input [[buffer(0)]],
       sum += taps[ulong(c) * p.taps + k] * at(back >= 0 && p.tree ? int(splash_path_row(path, uint(back))) : back);
     }
     const ulong i = ulong(packed) * width + c;
-    streams[i] += gated[i] + splash_silu(sum);
+    streams[i] = Stream(float(streams[i]) + gated[i] + splash_silu(sum));
   } else if (p.write_history && row - rows.rows < uint(history)) {
     // Rows past the sequence's write its history: row rows + j holds row
     // rows - history + j.
@@ -136,6 +161,32 @@ kernel void ngram_embedding_conv(device const bfloat *input [[buffer(0)]],
     device bfloat *history_out = splash_lane_ptr<bfloat>(lane_ptrs, 1, s);
     history_out[ulong(j) * width + c] = bfloat(at(int(rows.rows) - history + j));
   }
+}
+
+kernel void ngram_embedding_conv(device const bfloat *input [[buffer(0)]],
+                                 device const float *taps [[buffer(1)]],
+                                 device const float *gated [[buffer(2)]],
+                                 device float *streams [[buffer(3)]],
+                                 device const SplashLaneRows *layout [[buffer(4)]],
+                                 device const SplashTreeRow *tree [[buffer(5)]],
+                                 constant NgramEmbeddingParams &p [[buffer(6)]],
+                                 constant ulong *lane_ptrs [[buffer(7)]],
+                                 uint3 group [[threadgroup_position_in_grid]],
+                                 uint tid [[thread_index_in_threadgroup]]) {
+  ngram_embedding_conv_impl<float>(input, taps, gated, streams, layout, tree, p, lane_ptrs, group, tid);
+}
+
+kernel void ngram_embedding_conv_bf16(device const bfloat *input [[buffer(0)]],
+                                      device const float *taps [[buffer(1)]],
+                                      device const float *gated [[buffer(2)]],
+                                      device bfloat *streams [[buffer(3)]],
+                                      device const SplashLaneRows *layout [[buffer(4)]],
+                                      device const SplashTreeRow *tree [[buffer(5)]],
+                                      constant NgramEmbeddingParams &p [[buffer(6)]],
+                                      constant ulong *lane_ptrs [[buffer(7)]],
+                                      uint3 group [[threadgroup_position_in_grid]],
+                                      uint tid [[thread_index_in_threadgroup]]) {
+  ngram_embedding_conv_impl<bfloat>(input, taps, gated, streams, layout, tree, p, lane_ptrs, group, tid);
 }
 
 // The history after a sequence's first `rows` rows, or the rows of a

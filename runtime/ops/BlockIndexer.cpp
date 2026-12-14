@@ -122,7 +122,7 @@ void BlockIndexer::addSelect(metal::CommandGraph &graph, metal::MetalBuffer quer
     params.rows = std::min(scoreRows, sequence.rows - offset);
     if (params.rows >= 64u) {
       graph.add("block_indexer_score_wide", {queries, sequence.indexTable, scores}, params,
-                {(blocks + BLOCK_INDEXER_SCORE_BLOCKS - 1) / BLOCK_INDEXER_SCORE_BLOCKS, (params.rows + 63u) / 64u, 1},
+                {(blocks + BLOCK_INDEXER_SCORE_BLOCKS - 1) / BLOCK_INDEXER_SCORE_BLOCKS, (params.rows + 127u) / 128u, 1},
                 {128u, 1, 1});
     } else {
       graph.add("block_indexer_score", {queries, sequence.indexTable, scores}, params,

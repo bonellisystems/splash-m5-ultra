@@ -358,6 +358,9 @@ struct LinearBuffers final {
   // What the scratch table holds (for example after fused RMSNorm). A plan
   // that reads a table prepares one unless this describes its input.
   PreparedInput prepared{};
+  // Optional output Q8 buffers for plain8_split_reduce_l_q8 when input Q8 buffers must stay preserved.
+  metal::MetalBuffer outQ8Codes{};
+  metal::MetalBuffer outQ8Scales{};
 };
 
 // Whether plans may round activations to int8 where an int8-activation path
@@ -454,7 +457,8 @@ public:
                             const metal::MetalBuffer &argmaxIndices) const;
   void addHyperUpMix(metal::CommandGraph &graph, const LinearBuffers &buffers, const Projection &projection,
                      const LinearPlan &plan, uint32_t hidden, uint32_t streams,
-                     const metal::MetalBuffer &outCodes = {}, const metal::MetalBuffer &outScales = {}) const;
+                     const metal::MetalBuffer &outCodes = {}, const metal::MetalBuffer &outScales = {},
+                     const metal::MetalBuffer &normScales = {}) const;
   bool tryAddPlain8HyperDownUpMixSgM8(metal::CommandGraph &graph, const LinearBuffers &downBuffers,
                                       const Projection &down, const Projection &up, metal::MetalBuffer output,
                                       metal::MetalBuffer normalized, uint32_t rows, uint32_t hidden,

@@ -4318,8 +4318,12 @@ Runtime::decodeAsync(const BatchPlan &plan,
     // rows below propose.
     const ops::SamplingPolicy policy = Impl::samplingPolicy(entry);
     const std::optional<ops::ThinkingCutoff> &cutoff = policy.thinkingCutoff;
-    const uint32_t left = impl_->verifyBudget ? remaining : kDecodeRows;
-    depths[lane] = std::min({left, kDecodeRows, cutoff && cutoff->row ? cutoff->row + 1 : kDecodeRows}) - 1;
+    // At >= 192 lanes DFlashDraft already uses compactR4 (3 proposals + anchor = 4 rows/lane);
+    // keep per-lane depth within 4 rows so a lone lookup chain cannot force laneCap 4 -> 8
+    // across all lanes and disable verify_gdn_r4 + single-split fused attention.
+    const uint32_t maxLaneRows = (width >= 192u && !impl_->forcedStep) ? 4u : kDecodeRows;
+    const uint32_t left = impl_->verifyBudget ? remaining : maxLaneRows;
+    depths[lane] = std::min({left, maxLaneRows, cutoff && cutoff->row ? cutoff->row + 1 : maxLaneRows}) - 1;
     proposals[lane] = impl_->proposeChain(entry, lane, policy, depths[lane], needCurves);
     if (needCurves)
       curves[lane] = impl_->laneCurve(entry, proposals[lane], depths[lane], curveStorage[lane]);
@@ -4922,7 +4926,8 @@ WarmupStepResult Runtime::warmupDecodeBatch(uint32_t width) {
       ~Forcing() { step = before; }
     } forcing{impl_->forcedStep,
               std::exchange(impl_->forcedStep,
-                            Impl::ForcedStep{std::min(width * kDraftRows, impl_->mostStepRows), std::nullopt})};
+                            Impl::ForcedStep{std::min(width * (width >= 192u ? 4u : kDraftRows), impl_->mostStepRows),
+                                             std::nullopt})};
     const auto phaseStart = AwakeClock::now();
     auto decoded = decode(plan, items);
     wallSeconds = std::chrono::duration<double>(AwakeClock::now() - phaseStart).count();

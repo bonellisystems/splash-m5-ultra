@@ -155,8 +155,13 @@ DFlashDraft::DFlashDraft(const DFlashDraftWeights &weights,
                          const ops::Projection &head, ops::DraftVocabulary subset,
                          ops::LogitFinishValues finish, ops::StopTokens stopTokens)
     : weights_(weights), backend_(backend), operators_(operators),
-      selector_(finish.tokens, stopTokens), head_(head), subset_(subset), finish_(finish),
+      selector_(finish.tokens, stopTokens), head_(head), subset_(subset),
+      midSubset_(subset.leading > 98'304u ? ops::DraftVocabulary{98'304u, subset.trailing} : ops::DraftVocabulary{}),
+      fastSubset_(subset.leading > 65'536u ? ops::DraftVocabulary{65'536u, subset.trailing} : ops::DraftVocabulary{}),
+      finish_(finish),
       subsetHead_(subsetRows(backend, head, subset)),
+      midSubsetHead_(midSubset_ != ops::DraftVocabulary{} ? subsetRows(backend, head, midSubset_) : head),
+      fastSubsetHead_(fastSubset_ != ops::DraftVocabulary{} ? subsetRows(backend, head, fastSubset_) : head),
       contextKvProjections_(contextKvRows(backend, weights)) {
   if (head.outputSize != weights.layout.vocabularySize)
     throw std::invalid_argument("a draft's head is its vocabulary's");
@@ -187,10 +192,18 @@ DFlashDraftStep DFlashDraft::step(std::span<const uint32_t> cacheLengths,
   if (cacheLengths.size() != lanes.size() || lanes.size() > anchors.size())
     throw std::invalid_argument("a draft step's lanes, a batch's at most, each have a cache length and a tree");
   std::ranges::transform(lanes, anchors.begin(), &ops::DraftTreeLane::anchor);
-  return {cacheLengths, lanes, vocabulary(subset_, tokens, std::span(anchors).first(lanes.size()))};
+  const auto anchorSpan = std::span(anchors).first(lanes.size());
+  ops::DraftVocabulary chosen{};
+  if (fastSubset_ != ops::DraftVocabulary{}) chosen = vocabulary(fastSubset_, tokens, anchorSpan);
+  if (chosen == ops::DraftVocabulary{} && midSubset_ != ops::DraftVocabulary{})
+    chosen = vocabulary(midSubset_, tokens, anchorSpan);
+  if (chosen == ops::DraftVocabulary{}) chosen = vocabulary(subset_, tokens, anchorSpan);
+  return {cacheLengths, lanes, chosen};
 }
 
 const ops::Projection &DFlashDraft::head(ops::DraftVocabulary vocabulary) const {
+  if (fastSubset_ != ops::DraftVocabulary{} && vocabulary == fastSubset_) return fastSubsetHead_;
+  if (midSubset_ != ops::DraftVocabulary{} && vocabulary == midSubset_) return midSubsetHead_;
   if (vocabulary == subset_) return subsetHead_;
   if (vocabulary == ops::DraftVocabulary{}) return head_;
   throw std::invalid_argument("a draft proposes from the whole vocabulary or its subset");

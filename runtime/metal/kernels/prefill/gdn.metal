@@ -248,10 +248,9 @@ inline void gdn_fla_stage2_phase(
   const uint row_base = (group % GroupsPerHead) * Rows;
   const ulong state_base = (ulong(vh) * D + row_base) * D;
 
-  threadgroup half *S_hi = reinterpret_cast<threadgroup half *>(scratch);
-  threadgroup half *U_tg = reinterpret_cast<threadgroup half *>(scratch) + Rows * D;
-  threadgroup half *U_raw = U_tg + C * Rows;
-  threadgroup float *tail_d = reinterpret_cast<threadgroup float *>(U_raw + C * Rows);
+  threadgroup half *S_hi = reinterpret_cast<threadgroup half *>(scratch);      // 16 * 128 = 4 KiB (aliased with U_out after op_ws)
+  threadgroup half *U_tg = S_hi + Rows * D;                                    // 64 * 16 = 2 KiB
+  threadgroup float *tail_d = reinterpret_cast<threadgroup float *>(U_tg + C * Rows); // 64 * 4 = 256 B
 
   tensor<threadgroup half, dextents<int, 2>, tensor_inline> tShi(S_hi, dextents<int, 2>{int(D), int(Rows)},
                                                                  array<int, 2>{1, int(D)});
@@ -274,16 +273,12 @@ inline void gdn_fla_stage2_phase(
         array<int, 2>{1, int(D)});
     S_reg.load(tSin);
   } else {
-    threadgroup float *S_init = reinterpret_cast<threadgroup float *>(scratch);
-    for (uint idx = tid * 4u; idx < Rows * D; idx += Threads * 4u) {
-      reinterpret_cast<threadgroup float4 *>(S_init + idx)[0] =
-          float4(reinterpret_cast<device const bfloat4 *>(state_in + state_base + idx)[0]);
+#pragma unroll
+    for (ushort i = 0; i < S_reg.get_capacity(); ++i) {
+      if (!S_reg.is_valid_element(i)) continue;
+      auto idx = S_reg.get_multidimensional_index(i);
+      S_reg[i] = float(state_in[state_base + ulong(idx[1]) * D + idx[0]]);
     }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    tensor<threadgroup float, dextents<int, 2>, tensor_inline> tSin(
-        S_init, dextents<int, 2>{int(D), int(Rows)}, array<int, 2>{1, int(D)});
-    S_reg.load(tSin);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
   for (uint c = 0; c < p.chunks; ++c) {
@@ -301,7 +296,7 @@ inline void gdn_fla_stage2_phase(
     if (tid < C) tail_d[tid] = TailD_in[g_base + tid];
     for (uint idx = tid * 8u; idx < C * Rows; idx += Threads * 8u) {
       const uint t = idx / Rows, r = idx % Rows;
-      reinterpret_cast<threadgroup uint4 *>(U_raw + idx)[0] =
+      reinterpret_cast<threadgroup uint4 *>(U_tg + idx)[0] =
           reinterpret_cast<device const uint4 *>(U + chunk_base + ulong(t) * D + row_base + r)[0];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -314,6 +309,7 @@ inline void gdn_fla_stage2_phase(
                                                             array<int, 2>{1, int(D)});
     auto acc_ws = op_ws.template get_destination_cooperative_tensor<decltype(tW), decltype(tShi), float>();
     op_ws.run(tW, tShi, acc_ws);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
 #pragma unroll
     for (ushort i = 0; i < acc_ws.get_capacity(); ++i) {
@@ -321,15 +317,15 @@ inline void gdn_fla_stage2_phase(
       auto idx = acc_ws.get_multidimensional_index(i);
       const uint t = idx[1], r = idx[0];
       const uint pos = t * Rows + r;
-      const float ut = float(U_raw[pos]) - acc_ws[i];
-      U_raw[pos] = half(ut);
+      const float ut = float(U_tg[pos]) - acc_ws[i];
+      S_hi[pos] = half(ut);
       U_tg[pos] = half(ut * tail_d[t]);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint idx = tid * 8u; idx < C * Rows; idx += Threads * 8u) {
       const uint t = idx / Rows, r = idx % Rows;
       reinterpret_cast<device uint4 *>(U + chunk_base + ulong(t) * D + row_base + r)[0] =
-          reinterpret_cast<threadgroup uint4 *>(U_raw + idx)[0];
+          reinterpret_cast<threadgroup uint4 *>(S_hi + idx)[0];
     }
 
     tensor<device bfloat, dextents<int, 2>, tensor_inline> tK(
@@ -800,7 +796,7 @@ GDN_FLA_STAGE1_ENTRY(prefill_gdn_fla_stage1_vh64, 16, 64, 128)
       constant GDNFlaParams &p [[buffer(8)]],                                  \
       uint group [[threadgroup_position_in_grid]],                             \
       uint tid [[thread_index_in_threadgroup]]) {                              \
-    threadgroup uint scratch[2112];                                            \
+    threadgroup uint scratch[1600];                                            \
     gdn_fla_stage2_phase<KeyHeads, ValueHeads, HeadDim, State>(                \
         k, W, U, Gamma_in, TailD_in, state_in, state_out, S_chunks, p,         \
         scratch, group, tid);                                                  \
