@@ -172,6 +172,7 @@ struct AttentionOutputRows final {
   AttentionOutput output = AttentionOutput::Every;
   LinearScratch scratch{};
   LinearInput input = LinearInput::Plain;
+  bool quantizePlain8S4 = false;
 };
 
 // The attention of a command's sequences (at most a batch's) for one layer

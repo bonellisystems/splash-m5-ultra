@@ -1018,11 +1018,11 @@ bool Linear::canFuseHyperUpMix(const LinearPlan &plan, const Projection &p, uint
   return false;
 }
 
-bool Linear::tryAddPlain8HyperDownUpMixSgM8(metal::CommandGraph &graph, const LinearBuffers &b,
-                                           const Projection &down, const Projection &up, metal::MetalBuffer output,
-                                           metal::MetalBuffer normalized, uint32_t rows, uint32_t hidden,
-                                           uint32_t streams) const {
-  if (!rows || rows > 8u || hidden % 32u != 0u || streams != HYPER_CONNECTION_MAXIMUM_STREAMS) return false;
+bool Linear::tryAddPlain8HyperDownUpMix(metal::CommandGraph &graph, const LinearBuffers &b,
+                                       const Projection &down, const Projection &up, metal::MetalBuffer output,
+                                       metal::MetalBuffer normalized, uint32_t rows, uint32_t hidden,
+                                       uint32_t streams, const metal::MetalBuffer &normScales) const {
+  if (!rows || rows > 128u || hidden % 64u != 0u || streams != HYPER_CONNECTION_MAXIMUM_STREAMS) return false;
   if (!isPlain8Projection(down) || !isPlain8Projection(up)) return false;
   if (down.blocks().segments.size() != 1u || up.blocks().segments.size() != 1u) return false;
   const QuantizedSegment &sd = down.blocks().segments.front();
@@ -1031,20 +1031,47 @@ bool Linear::tryAddPlain8HyperDownUpMixSgM8(metal::CommandGraph &graph, const Li
   const uint32_t rank = sd.outputSize;
   if (rank != 256u || sd.columnOffset != 0u || up.inputSize != 256u) return false;
   if (k < 4096u || (k / 256u) % 32u != 0u) return false;
-  if (!b.scratch.partials || b.scratch.partials.sizeBytes() < 8ull * rows * rank * sizeof(float)) return false;
-  if (b.prepared.layout != LinearInput::PrefillInt8 || !b.prepared.source.sameView(b.input)) {
-    graph.add("plain8_quantize_rows_s4", {b.input, b.scratch.input, b.scratch.sums}, Plain8QuantParams{k, rows},
-              {rows, 1, 1}, {128, 1, 1});
-  }
   const uint32_t pKd = down.planeInputs() ? down.planeInputs() : k;
   const uint32_t pKu = up.planeInputs() ? up.planeInputs() : 256u;
-  graph.add("plain8_gemm_sg_m8_split",
-            {b.scratch.input, b.scratch.sums, sd.plane0, sd.meta, b.scratch.partials},
-            Plain8GemmParams{k, rows, rank, 0u, pKd, rank, 8u, streams}, {rank / 32u, 1u, 8u}, {128, 1, 1});
-  graph.add("plain8_hmix_from_partials_sg_m8",
-            {b.scratch.partials, su.plane0, su.meta, std::move(output), std::move(normalized)},
-            Plain8GemmParams{256u, rows, hidden, 0u, pKu, hidden, 8u, streams}, {hidden / 32u, 1u, 1u}, {128, 1, 1});
-  return true;
+
+  if (rows <= 16u && !normScales) {
+    if (!b.scratch.partials || b.scratch.partials.sizeBytes() < 8ull * rows * rank * sizeof(float)) return false;
+    if (b.prepared.layout != LinearInput::PrefillInt8 || !b.prepared.source.sameView(b.input)) {
+      graph.add("plain8_quantize_rows_s4", {b.input, b.scratch.input, b.scratch.sums}, Plain8QuantParams{k, rows},
+                {rows, 1, 1}, {128, 1, 1});
+    }
+    const char *sgTag = rows <= 8u ? "m8" : "m16";
+    graph.add(std::string("plain8_gemm_sg_") + sgTag + "_split",
+              {b.scratch.input, b.scratch.sums, sd.plane0, sd.meta, b.scratch.partials},
+              Plain8GemmParams{k, rows, rank, 0u, pKd, rank, 8u, streams}, {rank / 32u, 1u, 8u}, {128, 1, 1});
+    graph.add(std::string("plain8_hmix_from_partials_sg_") + sgTag,
+              {b.scratch.partials, su.plane0, su.meta, std::move(output), std::move(normalized)},
+              Plain8GemmParams{256u, rows, hidden, 0u, pKu, hidden, 8u, streams}, {hidden / 32u, 1u, 1u}, {128, 1, 1});
+    return true;
+  }
+
+  if (rows > 16u && normScales) {
+    const uint32_t splits = rows <= 32u ? 8u : 4u;
+    if (!b.scratch.partials || b.scratch.partials.sizeBytes() < uint64_t{splits} * rows * rank * sizeof(float))
+      return false;
+    if (b.prepared.layout != LinearInput::PrefillInt8 || !b.prepared.source.sameView(b.input)) {
+      graph.add("plain8_quantize_rows_s4", {b.input, b.scratch.input, b.scratch.sums}, Plain8QuantParams{k, rows},
+                {rows, 1, 1}, {128, 1, 1});
+    }
+    const uint32_t downRowTiles = (rows + 15u) / 16u;
+    graph.add("plain8_gemm_16x64_split",
+              {b.scratch.input, b.scratch.sums, sd.plane0, sd.meta, b.scratch.partials},
+              Plain8GemmParams{k, rows, rank, 0u, pKd, rank, splits, streams},
+              {rank / 64u, downRowTiles, splits}, {128, 1, 1});
+    const uint32_t bm = rows <= 64u ? 16u : 32u;
+    const uint32_t upRowTiles = (rows + bm - 1u) / bm;
+    graph.add(bm == 16u ? "plain8_hmix_from_partials_q8_16x64" : "plain8_hmix_from_partials_q8_32x64",
+              {b.scratch.partials, sd.meta, su.plane0, su.meta, std::move(output), std::move(normalized), normScales},
+              Plain8GemmParams{256u, rows, hidden, pKd / 256u, pKu, hidden, splits, streams},
+              {hidden / 64u, upRowTiles, 1u}, {128, 1, 1});
+    return true;
+  }
+  return false;
 }
 
 void Linear::addHyperUpMix(metal::CommandGraph &graph, const LinearBuffers &b, const Projection &p,

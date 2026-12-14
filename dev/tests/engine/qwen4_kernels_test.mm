@@ -42,6 +42,8 @@
 #include "metal/abi/KvExtent.h"
 #include "metal/abi/HyperConnection.h"
 #include "metal/abi/NgramEmbedding.h"
+#include "metal/abi/PagedAttention.h"
+#include "metal/abi/Plain8.h"
 #include "ops/LaneRows.hpp"
 #include "ops/Linear.hpp"
 
@@ -2563,6 +2565,156 @@ void pleExtentsTest(MetalBackend &backend) {
   check(refused.empty(), "PLE buffers at their extents, and each bf16 norm refused");
 }
 
+// Wave 20C: 0-bit exact parity tests for plain8_hmix_from_partials_sg_m16,
+// plain8_hmix_from_partials_q8_{16,32}x64, and attention_sparse_reduce_kv2_g8_vt_s4.
+void plain8HmixFromPartialsTest(MetalBackend &backend) {
+  std::mt19937 rng(0x20C4455u);
+  std::normal_distribution<float> norm(0.0f, 0.5f);
+  std::uniform_int_distribution<int> codeDist(-120, 120);
+  constexpr uint32_t kHidden = 2048u, kStreams = 4u, kRank = 256u, kDownSs = 32u;
+
+  std::vector<int8_t> upW0(uint64_t{kStreams * kHidden} * kRank);
+  std::vector<float> upMeta(kStreams * kHidden);
+  std::vector<float> downMeta(uint64_t{kRank} * kDownSs);
+  for (int8_t &c : upW0) c = static_cast<int8_t>(codeDist(rng));
+  for (float &m : upMeta) m = 0.002f + std::fabs(norm(rng)) * 0.005f;
+  for (float &m : downMeta) m = 0.002f + std::fabs(norm(rng)) * 0.005f;
+  const MetalBuffer w0Buf = upload(backend, upW0);
+  const MetalBuffer metaBuf = upload(backend, upMeta);
+  const MetalBuffer downMetaBuf = upload(backend, downMeta);
+
+  // 1. plain8_hmix_from_partials_sg_m16 (rows 9, 16) vs plain8_split_reduce_l_q8 (scale_stride=0) + plain8_hmix_sg_m16.
+  for (const uint32_t rows : {9u, 16u}) {
+    constexpr uint32_t splits = 8u;
+    const std::vector<float> parts = randoms(rng, uint64_t{splits} * rows * kRank, 0.4f);
+    const std::vector<uint16_t> nrm = bf16s(randoms(rng, uint64_t{rows} * kStreams * kHidden, 0.7f));
+    const MetalBuffer partsBuf = upload(backend, parts);
+    const MetalBuffer nrmBuf = upload(backend, nrm);
+    const MetalBuffer lowBf = backend.allocateBuffer(uint64_t{rows} * kRank * 2, BufferStorage::Shared, "hmix-low");
+    const MetalBuffer lowQ8 = backend.allocateBuffer(uint64_t{rows} * kRank, BufferStorage::Shared, "hmix-q8");
+    const MetalBuffer lowSc = backend.allocateBuffer(uint64_t{rows} * 4, BufferStorage::Shared, "hmix-sc");
+    const MetalBuffer refOut = backend.allocateBuffer(uint64_t{rows} * kHidden * 2, BufferStorage::Shared, "hmix-ref");
+    const MetalBuffer fusOut = backend.allocateBuffer(uint64_t{rows} * kHidden * 2, BufferStorage::Shared, "hmix-fus");
+
+    CommandGraph graph;
+    graph.add("plain8_split_reduce_l_q8", {partsBuf, lowBf, lowQ8, lowSc, downMetaBuf},
+              Plain8SplitReduceParams{rows, kRank, 0u, kRank, splits, kStreams, 0u, 0u},
+              {(rows + 3u) / 4u, 1u, 1u}, {128, 1, 1});
+    graph.add("plain8_hmix_sg_m16", {lowQ8, lowSc, w0Buf, metaBuf, refOut, nrmBuf},
+              Plain8GemmParams{kRank, rows, kHidden, 0u, kRank, kHidden, 1u, kStreams},
+              {kHidden / 32u, 1u, 1u}, {128, 1, 1});
+    graph.add("plain8_hmix_from_partials_sg_m16", {partsBuf, w0Buf, metaBuf, fusOut, nrmBuf},
+              Plain8GemmParams{kRank, rows, kHidden, 0u, kRank, kHidden, splits, kStreams},
+              {kHidden / 32u, 1u, 1u}, {128, 1, 1});
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    check(std::memcmp(refOut.contents(), fusOut.contents(), uint64_t{rows} * kHidden * 2) == 0,
+          "plain8_hmix_from_partials_sg_m16 rows=" + std::to_string(rows) + " bitwise exact");
+  }
+
+  // 2. plain8_hmix_from_partials_q8_{16,32}x64 (rows 17..128) vs plain8_split_reduce_l_q8 + plain8_hmix_q8_{16,32}x64.
+  for (const uint32_t rows : {17u, 24u, 32u, 48u, 64u, 65u, 96u, 128u}) {
+    const uint32_t splits = rows <= 32u ? 8u : 4u;
+    const uint32_t bm = rows <= 64u ? 16u : 32u;
+    const uint32_t rowTiles = (rows + bm - 1u) / bm;
+    const std::vector<float> parts = randoms(rng, uint64_t{splits} * rows * kRank, 0.4f);
+    std::vector<int8_t> normCodes(uint64_t{rows} * kStreams * kHidden);
+    for (int8_t &c : normCodes) c = static_cast<int8_t>(codeDist(rng));
+    std::vector<float> normScales(uint64_t{rows} * kStreams);
+    for (float &s : normScales) s = 0.005f + std::fabs(norm(rng)) * 0.02f;
+    const MetalBuffer partsBuf = upload(backend, parts);
+    const MetalBuffer ncBuf = upload(backend, normCodes);
+    const MetalBuffer nsBuf = upload(backend, normScales);
+    const MetalBuffer lowBf = backend.allocateBuffer(uint64_t{rows} * kRank * 2, BufferStorage::Shared, "hmixq8-low");
+    const MetalBuffer lowQ8 = backend.allocateBuffer(uint64_t{rows} * kRank, BufferStorage::Shared, "hmixq8-q8");
+    const MetalBuffer lowSc = backend.allocateBuffer(uint64_t{rows} * 4, BufferStorage::Shared, "hmixq8-sc");
+    const MetalBuffer refOut = backend.allocateBuffer(uint64_t{rows} * kHidden * 2, BufferStorage::Shared, "hmixq8-ref");
+    const MetalBuffer fusOut = backend.allocateBuffer(uint64_t{rows} * kHidden * 2, BufferStorage::Shared, "hmixq8-fus");
+
+    CommandGraph graph;
+    graph.add("plain8_split_reduce_l_q8", {partsBuf, lowBf, lowQ8, lowSc, downMetaBuf},
+              Plain8SplitReduceParams{rows, kRank, 0u, kRank, splits, kStreams, kDownSs, 0u},
+              {(rows + 3u) / 4u, 1u, 1u}, {128, 1, 1});
+    const splash::metal::DispatchSize refGrid =
+        bm == 32u ? splash::metal::DispatchSize{16u, ((kHidden / 64u) * rowTiles + 15u) / 16u, 1u}
+                  : splash::metal::DispatchSize{kHidden / 64u, rowTiles, 1u};
+    graph.add(bm == 16u ? "plain8_hmix_q8_16x64" : "plain8_hmix_q8_32x64",
+              {lowQ8, lowSc, w0Buf, metaBuf, refOut, ncBuf, nsBuf},
+              Plain8GemmParams{kRank, rows, kHidden, 0u, kRank, kHidden, 1u, kStreams}, refGrid, {128, 1, 1});
+    graph.add(bm == 16u ? "plain8_hmix_from_partials_q8_16x64" : "plain8_hmix_from_partials_q8_32x64",
+              {partsBuf, downMetaBuf, w0Buf, metaBuf, fusOut, ncBuf, nsBuf},
+              Plain8GemmParams{kRank, rows, kHidden, kDownSs, kRank, kHidden, splits, kStreams},
+              {kHidden / 64u, rowTiles, 1u}, {128, 1, 1});
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+    check(std::memcmp(refOut.contents(), fusOut.contents(), uint64_t{rows} * kHidden * 2) == 0,
+          "plain8_hmix_from_partials_q8_" + std::to_string(bm) + "x64 rows=" + std::to_string(rows) + " bitwise exact");
+  }
+}
+
+void sparseAttentionReduceS4Test(MetalBackend &backend) {
+  std::mt19937 rng(0x20C54A11u);
+  constexpr uint32_t kKvHeads = 2u, kGroup = 8u, kHeadDim = 256u, kTileRows = SPLASH_ATTENTION_TILE_ROWS;
+  constexpr uint32_t kWidth = kKvHeads * kGroup * kHeadDim;
+  constexpr uint32_t kPackedStride = (kKvHeads * kGroup * 2u + 2u * kKvHeads) * kHeadDim;
+  constexpr uint32_t kSplits = 4u, kSeqs = 2u, kTiles = 2u, kTotalRows = 13u;
+  constexpr uint32_t kM = kTileRows * kGroup;
+  constexpr uint32_t kSlots = kTiles * kKvHeads * kSplits;
+
+  std::vector<float> partials = randoms(rng, uint64_t{kSlots} * kM * kHeadDim, 0.5f);
+  std::vector<float> stats(uint64_t{kSlots} * kM * 2u);
+  for (uint64_t i = 0; i < uint64_t{kSlots} * kM; ++i) {
+    stats[i * 2u + 0u] = std::uniform_real_distribution<float>(-2.0f, 2.0f)(rng);
+    stats[i * 2u + 1u] = std::uniform_real_distribution<float>(0.5f, 4.0f)(rng);
+  }
+  const std::vector<uint16_t> packed = bf16s(randoms(rng, uint64_t{kTotalRows} * kPackedStride, 0.8f));
+  const std::array<SplashLaneRows, kSeqs> layout{{{0u, 8u}, {8u, 5u}}};
+  const std::array<uint32_t, kTiles> counts{64u, 64u};
+
+  SplashAttentionParams params{};
+  params.sequences = kSeqs;
+  params.first_sequence = 0u;
+  params.rows = kTotalRows;
+  params.tiles = kTiles;
+  params.trees = 0u;
+  params.last_rows = 0u;
+  params.sequence[0] = SplashAttentionSequence{
+      .committed_tokens = 1024u, .row_bound = 8u, .layout_row = 0u, .stage_row = 0u, .chunk_stride = 8u,
+      .page_table_entries = 64u, .split_count = kSplits, .first_tile = 0u, .first_slot = 0u, .block_stride = 1u,
+      .block_list = 0u};
+  params.sequence[1] = SplashAttentionSequence{
+      .committed_tokens = 2048u, .row_bound = 8u, .layout_row = 0u, .stage_row = 8u, .chunk_stride = 8u,
+      .page_table_entries = 64u, .split_count = kSplits, .first_tile = 1u, .first_slot = kKvHeads * kSplits,
+      .block_stride = 1u, .block_list = 1u};
+
+  const MetalBuffer partsBuf = upload(backend, partials);
+  const MetalBuffer statsBuf = upload(backend, stats);
+  const MetalBuffer packedBuf = upload(backend, packed);
+  const MetalBuffer layoutBuf = upload(backend, std::vector<SplashLaneRows>(layout.begin(), layout.end()));
+  const MetalBuffer countsBuf = upload(backend, std::vector<uint32_t>(counts.begin(), counts.end()));
+  const MetalBuffer refHidden = backend.allocateBuffer(uint64_t{kTotalRows} * kWidth * 2, BufferStorage::Shared, "sa-rh");
+  const MetalBuffer refCodes = backend.allocateBuffer(uint64_t{kTotalRows} * kWidth, BufferStorage::Shared, "sa-rc");
+  const MetalBuffer refScales = backend.allocateBuffer(uint64_t{kTotalRows} * 16, BufferStorage::Shared, "sa-rs");
+  const MetalBuffer fusHidden = backend.allocateBuffer(uint64_t{kTotalRows} * kWidth * 2, BufferStorage::Shared, "sa-fh");
+  const MetalBuffer fusCodes = backend.allocateBuffer(uint64_t{kTotalRows} * kWidth, BufferStorage::Shared, "sa-fc");
+  const MetalBuffer fusScales = backend.allocateBuffer(uint64_t{kTotalRows} * 16, BufferStorage::Shared, "sa-fs");
+
+  CommandGraph graph;
+  graph.add("attention_sparse_reduce_kv2_g8_vt",
+            {partsBuf, statsBuf, packedBuf, refHidden, refHidden, refHidden, layoutBuf, countsBuf},
+            params, {kKvHeads, kM, kTiles}, {kHeadDim, 1, 1});
+  graph.add("plain8_quantize_rows_s4", {refHidden, refCodes, refScales}, Plain8QuantParams{kWidth, kTotalRows},
+            {kTotalRows, 1, 1}, {128, 1, 1});
+  graph.add("attention_sparse_reduce_kv2_g8_vt_s4",
+            {partsBuf, statsBuf, packedBuf, fusHidden, fusCodes, fusScales, layoutBuf, countsBuf},
+            params, {4u, kTileRows, kTiles}, {kHeadDim, 1, 1});
+  static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+
+  const bool hiddenOk = std::memcmp(refHidden.contents(), fusHidden.contents(), uint64_t{kTotalRows} * kWidth * 2) == 0;
+  const bool codesOk = std::memcmp(refCodes.contents(), fusCodes.contents(), uint64_t{kTotalRows} * kWidth) == 0;
+  const bool scalesOk = std::memcmp(refScales.contents(), fusScales.contents(), uint64_t{kTotalRows} * 16) == 0;
+  check(hiddenOk && codesOk && scalesOk,
+        "attention_sparse_reduce_kv2_g8_vt_s4 hidden, s4 codes and scales bitwise exact");
+}
+
 } // namespace
 
 int main(int argc, const char *argv[]) {
@@ -2650,6 +2802,8 @@ int main(int argc, const char *argv[]) {
         pleHashTreeRows(backend);
         hyperExtentsTest(backend);
         pleExtentsTest(backend);
+        plain8HmixFromPartialsTest(backend);
+        sparseAttentionReduceS4Test(backend);
       }
     } catch (const std::exception &error) {
       std::cerr << "qwen4 kernel test error: " << error.what() << '\n';

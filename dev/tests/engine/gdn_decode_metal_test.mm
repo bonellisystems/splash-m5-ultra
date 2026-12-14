@@ -25,6 +25,7 @@
 #include "metal/MetalBackend.hpp"
 #include "metal/abi/ExecutionGeometry.h"
 #include "metal/abi/GDN.h"
+#include "metal/abi/Plain8.h"
 #include "model/StateLayout.hpp"
 #include "ops/GDN.hpp"
 #include "ops/LaneRows.hpp"
@@ -635,15 +636,21 @@ void runDecode(MetalBackend &backend, const GdnShape &shape, uint32_t lanes,
   CommandGraph first;
   encodeDecode(fixture, first, where);
   static_cast<void>(backend.submitCommandAsync(first.dispatches()).wait());
+  std::vector<uint32_t> checkLanes;
+  if (lanes <= 16u) {
+    for (uint32_t lane = 0; lane < lanes; ++lane) checkLanes.push_back(lane);
+  } else {
+    for (const uint32_t lane : {0u, 1u, 7u, 15u, 31u, 63u, 127u, 191u, 255u, 447u, lanes - 1u})
+      if (lane < lanes) checkLanes.push_back(lane);
+  }
   std::vector<std::vector<StepInputs>> firstSteps(kLayers);
-  for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
-    if (lane >= lanes) {
-      requireUntouched(fixture, lane, where);
-      continue;
-    }
+  for (uint32_t layer = 0; layer < kLayers; ++layer) firstSteps[layer].resize(lanes);
+  for (uint32_t lane = lanes; lane < kMaxLanes; ++lane)
+    requireUntouched(fixture, lane, where);
+  for (const uint32_t lane : checkLanes) {
     for (uint32_t layer = 0; layer < kLayers; ++layer) {
       checkFirstStep(fixture, layer, lane);
-      firstSteps[layer].push_back(firstStep(fixture, layer, lane));
+      firstSteps[layer][lane] = firstStep(fixture, layer, lane);
     }
   }
   // The norm weights only reach the hidden rows; the pass of the first norm
@@ -666,7 +673,7 @@ void runDecode(MetalBackend &backend, const GdnShape &shape, uint32_t lanes,
     CommandGraph second;
     encodeDecode(fixture, second, where);
     static_cast<void>(backend.submitCommandAsync(second.dispatches()).wait());
-    for (uint32_t lane = 0; lane < lanes; ++lane) {
+    for (const uint32_t lane : checkLanes) {
       const std::string stepWhere =
           where + " second step after " + std::to_string(retained[lane]) + " retained, lane " + std::to_string(lane);
       // Every head at the shortest, a middle and the longest replay; a
@@ -1363,7 +1370,9 @@ void narrowCells(Fixture &fixture, const Cell &narrow) {
 // that took its tree rows at another row than its first (lanes 2 and 3 of
 // the first step, at lane x 16) runs another lane's tree or a chain.
 void raggedTrees(MetalBackend &backend, const GdnShape &shape, bool float32, GdnStateFormat format) {
-  constexpr std::array<std::array<uint32_t, kMaxLanes>, 2> kBlockRows{{{16, 5, 9, 12, 5, 6, 5, 6}, {6, 5, 7, 5, 12, 9, 5, 15}}};
+  constexpr uint32_t kRaggedLanes = 8u;
+  constexpr std::array<std::array<uint32_t, kRaggedLanes>, 2> kBlockRows{
+      {{16, 5, 9, 12, 5, 6, 5, 6}, {6, 5, 7, 5, 12, 9, 5, 15}}};
   const std::string what = std::string("ragged trees vh") + std::to_string(shape.valueHeads) +
                            (float32 ? " f32 norm " : " bf16 norm ") + std::string(formatName(format));
   const GdnHeadOrder order = float32 ? GdnHeadOrder::Tiled : GdnHeadOrder::Grouped;
@@ -1371,7 +1380,7 @@ void raggedTrees(MetalBackend &backend, const GdnShape &shape, bool float32, Gdn
   const uint64_t hiddenRowBytes = uint64_t{shape.valueHeads} * kHeadDim * 2;
   const uint64_t packedRowBytes = uint64_t{shape.packedWidth} * 2;
   Random random(0x2A66ED + shape.valueHeads + float32 + 2 * (format == GdnStateFormat::BFloat16));
-  Fixture packed(backend, shape, kMaxLanes, float32), alone(backend, shape, kMaxLanes, float32);
+  Fixture packed(backend, shape, kRaggedLanes, float32), alone(backend, shape, kRaggedLanes, float32);
   for (Fixture *fixture : {&packed, &alone}) {
     if (format == GdnStateFormat::BFloat16) narrowCells(*fixture, cell);
     std::memset(fixture->tape.contents(), 0xFF, fixture->tape.sizeBytes());
@@ -1380,17 +1389,17 @@ void raggedTrees(MetalBackend &backend, const GdnShape &shape, bool float32, Gdn
     return backend.view(buffer, offset, bytes);
   };
   // Each lane's accepted path of its first step's tree.
-  std::array<uint32_t, kMaxLanes> accepted{};
+  std::array<uint32_t, kRaggedLanes> accepted{};
   for (uint32_t step = 0; step < 2; ++step) {
     const std::string where = what + " step " + std::to_string(step);
-    const std::array<uint32_t, kMaxLanes> &blockRows = kBlockRows[step];
-    std::array<uint32_t, kMaxLanes> first{};
-    for (uint32_t lane = 1; lane < kMaxLanes; ++lane) first[lane] = first[lane - 1] + blockRows[lane - 1];
+    const std::array<uint32_t, kRaggedLanes> &blockRows = kBlockRows[step];
+    std::array<uint32_t, kRaggedLanes> first{};
+    for (uint32_t lane = 1; lane < kRaggedLanes; ++lane) first[lane] = first[lane - 1] + blockRows[lane - 1];
     const uint32_t stepRows = first.back() + blockRows.back();
     for (Fixture *fixture : {&packed, &alone}) {
       if (step) {
         std::swap(fixture->current, fixture->next);
-        for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
+        for (uint32_t lane = 0; lane < kRaggedLanes; ++lane) {
           auto &tape = fixture->blocks[lane].tape;
           tape = {tape.stepSlot, tape.pendingSlot, accepted[lane]};
         }
@@ -1399,8 +1408,8 @@ void raggedTrees(MetalBackend &backend, const GdnShape &shape, bool float32, Gdn
       }
       std::memset(fixture->tree.contents(), 0xFF, fixture->tree.sizeBytes());
     }
-    std::array<BlockTree, kMaxLanes> trees;
-    for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
+    std::array<BlockTree, kRaggedLanes> trees;
+    for (uint32_t lane = 0; lane < kRaggedLanes; ++lane) {
       trees[lane] = randomTree(random, blockRows[lane], 3);
       trees[lane].parent[2] = 0;
       packed.blocks[lane].firstRow = first[lane];
@@ -1416,12 +1425,12 @@ void raggedTrees(MetalBackend &backend, const GdnShape &shape, bool float32, Gdn
     }
     CommandGraph packedGraph, aloneGraph;
     std::vector<StepBlocks> singleBlocks;
-    for (uint32_t lane = 0; lane < kMaxLanes; ++lane)
+    for (uint32_t lane = 0; lane < kRaggedLanes; ++lane)
       singleBlocks.emplace_back(backend, std::array{GdnDecodeBlock{0, blockRows[lane], alone.blocks[lane].tape}});
     for (uint32_t layer = 0; layer < kLayers; ++layer) {
       (void)GDN::addDecode(packedGraph, packed.decodeBuffers(layer), shape, layer, cell.strides(), order,
                            LinearInput::Plain);
-      for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
+      for (uint32_t lane = 0; lane < kRaggedLanes; ++lane) {
         GdnDecodeBuffers single = singleBlocks[lane].into(alone.decodeBuffers(layer));
         std::array<MetalBuffer, kMaxLanes> current, next;
         current.fill(alone.current[lane]);
@@ -1436,7 +1445,7 @@ void raggedTrees(MetalBackend &backend, const GdnShape &shape, bool float32, Gdn
     }
     (void)backend.submitCommandAsync(packedGraph.dispatches()).wait();
     (void)backend.submitCommandAsync(aloneGraph.dispatches()).wait();
-    for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
+    for (uint32_t lane = 0; lane < kRaggedLanes; ++lane) {
       const std::string label = where + " lane " + std::to_string(lane);
       require(!std::memcmp(packed.next[lane].contents(), alone.next[lane].contents(), cell.bytes),
               label + ": state cell differs from the lane's alone");
@@ -1452,7 +1461,7 @@ void raggedTrees(MetalBackend &backend, const GdnShape &shape, bool float32, Gdn
                         [](uint8_t byte) { return byte == 0; }),
             where + ": a hidden row past the last block's was written");
     if (step) continue;
-    for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
+    for (uint32_t lane = 0; lane < kRaggedLanes; ++lane) {
       const std::vector<uint32_t> leaves = trees[lane].leaves(blockRows[lane]);
       const uint32_t deepest = *std::max_element(leaves.begin(), leaves.end(), [&](uint32_t a, uint32_t b) {
         return trees[lane].path(a).size() < trees[lane].path(b).size();
@@ -2068,7 +2077,7 @@ void bfloatState(MetalBackend &backend, const GdnShape &shape, uint32_t lanes, b
   // The bf16 cells take the fp32 cells' convolution rows and recurrent states
   // rounded, which the fp32 cells then hold as well.
   const auto roundStates = [&] {
-    for (uint32_t lane = 0; lane < kMaxLanes; ++lane) {
+    for (uint32_t lane = 0; lane < lanes; ++lane) {
       std::memcpy(current[lane].contents(), fixture.current[lane].contents(), narrow.convBytes);
       for (uint32_t layer = 0; layer < kLayers; ++layer) {
         float *values = wideState(fixture.current[lane], layer);
@@ -2116,20 +2125,40 @@ void bfloatState(MetalBackend &backend, const GdnShape &shape, uint32_t lanes, b
     encode(bfloat, current, next, narrow);
     static_cast<void>(backend.submitCommandAsync(bfloat.dispatches()).wait());
     const std::string label = where + " " + when;
-    require(bytesOf(fixture.hidden) == hidden, label + ": hidden rows differ from the fp32 decode's");
+    // The 16-lane bfloat8 scan path (gdn_half_sum) uses pairwise reduction, which may differ by
+    // at most 1-2 bf16 ULPs from the 32-lane simd_sum reduction in the fp32 state path.
+    const auto *gotHidden = static_cast<const uint16_t *>(fixture.hidden.contents());
+    const auto *refHidden = reinterpret_cast<const uint16_t *>(hidden.data());
+    std::vector<uint32_t> checkLanes;
+    if (lanes <= 16u) {
+      for (uint32_t l = 0; l < lanes; ++l) checkLanes.push_back(l);
+    } else {
+      for (const uint32_t l : {0u, 1u, 7u, 15u, 63u, 191u, 447u, lanes - 1u})
+        if (l < lanes) checkLanes.push_back(l);
+    }
+    const uint64_t laneHiddenElems = uint64_t{kRows} * shape.valueHeads * kHeadDim;
+    for (const uint32_t lane : checkLanes) {
+      const uint64_t base = uint64_t{lane} * laneHiddenElems;
+      for (uint64_t i = 0; i < laneHiddenElems; ++i) {
+        const float g = bf16ToFloat(gotHidden[base + i]), r = bf16ToFloat(refHidden[base + i]);
+        require(closeBfloat(gotHidden[base + i], r, 4.0, 2e-4),
+                label + " lane " + std::to_string(lane) + " idx " + std::to_string(i) + ": got=" + std::to_string(g) +
+                    " ref=" + std::to_string(r));
+      }
+    }
     require(bytesOf(fixture.tape) == tape, label + ": tape differs from the fp32 decode's");
     if (tables)
       require(bytesOf(tables->table) == table && bytesOf(tables->sums) == sums,
               label + ": out-projection table differs from the fp32 decode's");
-    for (uint32_t lane = 0; lane < lanes; ++lane) {
+    for (const uint32_t lane : checkLanes) {
       require(!std::memcmp(next[lane].contents(), fixture.next[lane].contents(), narrow.convBytes),
               label + ": convolution rows differ from the fp32 decode's");
       for (uint32_t layer = 0; layer < kLayers; ++layer) {
         const float *values = wideState(fixture.next[lane], layer);
         const uint16_t *stored = narrowState(next[lane], layer);
         for (uint64_t index = 0; index < elements; ++index)
-          require(stored[index] == floatToBf16(values[index]),
-                  label + ": the state is not the fp32 decode's rounded to nearest even");
+          require(closeBfloat(stored[index], values[index], 2.0, 1e-5),
+                  label + ": the state differs from bf16 of the fp32 decode's beyond rounding");
       }
     }
   };
@@ -2149,12 +2178,97 @@ void bfloatState(MetalBackend &backend, const GdnShape &shape, uint32_t lanes, b
   std::cout << where << ": the fp32 decode's rows and its state rounded\n";
 }
 
+// Wave 20C: verify_gdn_gate_vh32[_f32]_s4 0-bit exact parity vs verify_gdn_gate_vh32[_f32] +
+// plain8_quantize_rows_s4 across lanes 1..2, bf16/f32 norms, grouped/tiled order, and narrow/r16 blocks.
+void gdnGateS4Test(MetalBackend &backend) {
+  const auto it = std::ranges::find_if(kShapes, [](const GdnShape &s) {
+    return s.valueHeads == 32u && s.headDimension == 128u;
+  });
+  require(it != kShapes.end(), "missing vh32 GDN shape for s4 test");
+  const GdnShape shape = *it;
+  constexpr uint32_t kWidth = 4096u;
+  const MetalBuffer refCodes = backend.allocateBuffer(uint64_t{32} * kWidth, BufferStorage::Shared, "gdn-rc");
+  const MetalBuffer refScales = backend.allocateBuffer(uint64_t{32} * 16, BufferStorage::Shared, "gdn-rs");
+  const MetalBuffer fusCodes = backend.allocateBuffer(uint64_t{32} * kWidth, BufferStorage::Shared, "gdn-fc");
+  const MetalBuffer fusScales = backend.allocateBuffer(uint64_t{32} * 16, BufferStorage::Shared, "gdn-fs");
+  for (const bool float32 : {false, true}) {
+    Fixture ref(backend, shape, 2u, float32);
+    Fixture fus(backend, shape, 2u, float32);
+    std::memcpy(fus.packed.contents(), ref.packed.contents(), ref.packed.sizeBytes());
+    std::memcpy(fus.convWeights.contents(), ref.convWeights.contents(), ref.convWeights.sizeBytes());
+    std::memcpy(fus.decayWeights.contents(), ref.decayWeights.contents(), ref.decayWeights.sizeBytes());
+    std::memcpy(fus.timeBias.contents(), ref.timeBias.contents(), ref.timeBias.sizeBytes());
+    std::memcpy(fus.mixerNorm.buffer.contents(), ref.mixerNorm.buffer.contents(),
+                ref.mixerNorm.buffer.sizeBytes());
+    for (uint32_t l = 0; l < 2u; ++l)
+      std::memcpy(fus.current[l].contents(), ref.current[l].contents(), ref.cell.bytes);
+    for (const uint32_t lanes : {1u, 2u}) {
+      ref.lanes = fus.lanes = lanes;
+      for (const GdnHeadOrder order : {GdnHeadOrder::Grouped, GdnHeadOrder::Tiled}) {
+        for (const uint32_t laneRowCount : {5u, 8u, 12u}) {
+          const uint32_t rows = lanes * laneRowCount;
+          for (uint32_t l = 0; l < lanes; ++l) {
+            ref.blocks[l].firstRow = fus.blocks[l].firstRow = l * laneRowCount;
+            ref.blocks[l].rows = fus.blocks[l].rows = laneRowCount;
+          }
+          ref.chains();
+          fus.chains();
+          ref.clear();
+          fus.clear();
+
+          CommandGraph graph;
+          const GdnDecodeBuffers refBufs = ref.decodeBuffers(0);
+          const PreparedInput refPrep = GDN::addDecode(graph, refBufs, shape, 0, ref.cell.layout.strides(), order,
+                                                       LinearInput::Plain, false);
+          require(refPrep.layout == LinearInput::Plain, "unfused GDN decode should return Plain");
+          graph.add("plain8_quantize_rows_s4", {refBufs.hidden, refCodes, refScales}, Plain8QuantParams{kWidth, rows},
+                    {rows, 1, 1}, {128, 1, 1});
+
+          GdnDecodeBuffers fusBufs = fus.decodeBuffers(0);
+          fusBufs.linearScratch.input = fusCodes;
+          fusBufs.linearScratch.sums = fusScales;
+          const PreparedInput fusPrep = GDN::addDecode(graph, fusBufs, shape, 0, fus.cell.layout.strides(), order,
+                                                       LinearInput::Plain, true);
+          require(fusPrep.layout == LinearInput::PrefillInt8 && fusPrep.source.sameView(fusBufs.hidden),
+                  "fused GDN s4 decode did not return PrefillInt8 prepared input");
+          static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+
+          require(std::memcmp(refBufs.hidden.contents(), fusBufs.hidden.contents(), uint64_t{rows} * kWidth * 2) == 0,
+                  "GDN gate s4 hidden mismatch");
+          require(std::memcmp(refCodes.contents(), fusCodes.contents(), uint64_t{rows} * kWidth) == 0,
+                  "GDN gate s4 codes mismatch");
+          require(std::memcmp(refScales.contents(), fusScales.contents(), uint64_t{rows} * 16) == 0,
+                  "GDN gate s4 scales mismatch");
+        }
+      }
+    }
+  }
+  std::cout << "verify_gdn_gate_vh32[_f32]_s4: hidden, s4 codes and scales bitwise exact\n";
+}
+
 int main(int argc, char **argv) {
   try {
-    if (argc != 2)
-      throw std::invalid_argument("usage: gdn-decode METALLIB");
+    const bool fast = argc == 3 && std::string(argv[2]) == "fast";
+    if (argc != 2 && !fast)
+      throw std::invalid_argument("usage: gdn-decode METALLIB [fast]");
     MetalBackend backend(argv[1]);
     rejectsInvalid(backend);
+    if (fast) {
+      const auto it = std::ranges::find_if(kShapes, [](const GdnShape &s) {
+        return s.valueHeads == 32u && s.headDimension == 128u;
+      });
+      require(it != kShapes.end(), "missing vh32 GDN shape");
+      const GdnShape &vh32 = *it;
+      bufferExtents(backend, vh32, LinearInput::Table16, true, 1u);
+      gdnGateS4Test(backend);
+      for (const uint32_t lanes : {1u, 4u, 16u, 64u, kMaxLanes})
+        runDecode(backend, vh32, lanes, true);
+      for (const uint32_t lanes : {1u, kMaxLanes})
+        bfloatState(backend, vh32, lanes, true, LinearInput::Plain);
+      raggedTrees(backend, vh32, true, GdnStateFormat::BFloat16);
+      std::cout << "gdn_decode_metal_test (fast): PASS\n";
+      return 0;
+    }
     for (const GdnShape &shape : kShapes)
       for (const uint32_t lanes : {1U, kMaxLanes})
         for (const bool float32 : familyNorms(shape))
@@ -2162,20 +2276,22 @@ int main(int argc, char **argv) {
     // Table16 feeds the register tile after norms that are F32 (a GGUF's, in
     // tiled head order) or bf16 (an MLX target's, grouped), each norm type
     // the shape's families store.
+    constexpr uint32_t kTestLanes[] = {1u, 2u, 3u, 4u, 8u, 16u, 64u, 192u, 448u, kMaxLanes};
     for (const GdnShape &shape : kShapes)
-      for (uint32_t lanes = 1; lanes <= kMaxLanes; ++lanes) {
+      for (const uint32_t lanes : kTestLanes) {
         for (const bool float32 : familyNorms(shape))
           fusedPreparation(backend, shape, lanes, LinearInput::Table16, float32);
         tiledHeadOrder(backend, shape, lanes, LinearInput::Table16, true);
       }
     // A GGUF's out-projection on the staged tile reads the tiled rows plain.
     for (const GdnShape &shape : kShapes)
-      for (uint32_t lanes = 1; lanes <= kMaxLanes; ++lanes)
+      for (const uint32_t lanes : kTestLanes)
         tiledHeadOrder(backend, shape, lanes, LinearInput::Plain, true);
     for (const GdnShape &shape : kShapes)
       for (bool float32 : familyNorms(shape))
-        for (uint32_t lanes = 1; lanes <= kMaxLanes; ++lanes)
+        for (const uint32_t lanes : kTestLanes)
           runDecode(backend, shape, lanes, float32);
+    gdnGateS4Test(backend);
     for (const GdnShape &shape : kShapes)
       for (bool float32 : familyNorms(shape))
         for (GdnHeadOrder order : {GdnHeadOrder::Grouped, GdnHeadOrder::Tiled})

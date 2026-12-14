@@ -136,7 +136,7 @@ struct Model {
 inline gguf_reference::Fmt fitting(size_t i, uint32_t K) {
   for (size_t j = 0; j < gguf_reference::FMT_COUNT; ++j) {
     const gguf_reference::Fmt g = gguf_reference::Fmt((i + j) % gguf_reference::FMT_COUNT);
-    if (K % quant_column_unit(kQuantFormats[g].block_elements) == 0) return g;
+    if (!quant_plain8_format(g) && K % quant_column_unit(kQuantFormats[g].block_elements) == 0) return g;
   }
   throw std::logic_error("no format fits the row");
 }

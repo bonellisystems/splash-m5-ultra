@@ -391,7 +391,8 @@ void GDN::addPrefillBatch(metal::CommandGraph &graph, GdnPrefillBatchBuffers buf
 
 PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffers,
                              GdnShape shape, uint32_t layer,
-                             GdnStateStrides state, GdnHeadOrder order, LinearInput input) {
+                             GdnStateStrides state, GdnHeadOrder order, LinearInput input,
+                             bool quantizePlain8S4) {
   const uint32_t lanes = static_cast<uint32_t>(buffers.tapes.size());
   // Each lane holds 1 to laneCap of the step's rows.
   if (!lanes || lanes > SPLASH_MAXIMUM_BATCH_WIDTH || !state.valid() || !buffers.laneCap ||
@@ -448,6 +449,16 @@ PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffer
     requireTableScratch(buffers.linearScratch, input, shape.valueHeads * shape.headDimension, rows);
   requireStates(shape, state, layer, lanes, buffers.currentStates, buffers.nextStates);
   if (kernel.suffix == "_vh32" && lanes <= 2u) {
+    // Validate norm and s4 scratch buffers before encoding splitName so an invalid buffer never leaves a partial graph.
+    const bool useS4 = !prepare && quantizePlain8S4 && rows <= 32u && shape.valueHeads * shape.headDimension == 4096u;
+    if (useS4) {
+      requireBytes(buffers.linearScratch.input, uint64_t{rows} * 4096u, "plain8 GDN s4 codes");
+      requireBytes(buffers.linearScratch.sums, uint64_t{rows} * 4u * sizeof(float), "plain8 GDN s4 scales");
+    }
+    const std::string gateName =
+        useS4 ? normKernel("verify_gdn_gate_vh32", buffers.mixerNorm, shape.headDimension) + "_s4"
+              : normKernel(std::string("verify_gdn_gate") + tableSuffix(input) + "_vh32", buffers.mixerNorm,
+                           shape.headDimension);
     // 4-way value-row split (128-256 TGs across 80 cores) + bit-identical gated norm pass.
     const std::string splitName = stateKernel("verify_gdn_split4_vh32", state.format) +
                                   (most > SPLASH_GDN_NARROW_ROWS ? "_r16" : "");
@@ -456,12 +467,16 @@ PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffer
                buffers.hidden, buffers.tree, buffers.laneRows},
               params, {uint64_t{shape.valueHeads} * 4u, lanes, 1});
     graph.addresses(laneTable(buffers.currentStates, buffers.nextStates), true);
+    if (useS4) {
+      graph.add(gateName,
+                {buffers.packed, buffers.mixerNorm.buffer, buffers.hidden, buffers.laneRows,
+                 buffers.linearScratch.input, buffers.linearScratch.sums},
+                params, {4u, buffers.laneCap, lanes}, {256u, 1u, 1u});
+      return {buffers.hidden, LinearInput::PrefillInt8};
+    }
     metal::BufferList gateBindings{buffers.packed, buffers.mixerNorm.buffer, buffers.hidden, buffers.laneRows};
     if (prepare)
       gateBindings.insert(gateBindings.end(), {buffers.linearScratch.input, buffers.linearScratch.sums});
-    const std::string gateName =
-        normKernel(std::string("verify_gdn_gate") + tableSuffix(input) + "_vh32", buffers.mixerNorm,
-                   shape.headDimension);
     graph.add(gateName, std::move(gateBindings), params, {shape.valueHeads, lanes, 1});
     if (!prepare) return {};
     return {buffers.hidden, input};

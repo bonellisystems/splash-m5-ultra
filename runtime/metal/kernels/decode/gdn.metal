@@ -920,6 +920,89 @@ inline void gdn_decode_gate_batch_phase(
   }
 }
 
+// Fused Gated RMSNorm + 4-quarter Plain8 INT8 quantization for 32-head GDN decode
+// (K = 4096 -> 4 quarters of 8 output heads each). Grid {4, laneCap, lanes}, Threads {256, 1, 1}:
+// 8 SGs = 8 consecutive output heads in quarter q -> writes bit-identical gdn_hidden + 0-bit exact
+// plain8_quantize_rows_s4 codes & scales! Deletes 30 plain8_quantize_rows_s4 launches on B1/B2.
+template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim,
+          uint PackedWidth, class W>
+inline void gdn_decode_gate_s4_batch_phase(
+    device const bfloat *packed, device const W *norm_weight,
+    device bfloat *gdn_hidden, device const SplashLaneRows *lane_rows,
+    device int8_t *out_codes, device float *out_scales,
+    constant GDNDecodeBatchParams &params, uint3 group, uint lane,
+    uint simd_group, threadgroup float *sg_max, threadgroup uint *sg_fin) {
+#pragma clang fp reassociate(off)
+  constexpr uint Groups = HeadDim / 32;
+  constexpr uint ZOffset = ConvDim;
+  constexpr uint HeadsPerKey = ValueHeads / KeyHeads;
+  static_assert(ValueHeads == 32u && HeadDim == 128u, "s4 fused GDN gate assumes 32x128 = 4096");
+  const uint q = group.x;
+  const uint token = group.y;
+  const uint batch = group.z;
+  const uint first_row = lane_rows[batch].first;
+  const uint rows = lane_rows[batch].rows;
+  if (token >= rows) return;
+
+  const bool tiled = (params.flags & GDN_TILED_HEADS) != 0;
+  const bool sigmoid_gate = (params.flags & GDN_SIGMOID_GATE) != 0;
+  const uint out_head = q * 8u + simd_group;
+  const uint value_head =
+      tiled ? (out_head % KeyHeads) * HeadsPerKey + (out_head / KeyHeads) : out_head;
+  const ulong row = ulong(first_row + token);
+  const ulong hidden_base = (row * ValueHeads + out_head) * HeadDim;
+  device const bfloat *packed_row = packed + row * PackedWidth;
+
+  bfloat gate[Groups];
+  W weight[Groups];
+  float value[Groups];
+  for (uint g = 0; g < Groups; ++g) {
+    const uint dim = 32u * g + lane;
+    gate[g] = packed_row[ZOffset + value_head * HeadDim + dim];
+    weight[g] = norm_weight[dim];
+    value[g] = float(gdn_hidden[hidden_base + dim]);
+  }
+  float total = 0.0f;
+  for (uint g = 0; g < Groups; ++g)
+    total += simd_sum(value[g] * value[g]);
+  const float inverse = rsqrt(total / HeadDim + kRmsEpsilon);
+
+  float gated_f[Groups];
+  float amax = 0.0f;
+  uint fin = 1u;
+  for (uint g = 0; g < Groups; ++g) {
+    const uint dim = 32u * g + lane;
+    const bfloat normalized = bfloat((value[g] * inverse) * float(weight[g]));
+    const float z = float(gate[g]);
+    const bfloat gated = bfloat((float(normalized) * (sigmoid_gate ? 1.0f : z)) /
+                                (1.0f + fast::exp2(-1.44269504089f * z)));
+    gdn_hidden[hidden_base + dim] = gated;
+    const float gf = float(gated);
+    gated_f[g] = gf;
+    if (!isfinite(gf)) fin = 0u;
+    amax = max(amax, fabs(gf));
+  }
+  amax = simd_max(amax);
+  fin = simd_and(fin);
+  if (lane == 0u) {
+    sg_max[simd_group] = amax;
+    sg_fin[simd_group] = fin;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float q_max = max(max(max(sg_max[0], sg_max[1]), max(sg_max[2], sg_max[3])),
+                          max(max(sg_max[4], sg_max[5]), max(sg_max[6], sg_max[7])));
+  const uint q_fin = sg_fin[0] & sg_fin[1] & sg_fin[2] & sg_fin[3] &
+                     sg_fin[4] & sg_fin[5] & sg_fin[6] & sg_fin[7];
+  const float scale = q_fin ? (q_max / 127.0f) : NAN;
+  const float inv = (q_fin && q_max > 0.0f) ? (127.0f / q_max) : 0.0f;
+  if (simd_group == 0u && lane == 0u) out_scales[row * 4u + q] = scale;
+  for (uint g = 0; g < Groups; ++g) {
+    const uint dim = 32u * g + lane;
+    const float qv = clamp(rint(gated_f[g] * inv), -127.0f, 127.0f);
+    out_codes[hidden_base + dim] = int8_t(int(qv));
+  }
+}
+
 // A lane's state after the first `rows` rows of the path it accepted of its
 // step (`retained_rows`, the row mask its acceptance wrote, metal/abi/
 // VerifyTree.h), the one its next step folds when the lane retained exactly
@@ -1132,6 +1215,23 @@ GDN_GATE_KERNEL(verify_gdn_gate_vh32, 16, 32, 128, 8192, 12544, bfloat)
 GDN_GATE_KERNEL(verify_gdn_gate_vh32_f32, 16, 32, 128, 8192, 12544, float)
 GDN_GATE_TABLE_KERNEL(verify_gdn_gate_table16_vh32, 16, 32, 128, 8192, 12544, gguf_sg::Table16, bfloat)
 GDN_GATE_TABLE_KERNEL(verify_gdn_gate_table16_vh32_f32, 16, 32, 128, 8192, 12544, gguf_sg::Table16, float)
+#define GDN_GATE_S4_KERNEL(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, W) \
+  kernel void Name( \
+      device const bfloat *packed [[buffer(0)]], device const W *gdn_norm_weight [[buffer(1)]], \
+      device bfloat *gdn_hidden [[buffer(2)]], device const SplashLaneRows *lane_rows [[buffer(3)]], \
+      device int8_t *out_codes [[buffer(4)]], device float *out_scales [[buffer(5)]], \
+      constant GDNDecodeBatchParams &params [[buffer(6)]], \
+      uint3 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]], \
+      uint simd_group [[simdgroup_index_in_threadgroup]]) { \
+    threadgroup float sg_max[8]; \
+    threadgroup uint sg_fin[8]; \
+    gdn_decode_gate_s4_batch_phase<KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, W>( \
+        packed, gdn_norm_weight, gdn_hidden, lane_rows, out_codes, out_scales, params, group, lane, simd_group, \
+        sg_max, sg_fin); \
+  }
+GDN_GATE_S4_KERNEL(verify_gdn_gate_vh32_s4, 16, 32, 128, 8192, 12544, bfloat)
+GDN_GATE_S4_KERNEL(verify_gdn_gate_vh32_f32_s4, 16, 32, 128, 8192, 12544, float)
+#undef GDN_GATE_S4_KERNEL
 #undef GDN_GATE_TABLE_KERNEL
 #undef GDN_GATE_KERNEL
 

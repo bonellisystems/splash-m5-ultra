@@ -281,6 +281,25 @@ bool usePlain8Narrow(const MoePlan &plan, const BlockMoeWeights &weights) noexce
          shape.expertIntermediateSize <= 512u && plan.rows() <= 16u;
 }
 
+bool usePlain8NarrowG4(const MoePlan &plan, const BlockMoeWeights &weights) noexcept {
+  const MoeShape shape = plan.shape();
+  return usePlain8Narrow(plan, weights) && plan.rows() >= 3u && plan.rows() <= 16u &&
+         shape.hiddenSize % 512u == 0u && shape.expertIntermediateSize == 512u;
+}
+
+bool useFusedBf16Router(const QuantizedSegment &router, uint32_t rows, MoeShape shape, FloatTile routerTile) noexcept {
+  return router.formatId == GGUF_FMT_BF16 && routerTile == FloatTile::Simdgroup && rows > 0u && rows <= 32u &&
+         shape.router == MoeRouter::Softmax && shape.sharedSlices == 1u && shape.sharedGate && !shape.selectionBias &&
+         shape.experts <= SPLASH_MOE_EXPERT_SLOTS && shape.hiddenSize <= 2048u && shape.hiddenSize % 8u == 0u;
+}
+
+bool useFusedBf16RouterQ8(const MoeBuffers &buffers, const BlockMoeWeights &weights, const MoePlan &plan) noexcept {
+  const MoeShape shape = plan.shape();
+  return buffers.lanes > 0u && !weights.stream && isPlain8Experts(shape, weights) &&
+         (!usePlain8Narrow(plan, weights) || usePlain8NarrowG4(plan, weights)) &&
+         useFusedBf16Router(weights.router, plan.rows(), shape, plan.configuration().ggufRouterTile);
+}
+
 bool hasMixedFormats(const MoeShape shape, const BlockMoeWeights &weights) noexcept {
   return shape.sharedSlices > 0 &&
          (weights.gate.routed.formatId != weights.gate.shared.formatId ||
@@ -312,13 +331,15 @@ MoeGroupParams groupParams(const MoePlan &plan, const BlockMoeWeights &weights) 
   const bool plain8NarrowSg =
       usePlain8Narrow(plan, weights) && plan.rows() <= 16u && shape.hiddenSize % 512u == 0u &&
       shape.expertIntermediateSize == 512u;
+  const bool plain8NarrowG4 = usePlain8NarrowG4(plan, weights);
   const bool plain8G4Fast = plain8 && plan.rows() >= 768u && shape.expertIntermediateSize == 512u;
   const bool plain8M128 = plain8 && !plain8G4Fast && plan.rows() >= 2048u && plan.tileRows() == 64u;
   const bool plain8M64 = plain8G4Fast || (plain8 && !plain8M128 && plan.rows() >= 768u && plan.tileRows() <= 32u);
   const bool int8M128 = plan.configuration().int8Passes && plan.tileRows() == 128;
   const bool int8M128Fused = useInt8FusedGateUpQ8(plan, weights) && int8M128;
   const uint32_t gateUpCols =
-      plain8NarrowSg ? shape.expertIntermediateSize / 32u
+      plain8NarrowG4 ? shape.expertIntermediateSize / 128u
+      : plain8NarrowSg ? shape.expertIntermediateSize / 32u
       : plain8G4Fast ? shape.expertIntermediateSize / 128u
       : plain8 ? shape.expertIntermediateSize / GGUF_TILE_COLUMNS
       : int8M128Fused ? (shape.expertIntermediateSize / GGUF_TILE_COLUMNS) * 2u
@@ -540,25 +561,43 @@ void addPlain8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, con
   const auto [upSw0, upSmeta] = sharedOrSlots(weights.up);
   const auto [downSw0, downSmeta] = sharedOrSlots(weights.down);
 
+  const bool skipInputQuant = useFusedBf16RouterQ8(buffers, weights, plan);
   if (usePlain8Narrow(plan, weights)) {
-    // Narrow B1 / DFlash2 verify mode (rows <= 16): zero-gather per-SG K-split NAX gate+up + parallel 4-group down!
+    // Narrow B1 / DFlash2 verify mode (rows <= 16): zero-gather per-SG NAX gate+up + parallel 4-group down!
     const bool useSg = rows <= 16u && hidden % 512u == 0u && intermediate == 512u;
-    const char *gateUpKernel = !useSg ? "plain8_moe_narrow_gate_up_m16"
-                                      : (rows <= 8u ? "plain8_moe_narrow_gate_up_sg_m8"
-                                                    : "plain8_moe_narrow_gate_up_sg_m16");
-    graph.add("plain8_quantize_rows_packed", {buffers.input, scratch.expertIntermediate},
-              Plain8QuantParams{hidden, rows}, {rows, 1, 1}, {128, 1, 1});
+    const bool useG4 = usePlain8NarrowG4(plan, weights);
     const Plain8MoeNarrowParams np{
         {hidden, intermediate, shape.experts, floorSlots, chunkSlots, MOE_TILES_ALL, routes, shape.sharedSlices},
         rows,
         shape.routesPerToken()};
-    graph.add(gateUpKernel,
-              {scratch.expertIntermediate, scratch.groupedRoutes, scratch.tileDescriptors, scratch.tileCount, gateSw0,
-               gateSmeta, upSw0, upSmeta, scratch.expertOutput, weights.slotTable, weights.expertScales},
-              np, {group.gate_up_columns, tiles, 1u}, gateUpGrid, {useSg ? 256u : 128u, 1, 1});
-    graph.addresses(weights.chunks.planes());
-    graph.add("plain8_quantize_rows_g4_packed", {scratch.expertOutput, scratch.expertIntermediate},
-              Plain8QuantParams{intermediate, routes}, {routes, 1, 1}, {128, 1, 1});
+    if (useG4) {
+      // Ping-pong: packed int8 input in expertOutput -> fused BN=128 gate+up+g4 directly into expertIntermediate ->
+      // down into expertOutput. Deletes 40 plain8_quantize_rows_g4_packed launches + BF16 intermediate round-trip!
+      if (!skipInputQuant) {
+        graph.add("plain8_quantize_rows_packed", {buffers.input, scratch.expertOutput},
+                  Plain8QuantParams{hidden, rows}, {rows, 1, 1}, {128, 1, 1});
+      }
+      const char *gateUpKernel =
+          rows <= 8u ? "plain8_moe_narrow_gate_up_g4_sg_m8" : "plain8_moe_narrow_gate_up_g4_sg_m16";
+      graph.add(gateUpKernel,
+                {scratch.expertOutput, scratch.groupedRoutes, scratch.tileDescriptors, scratch.tileCount, gateSw0,
+                 gateSmeta, upSw0, upSmeta, scratch.expertIntermediate, weights.slotTable, weights.expertScales},
+                np, {group.gate_up_columns, tiles, 1u}, gateUpGrid, {256u, 1, 1});
+      graph.addresses(weights.chunks.planes());
+    } else {
+      const char *gateUpKernel = !useSg ? "plain8_moe_narrow_gate_up_m16"
+                                        : (rows <= 8u ? "plain8_moe_narrow_gate_up_sg_m8"
+                                                      : "plain8_moe_narrow_gate_up_sg_m16");
+      graph.add("plain8_quantize_rows_packed", {buffers.input, scratch.expertIntermediate},
+                Plain8QuantParams{hidden, rows}, {rows, 1, 1}, {128, 1, 1});
+      graph.add(gateUpKernel,
+                {scratch.expertIntermediate, scratch.groupedRoutes, scratch.tileDescriptors, scratch.tileCount, gateSw0,
+                 gateSmeta, upSw0, upSmeta, scratch.expertOutput, weights.slotTable, weights.expertScales},
+                np, {group.gate_up_columns, tiles, 1u}, gateUpGrid, {useSg ? 256u : 128u, 1, 1});
+      graph.addresses(weights.chunks.planes());
+      graph.add("plain8_quantize_rows_g4_packed", {scratch.expertOutput, scratch.expertIntermediate},
+                Plain8QuantParams{intermediate, routes}, {routes, 1, 1}, {128, 1, 1});
+    }
     graph.add(useSg ? "plain8_moe_down_g4_sg_m8" : "plain8_moe_down_g4_m16",
               {scratch.expertIntermediate, scratch.tileDescriptors, scratch.tileCount, downSw0, downSmeta,
                scratch.expertOutput, weights.slotTable, weights.expertScales},
@@ -570,8 +609,10 @@ void addPlain8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, con
   }
 
   // General grouped path (B32..B256 decode & prefill): gather packed int8 codes/scales, gate_up, 4-group quantize, down.
-  graph.add("plain8_quantize_rows_packed", {buffers.input, scratch.expertOutput}, Plain8QuantParams{hidden, rows},
-            {rows, 1, 1}, {128, 1, 1});
+  if (!skipInputQuant) {
+    graph.add("plain8_quantize_rows_packed", {buffers.input, scratch.expertOutput}, Plain8QuantParams{hidden, rows},
+              {rows, 1, 1}, {128, 1, 1});
+  }
   graph.add("plain8_moe_gather",
             {scratch.expertOutput, scratch.groupedRoutes, scratch.tileDescriptors, scratch.tileCount,
              scratch.groupedInput},
@@ -701,9 +742,18 @@ void MoE::addRouting(metal::CommandGraph &graph, const MoeBuffers &buffers, cons
   if (lanes > SPLASH_MAXIMUM_BATCH_WIDTH) throw std::invalid_argument("a MoE step has more lanes than a batch");
   if (lanes) requireBytes(buffers.laneRows, uint64_t{lanes} * sizeof(SplashLaneRows), "MoE lane rows");
   group.lanes = lanes;
-  MoE::addRoutes(graph, buffers.input, weights.router, weights.sharedScalarGate, weights.selectionBias,
-                 scratch.groupedInput, scratch.selectedExperts, scratch.routingWeights, rows, shape,
-                 plan.configuration().ggufRouterTile);
+  if (useFusedBf16RouterQ8(buffers, weights, plan)) {
+    const MoeRouteParams route{rows, shape.hiddenSize, shape.experts, shape.expertsPerToken};
+    const bool r2 = rows > 16u;
+    graph.add(r2 ? "moe_router_fused_bf16_f32_r2_q8" : "moe_router_fused_bf16_f32_q8",
+              {buffers.input, weights.router.plane0, weights.sharedScalarGate.plane0, scratch.selectedExperts,
+               scratch.routingWeights, scratch.expertOutput},
+              route, {r2 ? (rows + 1u) / 2u : rows, 1u, 1u}, {512u, 1u, 1u});
+  } else {
+    MoE::addRoutes(graph, buffers.input, weights.router, weights.sharedScalarGate, weights.selectionBias,
+                   scratch.groupedInput, scratch.selectedExperts, scratch.routingWeights, rows, shape,
+                   plan.configuration().ggufRouterTile);
+  }
   // The expert passes launch the live tiles alone, on grids the grouping
   // writes with the tile count: a one-lane 35B decode step fills a median of
   // 30 of the 65 tiles it could, and the idle ones' threadgroups, returning at
@@ -810,6 +860,20 @@ void MoE::addRoutes(metal::CommandGraph &graph, const metal::MetalBuffer &input,
   // kernel of that width reads, which weights gated shared slices by the
   // sigmoid of the input's product with the scalar gate.
   const uint32_t width = shape.routerWidth();
+  if (useFusedBf16Router(router, rows, shape, routerTile)) {
+    requireBytes(input, uint64_t{rows} * shape.hiddenSize * sizeof(uint16_t), "fused router input");
+    requireBytes(router.plane0, uint64_t{shape.experts} * shape.hiddenSize * sizeof(uint16_t), "fused router weight");
+    requireBytes(sharedScalarGate.plane0, uint64_t{shape.hiddenSize} * sizeof(float), "fused router shared gate");
+    const uint64_t routes = uint64_t{rows} * shape.routesPerToken();
+    requireBytes(selected, routes * sizeof(uint32_t), "fused router selected");
+    requireBytes(routingWeights, routes * sizeof(float), "fused router weights");
+    const MoeRouteParams route{rows, shape.hiddenSize, shape.experts, shape.expertsPerToken};
+    const bool r2 = rows > 16u;
+    graph.add(r2 ? "moe_router_fused_bf16_f32_r2" : "moe_router_fused_bf16_f32",
+              {input, router.plane0, sharedScalarGate.plane0, selected, routingWeights}, route,
+              {r2 ? (rows + 1u) / 2u : rows, 1u, 1u}, {512u, 1u, 1u});
+    return;
+  }
   addGgufFloat(graph, input, router, scores, rows, width, 0, FloatOutput::Float32, routerTile);
   const MoeRouteParams route{rows, shape.hiddenSize, shape.experts, shape.expertsPerToken};
   const std::string select = routingKernel("moe_route_select_f32", shape, &CompiledMoeRouting::selectSuffix);

@@ -37,7 +37,8 @@ using namespace splash;
 using splash::test::require;
 
 constexpr uint32_t kChunk = model::ExecutionLimits::prefillTokenBudget;
-constexpr uint64_t kLayerPairs = 534'774'784;
+constexpr uint64_t kLayerPairs =
+    uint64_t{kChunk} * (262'144 - kChunk) + uint64_t{kChunk} * (kChunk + 1) / 2;
 
 // A runtime's geometry of `layout`: its commands a prefill group's chunks
 // (`groups`) or one, its K/V spilling (`spills`, a block-sparse target's) or
@@ -85,12 +86,17 @@ void testPairCapIsTodaysPerLayerCap() {
 
 void testStreamedGroupHalvesPast61K() {
   const model::RuntimeGeometry geometry = geometryOf<model::Qwen3_6MoeLayout>(true);
-  require(layerPairs(geometry, 61'183, 4 * kChunk) <= kLayerPairs &&
-              layerPairs(geometry, 61'184, 4 * kChunk) > kLayerPairs,
-          "a streamed 35B's group of 8192 rows does not fit the bound up to position 61,183 alone");
-  require(layerPairs(geometry, 128'511, 2 * kChunk) <= kLayerPairs &&
-              layerPairs(geometry, 128'512, 2 * kChunk) > kLayerPairs,
-          "half a streamed 35B's group does not fit the bound up to position 128,511 alone");
+  const auto maxPositionFor = [](uint32_t rows) {
+    return static_cast<uint32_t>((kLayerPairs - uint64_t{rows} * (rows + 1) / 2) / rows);
+  };
+  const uint32_t fullMax = maxPositionFor(4 * kChunk);
+  const uint32_t halfMax = maxPositionFor(2 * kChunk);
+  require(layerPairs(geometry, fullMax, 4 * kChunk) <= kLayerPairs &&
+              layerPairs(geometry, fullMax + 1, 4 * kChunk) > kLayerPairs,
+          "a streamed 35B's full group does not fit the bound up to its computed maximum position alone");
+  require(layerPairs(geometry, halfMax, 2 * kChunk) <= kLayerPairs &&
+              layerPairs(geometry, halfMax + 1, 2 * kChunk) > kLayerPairs,
+          "half a streamed 35B's group does not fit the bound up to its computed maximum position alone");
 }
 
 // Qwen3.5-122B-A10B's 48 layers, every fourth attention (layers 3, 7, ...,
@@ -113,11 +119,12 @@ void testLayerPairsIgnorePasses() {
 
 void testFlintHalvesPastNativeLikeDense() {
   const model::RuntimeGeometry geometry = geometryOf<model::FlintLayout>(true);
-  require(layerPairs(geometry, 260'096, kChunk) == kLayerPairs && layerPairs(geometry, 260'097, kChunk) > kLayerPairs,
+  const uint32_t endPos = 262'144 - kChunk;
+  require(layerPairs(geometry, endPos, kChunk) == kLayerPairs && layerPairs(geometry, endPos + 1, kChunk) > kLayerPairs,
           "a Flint chunk past its native window kept within the bound: its full-history layers did not count");
   // A pass of sliding layers alone counts the full-history layers' pairs.
   for (uint32_t pass = 0; pass < geometry.target.layers; ++pass)
-    require(layerPairs(geometry, 260'097, kChunk, pass, geometry.target.layers - pass) > kLayerPairs,
+    require(layerPairs(geometry, endPos + 1, kChunk, pass, geometry.target.layers - pass) > kLayerPairs,
             "a Flint pass of one layer lowered the heaviest layer's pairs");
 }
 

@@ -16,10 +16,10 @@ namespace splash::model {
 namespace {
 
 // At >= 32 lanes, pack only the real proposal rows (1..activePos) and skip the unused anchor row 0;
-// at >= 96 lanes, VerifyBudget rarely verifies beyond depth 4 (3 at >= 192 lanes), cutting draft LM head
-// work with zero target-model intelligence loss.
+// at >= 96 lanes, VerifyBudget rarely verifies beyond depth 4 (3 at >= 192 lanes, 1 at >= 448 lanes),
+// cutting draft LM head work with zero target-model intelligence loss.
 uint32_t packedDraftPositions(uint32_t lanes) noexcept {
-  return lanes >= 192u ? 3u : lanes >= 96u ? 4u : lanes >= 32u ? 7u : 0u;
+  return lanes >= 448u ? 1u : lanes >= 192u ? 3u : lanes >= 96u ? 4u : lanes >= 32u ? 7u : 0u;
 }
 
 void requireLayout(const DFlashDraftLayout &layout) {
@@ -214,7 +214,8 @@ void DFlashDraft::addSelection(metal::CommandGraph &graph, const ops::DraftSelec
   const auto lanes = static_cast<uint32_t>(step.lanes.size());
   const uint32_t activePos = packedDraftPositions(lanes);
   const uint32_t selectorStride =
-      (activePos == 3u && weights_.layout.attentionShape().causal) ? 4u : ExecutionLimits::draftQueryRows;
+      (activePos > 0u && activePos <= 3u && weights_.layout.attentionShape().causal) ? 4u
+                                                                                     : ExecutionLimits::draftQueryRows;
   selector_.add(graph, buffers, {weights_.predecessorCodebook, weights_.successorCodebook}, step.vocabulary,
                 head(step.vocabulary).outputSize, step.lanes,
                 operators_.draftSelectorShards(lanes), finish_.softcap, activePos, selectorStride);
@@ -327,7 +328,7 @@ void DFlashDraft::addDecode(metal::CommandGraph &graph, DFlashDecodeBuffers buff
   }
   const DFlashDraftLayout &layout = weights_.layout;
   const uint32_t activePos = packedDraftPositions(lanes);
-  const bool compactR4 = (activePos == 3u && layout.attentionShape().causal);
+  const bool compactR4 = (activePos > 0u && activePos <= 3u && layout.attentionShape().causal);
   const uint32_t queryRows = compactR4 ? 4u : ExecutionLimits::draftQueryRows;
   const uint32_t rows = lanes * queryRows;
   const auto attentionPlan =

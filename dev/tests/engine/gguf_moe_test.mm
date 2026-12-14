@@ -72,6 +72,7 @@
 #include "MoeFixture.hpp"
 #include "metal/abi/Gguf.h"
 #include "metal/abi/MoE.h"
+#include "metal/abi/Plain8.h"
 #include "ops/LaneRows.hpp"
 
 #import <Foundation/Foundation.h>
@@ -367,7 +368,7 @@ QuantizedSegment gatheredValues(MetalBackend &backend, Fmt f, uint32_t N, uint32
 int nativeRowWeights(MetalBackend &backend) {
   int failures = 0;
   for (uint32_t f = 0; f < GGUF_FMT_COUNT; ++f) {
-    if (float16(Fmt(f))) continue;
+    if (float16(Fmt(f)) || quant_plain8_format(f)) continue;
     int formatFailures = 0;
     std::string ks;
     for (const uint32_t K : {96u, 160u, 512u, 2048u}) {
@@ -1642,8 +1643,10 @@ int moe(MetalBackend &backend) {
                                          std::array<const char *, 3>{"q5k", "nvfp4", "q80"}})
       models.push_back({fmtNamed(gate), fmtNamed(up), fmtNamed(down), fmtNamed(gate), fmtNamed(up), fmtNamed(down)});
   } else {
-    for (int f = 0; f < FMT_COUNT; ++f)
+    for (int f = 0; f < FMT_COUNT; ++f) {
+      if (quant_plain8_format(f)) continue;
       for (const bool upInGateFormats : {false, true}) models.push_back(modelFormats(shape, f, upInGateFormats));
+    }
   }
   for (const std::array<Fmt, 6> &formatSet : models) {
     const Model m = makeModel(backend, shape, formatSet);
@@ -2249,11 +2252,215 @@ int stagedTiles(MetalBackend &backend, const char *metallib) {
   return failures;
 }
 
+// Wave 20C: Fused BF16 decode router (moe_router_fused_bf16_f32[_r2][_q8]) + fused narrow MoE
+// gate+up+g4 (plain8_moe_narrow_gate_up_g4_sg_m8 / sg_m16) exact parity verification.
+int fusedBf16RouterAndPlain8NarrowG4(MetalBackend &backend) {
+  int failures = 0;
+  std::mt19937 gen(0x20C2026u);
+  std::normal_distribution<float> norm(0.0f, 0.35f);
+  std::uniform_int_distribution<int> codeDist(-120, 120);
+
+  // Part A: moe_router_fused_bf16_f32[_r2][_q8] vs gguf_float_bf16_f32 + moe_route_select_f32 + plain8_quantize_rows_packed.
+  for (const auto &[K, experts] : std::array<std::pair<uint32_t, uint32_t>, 2>{{{512u, 32u}, {2048u, 256u}}}) {
+    constexpr uint32_t topK = 8u;
+    const MoeShape shape{.hiddenSize = K,
+                         .experts = experts,
+                         .expertsPerToken = topK,
+                         .expertIntermediateSize = 512u,
+                         .router = splash::ops::MoeRouter::Softmax,
+                         .sharedSlices = 1u,
+                         .sharedGate = true,
+                         .selectionBias = false,
+                         .routedScale = 1.0F};
+    std::vector<uint16_t> routerBf16(uint64_t{experts} * K);
+    for (uint16_t &v : routerBf16) v = splash::test::floatToBf16(norm(gen));
+    std::vector<float> gateF32(K);
+    for (float &v : gateF32) v = norm(gen);
+    const MetalBuffer routerBuf = upload(backend, routerBf16.data(), routerBf16.size() * 2, "w20c-router-bf16");
+    const MetalBuffer gateBuf = upload(backend, gateF32.data(), gateF32.size() * 4, "w20c-shared-gate");
+    const QuantizedSegment routerSeg = QuantizedSegment::rows(GGUF_FMT_BF16, experts, K, routerBuf);
+    const QuantizedSegment gateSeg = QuantizedSegment::floats(1u, K, gateBuf);
+
+    for (const uint32_t rows : {1u, 3u, 8u, 16u, 17u, 24u, 32u}) {
+      const uint32_t routes = rows * shape.routesPerToken();
+      std::vector<uint16_t> inBf16(uint64_t{rows} * K);
+      for (uint16_t &v : inBf16) v = splash::test::floatToBf16(norm(gen));
+      const MetalBuffer inBuf = upload(backend, inBf16.data(), inBf16.size() * 2, "w20c-router-in");
+      const MetalBuffer scores =
+          backend.allocateBuffer(uint64_t{rows} * SPLASH_MOE_EXPERT_SLOTS * 4, BufferStorage::Shared, "w20c-scores");
+      const MetalBuffer refSel = backend.allocateBuffer(routes * 4, BufferStorage::Shared, "w20c-ref-sel");
+      const MetalBuffer refW = backend.allocateBuffer(routes * 4, BufferStorage::Shared, "w20c-ref-w");
+      const MetalBuffer refPacked =
+          backend.allocateBuffer(uint64_t{rows} * (K + 4), BufferStorage::Shared, "w20c-ref-packed");
+      const MetalBuffer fusSel = backend.allocateBuffer(routes * 4, BufferStorage::Shared, "w20c-fus-sel");
+      const MetalBuffer fusW = backend.allocateBuffer(routes * 4, BufferStorage::Shared, "w20c-fus-w");
+      const MetalBuffer q8Sel = backend.allocateBuffer(routes * 4, BufferStorage::Shared, "w20c-q8-sel");
+      const MetalBuffer q8W = backend.allocateBuffer(routes * 4, BufferStorage::Shared, "w20c-q8-w");
+      const MetalBuffer fusPacked =
+          backend.allocateBuffer(uint64_t{rows} * (K + 4), BufferStorage::Shared, "w20c-fus-packed");
+
+      CommandGraph graph;
+      splash::ops::addGgufFloat(graph, inBuf, routerSeg, scores, rows, SPLASH_MOE_EXPERT_SLOTS, 0,
+                                FloatOutput::Float32, FloatTile::Simdgroup);
+      const MoeRouteParams rp{rows, K, experts, topK};
+      graph.add("moe_route_select_f32", {scores, inBuf, gateBuf, refSel, refW}, rp, {rows, 1, 1},
+                {SPLASH_MOE_EXPERT_SLOTS, 1, 1});
+      graph.add("plain8_quantize_rows_packed", {inBuf, refPacked}, Plain8QuantParams{K, rows}, {rows, 1, 1},
+                {128, 1, 1});
+      MoE::addRoutes(graph, inBuf, routerSeg, gateSeg, {}, scores, fusSel, fusW, rows, shape, FloatTile::Simdgroup);
+      const bool r2 = rows > 16u;
+      graph.add(r2 ? "moe_router_fused_bf16_f32_r2_q8" : "moe_router_fused_bf16_f32_q8",
+                {inBuf, routerBuf, gateBuf, q8Sel, q8W, fusPacked}, rp, {r2 ? (rows + 1u) / 2u : rows, 1u, 1u},
+                {512u, 1u, 1u});
+      static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+
+      const auto *rs = static_cast<const uint32_t *>(refSel.contents());
+      const auto *rw = static_cast<const float *>(refW.contents());
+      const auto *fs = static_cast<const uint32_t *>(fusSel.contents());
+      const auto *fw = static_cast<const float *>(fusW.contents());
+      const auto *qs = static_cast<const uint32_t *>(q8Sel.contents());
+      const auto *qw = static_cast<const float *>(q8W.contents());
+      bool ok = std::memcmp(rs, fs, routes * 4) == 0 && std::memcmp(rs, qs, routes * 4) == 0 &&
+                std::memcmp(fw, qw, routes * 4) == 0 &&
+                std::memcmp(refPacked.contents(), fusPacked.contents(), uint64_t{rows} * (K + 4)) == 0;
+      float maxDiff = 0.0f;
+      for (uint32_t i = 0; i < routes; ++i) {
+        const float d = std::fabs(fw[i] - rw[i]);
+        maxDiff = std::max(maxDiff, d);
+        if ((i % (topK + 1u)) == topK) {
+          if (std::memcmp(&fw[i], &rw[i], 4) != 0) ok = false;
+        } else if (d > 1e-5f) {
+          ok = false;
+        }
+      }
+      if (!ok) {
+        printf("  fused BF16 router K=%u E=%u rows=%u: maxDiff=%.3e FAIL\n", K, experts, rows, maxDiff);
+        ++failures;
+      }
+    }
+  }
+  printf("%-20s fused BF16 decode router (_r2, _q8) K=512,2048 rows=1..32: %s\n", "bf16-router",
+         failures ? "FAIL" : "ok");
+
+  // Part B: plain8_moe_narrow_gate_up_g4_sg_m8 & sg_m16 (0-bit exact vs unfused + plain8_quantize_rows_g4_packed).
+  constexpr uint32_t K = 2048u, N = 512u, E = 32u, topK = 8u;
+  const MoeShape p8Shape{.hiddenSize = K,
+                         .experts = E,
+                         .expertsPerToken = topK,
+                         .expertIntermediateSize = N,
+                         .router = splash::ops::MoeRouter::Softmax,
+                         .sharedSlices = 1u,
+                         .sharedGate = true,
+                         .selectionBias = false,
+                         .routedScale = 1.0F};
+  const auto makePlain8Proj = [&](uint32_t outPerExpert, uint32_t inSize) {
+    const uint64_t routedCodes = uint64_t{E} * outPerExpert * inSize;
+    const uint64_t routedMeta = uint64_t{E} * outPerExpert * (inSize / 256u);
+    const uint64_t sharedCodes = uint64_t{outPerExpert} * inSize;
+    const uint64_t sharedMeta = uint64_t{outPerExpert} * (inSize / 256u);
+    std::vector<int8_t> rc(routedCodes), sc(sharedCodes);
+    std::vector<float> rm(routedMeta), sm(sharedMeta);
+    for (int8_t &c : rc) c = static_cast<int8_t>(codeDist(gen));
+    for (int8_t &c : sc) c = static_cast<int8_t>(codeDist(gen));
+    for (float &m : rm) m = 0.002f + std::fabs(norm(gen)) * 0.004f;
+    for (float &m : sm) m = 0.002f + std::fabs(norm(gen)) * 0.004f;
+    MetalBuffer r0 = upload(backend, rc.data(), rc.size(), "p8-r-w0");
+    MetalBuffer rmeta = upload(backend, rm.data(), rm.size() * 4, "p8-r-meta");
+    MetalBuffer s0 = upload(backend, sc.data(), sc.size(), "p8-s-w0");
+    MetalBuffer smeta = upload(backend, sm.data(), sm.size() * 4, "p8-s-meta");
+    return BlockExpertProjection{
+        QuantizedSegment::planes(GGUF_FMT_PLAIN8, E * outPerExpert, inSize, r0, MetalBuffer{}, rmeta),
+        QuantizedSegment::planes(GGUF_FMT_PLAIN8, outPerExpert, inSize, s0, MetalBuffer{}, smeta)};
+  };
+  const BlockExpertProjection gateP = makePlain8Proj(N, K);
+  const BlockExpertProjection upP = makePlain8Proj(N, K);
+  const BlockExpertProjection downP = makePlain8Proj(K, N);
+  std::vector<uint16_t> routerBf16(uint64_t{E} * K);
+  for (uint16_t &v : routerBf16) v = splash::test::floatToBf16(norm(gen));
+  std::vector<float> gateF32(K), expScales(uint64_t{E} * 3u, 1.0f);
+  for (float &v : gateF32) v = norm(gen);
+  std::vector<uint32_t> slotsVec(E);
+  std::iota(slotsVec.begin(), slotsVec.end(), 0u);
+  BlockMoeWeights weights{};
+  weights.router =
+      QuantizedSegment::rows(GGUF_FMT_BF16, E, K, upload(backend, routerBf16.data(), routerBf16.size() * 2, "p8-rt"));
+  weights.sharedScalarGate =
+      QuantizedSegment::floats(1u, K, upload(backend, gateF32.data(), gateF32.size() * 4, "p8-sg"));
+  weights.gate = gateP;
+  weights.up = upP;
+  weights.down = downP;
+  weights.slotTable = upload(backend, slotsVec.data(), slotsVec.size() * 4, "p8-slots");
+  weights.slots = E;
+  weights.expertScales = upload(backend, expScales.data(), expScales.size() * 4, "p8-escales");
+  weights.chunks = splash::ops::residentExpertChunks(weights);
+
+  int p8Failures = 0;
+  for (const uint32_t rows : {3u, 8u, 9u, 16u}) {
+    MoeConfig cfg{MoeExpertTile::M8};
+    cfg.narrowRows = 16;
+    const MoePlan plan = MoE::plan(p8Shape, rows, cfg);
+    const splash::ops::MoeWorkspace ws = plan.workspace();
+    const auto alloc = [&](uint64_t bytes) {
+      return backend.allocateBuffer(std::max<uint64_t>(bytes, 16), BufferStorage::Shared, "p8-ws");
+    };
+    MoeScratch scratch{alloc(ws.selectedExpertsBytes), alloc(ws.routingWeightsBytes),  alloc(ws.tileDescriptorsBytes),
+                       alloc(ws.tileCountBytes),       alloc(ws.groupedRoutesBytes), alloc(ws.routeRowsBytes),
+                       alloc(ws.expertSlotsBytes),     alloc(ws.groupedInputBytes),  alloc(ws.expertIntermediateBytes),
+                       alloc(ws.expertOutputBytes),    {},                           {},
+                       {},                             {}};
+    std::vector<uint16_t> inBf16(uint64_t{plan.inputRows()} * K, 0u), resBf16(uint64_t{rows} * K);
+    for (uint64_t i = 0; i < uint64_t{rows} * K; ++i) inBf16[i] = splash::test::floatToBf16(norm(gen));
+    for (uint16_t &v : resBf16) v = splash::test::floatToBf16(norm(gen));
+    const MetalBuffer inBuf = upload(backend, inBf16.data(), inBf16.size() * 2, "p8-in");
+    const MetalBuffer resBuf = upload(backend, resBf16.data(), resBf16.size() * 2, "p8-res");
+    const MetalBuffer fusedOut = alloc(uint64_t{rows} * K * 2);
+    const SplashLaneRows lr{0u, rows};
+    const MetalBuffer laneRowsBuf = upload(backend, &lr, sizeof(lr), "p8-lr");
+
+    const splash::ops::MoeBuffers buffers{
+        .input = inBuf, .residual = resBuf, .output = fusedOut, .scratch = scratch, .lanes = 1u, .laneRows = laneRowsBuf};
+    CommandGraph graph;
+    MoE::addRouting(graph, buffers, weights, plan);
+    MoE::addRouted(graph, buffers, weights, plan);
+    static_cast<void>(backend.submitCommandAsync(graph.dispatches()).wait());
+
+    // Reference: unfused plain8_quantize_rows_packed + plain8_moe_narrow_gate_up_sg_m{8,16} +
+    // plain8_quantize_rows_g4_packed using the exact same grouped tiles!
+    const uint32_t routes = rows * p8Shape.routesPerToken();
+    const MetalBuffer refPacked = alloc(uint64_t{rows} * (K + 4));
+    const MetalBuffer refInterBf = alloc(uint64_t{routes} * N * 2);
+    const MetalBuffer refInterG4 = alloc(uint64_t{routes} * (N + 16));
+    const Plain8MoeNarrowParams np{
+        {K, N, E, E, E, MOE_TILES_ALL, routes, 1u}, rows, p8Shape.routesPerToken()};
+    CommandGraph refGraph;
+    refGraph.add("plain8_quantize_rows_packed", {inBuf, refPacked}, Plain8QuantParams{K, rows}, {rows, 1, 1},
+                 {128, 1, 1});
+    refGraph.add(rows <= 8u ? "plain8_moe_narrow_gate_up_sg_m8" : "plain8_moe_narrow_gate_up_sg_m16",
+                 {refPacked, scratch.groupedRoutes, scratch.tileDescriptors, scratch.tileCount,
+                  gateP.shared.plane0, gateP.shared.meta, upP.shared.plane0, upP.shared.meta, refInterBf,
+                  weights.slotTable, weights.expertScales},
+                 np, {N / 32u, plan.maximumTiles(), 1u}, {256, 1, 1});
+    refGraph.addresses(weights.chunks.planes());
+    refGraph.add("plain8_quantize_rows_g4_packed", {refInterBf, refInterG4}, Plain8QuantParams{N, routes},
+                 {routes, 1, 1}, {128, 1, 1});
+    static_cast<void>(backend.submitCommandAsync(refGraph.dispatches()).wait());
+
+    if (std::memcmp(scratch.expertIntermediate.contents(), refInterG4.contents(), uint64_t{routes} * (N + 16)) != 0) {
+      printf("  plain8_moe_narrow_gate_up_g4 rows=%u: intermediate g4 mismatch FAIL\n", rows);
+      ++p8Failures;
+    }
+  }
+  printf("%-20s plain8 narrow gate_up_g4 (m8/m16) rows=3,8,9,16 bitwise: %s\n", "plain8-g4-narrow",
+         p8Failures ? "FAIL" : "ok");
+  return failures + p8Failures;
+}
+
 int main(int argc, const char *argv[]) {
   @autoreleasepool {
     const bool stress = argc == 4 && std::string(argv[2]) == "float-stress";
-    if (argc != 2 && !stress) {
-      std::cerr << "usage: gguf-moe <production-and-test.metallib> [float-stress <iterations>]\n";
+    const bool quickW20c = argc == 3 && std::string(argv[2]) == "w20c";
+    if (argc != 2 && !stress && !quickW20c) {
+      std::cerr << "usage: gguf-moe <production-and-test.metallib> [float-stress <iterations>|w20c]\n";
       return 2;
     }
     try {
@@ -2265,13 +2472,30 @@ int main(int argc, const char *argv[]) {
         printf("float-stress: %d of %d iterations failed\n", failed, iterations);
         return failed ? 1 : 0;
       }
+      if (quickW20c) {
+        bufferExtents(backend);
+        const int failed = fusedBf16RouterAndPlain8NarrowG4(backend) + bfloat16Weights(backend) +
+                           nativeRouter(backend) +
+                           laneRowsRoute(backend, "lanes of 8/5/2/1/7/3/8/1 rows, 29 of no lane", 64,
+                                         {{0, 8}, {8, 5}, {13, 2}, {15, 1}, {16, 7}, {23, 3}, {26, 8}, {34, 1}}) +
+                           laneRowsRoute(backend, "parallel verified grouping 192 rows across 12 lanes", 192,
+                                         {{0, 12},  {16, 10}, {32, 14}, {48, 8},  {64, 15}, {80, 9},
+                                          {96, 13}, {112, 11}, {128, 16}, {144, 7}, {160, 12}, {176, 10}});
+        if (failed) {
+          std::cerr << "gguf_moe_test (w20c): " << failed << " failures\n";
+          return 1;
+        }
+        std::cout << "gguf_moe_test (w20c): PASS\n";
+        return 0;
+      }
       bufferExtents(backend);
       // The float projections and the router's formats are the same
       // whatever the routing: a biased routing's build runs its MoE alone.
       const bool floats = !kShape.selectionBias;
-      const int failures = (floats ? floatProjection(backend) + bfloat16Weights(backend) + nativeRowWeights(backend) +
-                                         nativePairs(backend) + floatPairs(backend) + floatSegments(backend, 64) +
-                                         floatSegments(backend, 96) + floatOnlyChain(backend)
+      const int failures = (floats ? fusedBf16RouterAndPlain8NarrowG4(backend) + floatProjection(backend) +
+                                         bfloat16Weights(backend) + nativeRowWeights(backend) + nativePairs(backend) +
+                                         floatPairs(backend) + floatSegments(backend, 64) + floatSegments(backend, 96) +
+                                         floatOnlyChain(backend)
                                    : 0) +
                            moe(backend) + routingLoads(backend) + (floats ? nativeRouter(backend) : 0) +
                            permutedSlots(backend) +

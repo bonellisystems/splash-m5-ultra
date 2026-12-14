@@ -231,14 +231,17 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
   // step of its own took 1.0 us a mix at 16 rows on a 16-core M5 Pro, its
   // dispatch. Else it runs apart, into the up projection's table where that
   // reads one.
-  // B1 fast path: fuse hyper.down split-reduce + silu + k256 quantize directly into hyper.up mix (rows <= 8; at 9..16 partials is 128 KB so separate reduce + plain8_hmix_sg_m16 avoids 64x redundant L2 traffic).
+  // B1..B16 fast path: fuse hyper.down split-reduce + silu + k256 quantize directly into hyper.up mix
+  // (rows <= 16 via sg_m8/sg_m16, rows 17..128 with Q8-only streams via q8_16x64/q8_32x64),
+  // deleting all 81 plain8_split_reduce_l_q8 launches and h.low/codes DRAM round-trips (0-bit exact!).
   const bool lowInDown =
       upPlan.input() == ops::LinearInput::Plain && ops::Linear::takesHyperLow(downPlan, hyper.down);
-  if (canFuseHmix && lowInDown && !fuseExternalQ8 && !fuseNextQ8 && step.rows <= 8u &&
-      linear.tryAddPlain8HyperDownUpMixSgM8(
+  if (canFuseHmix && lowInDown && !fuseExternalQ8 && !fuseNextQ8 && step.rows <= 128u &&
+      linear.tryAddPlain8HyperDownUpMix(
           step.graph,
-          {.input = h.normalized, .output = h.low, .scratch = scratch, .prepared = downPrepared},
-          hyper.down, hyper.up, output, h.normalized, step.rows, hs.hidden, hs.streams)) {
+          {.input = h.normalized, .output = h.low, .scratch = downScratch, .prepared = downPrepared},
+          hyper.down, hyper.up, output, plain8NormQ8Only ? normQ8Codes : h.normalized, step.rows, hs.hidden,
+          hs.streams, plain8NormQ8Only ? normQ8Scales : metal::MetalBuffer{})) {
     return {};
   }
   const ops::PreparedInput downOut = linear.add(

@@ -849,3 +849,95 @@ SPARSE_REDUCE(attention_sparse_reduce_kv2_g12_vt, 2, 12, 256)
 SPARSE_REDUCE(attention_sparse_reduce_kv2_g8_vt, 2, 8, 256)
 #undef SPARSE_REDUCE
 #undef SPARSE_REDUCE_KERNEL
+
+// Fused Sparse Attention Reduce + Gate + 4-Quarter Plain8 INT8 Quantization (Heads=2, Group=8, HeadDim=256, K=4096):
+// Grid {4 quarters, SPLASH_ATTENTION_TILE_ROWS (8), dispatch.tiles}, Threads {256, 1, 1} (8 SGs = HeadDim 256).
+// Quarter q owns 4 consecutive query heads (1024 elements): kv_head = q >> 1, half_g = q & 1.
+// Writes bit-identical hidden + 0-bit exact plain8_quantize_rows_s4 codes & scales! Deletes 10 quantize launches!
+kernel void attention_sparse_reduce_kv2_g8_vt_s4(
+    device const float *partials [[buffer(0)]],
+    device const float *statistics [[buffer(1)]],
+    device const bfloat *packed_qkv [[buffer(2)]],
+    device bfloat *hidden [[buffer(3)]],
+    device int8_t *out_codes [[buffer(4)]],
+    device float *out_scales [[buffer(5)]],
+    device const SplashLaneRows *layout [[buffer(6)]],
+    device const uint *counts [[buffer(7)]],
+    constant SplashAttentionParams &params [[buffer(8)]],
+    uint3 group [[threadgroup_position_in_grid]],
+    uint thread_index [[thread_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]],
+    ushort sg [[simdgroup_index_in_threadgroup]]) {
+  constexpr uint Heads = 2u;
+  constexpr uint Group = 8u;
+  constexpr uint HeadDim = 256u;
+  constexpr uint QHeads = Heads * Group;
+  constexpr uint Width = QHeads * HeadDim;
+  constexpr uint PackedStride = QHeads * 2u * HeadDim + 2u * Heads * HeadDim;
+  constexpr uint Rows = SPLASH_ATTENTION_TILE_ROWS;
+  threadgroup float weights[SplashAttentionMaximumSplits];
+  threadgroup float group_values[HeadDim / 32u];
+  threadgroup float sg_max[8];
+  threadgroup uint sg_fin[8];
+
+  const uint q = group.x;
+  const uint kv_head = q >> 1u;
+  const uint half_g = q & 1u;
+  const uint tile_row = group.y;
+  const uint s = splash_attention_sequence_of_tile(params, group.z);
+  constant SplashAttentionSequence &sequence = params.sequence[s];
+  const uint tile_index = group.z - sequence.first_tile;
+  const SplashAttentionRows rows = splash_attention_rows(layout, params, s);
+  const SplashAttentionTile tile =
+      splash_attention_tile<Heads, Group, HeadDim>(params, sequence, rows, kv_head, tile_index);
+  if (!tile.active || tile_row >= tile.active_rows || thread_index >= HeadDim)
+    return;
+  const SplashAttentionOutput place =
+      splash_attention_output(params, s, rows, tile.first_position - sequence.committed_tokens + tile_row);
+  if (!place.writes)
+    return;
+  const uint count = splash_sparse_list_count(
+      counts, sequence.block_stride, sequence.block_list + tile_index, tile.first_position, tile.active_rows);
+  const uint written = splash_sparse_written_splits(count, tile.splits);
+
+  float vals[4];
+  float amax = 0.0f;
+  uint fin = 1u;
+  for (uint h = 0u; h < 4u; ++h) {
+    if (h > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint g_in_kv = half_g * 4u + h;
+    const uint fused_row = tile_row * Group + g_in_kv;
+    const uint query_head = kv_head * Group + g_in_kv;
+    const bfloat value = splash_attention_combine_splits<Group, Rows, HeadDim>(
+        partials, statistics, tile.active_rows, written, tile.first_slot, fused_row, thread_index, weights,
+        group_values);
+    const float gate =
+        float(packed_qkv[place.packed * PackedStride + query_head * 2u * HeadDim + HeadDim + thread_index]);
+    const bfloat elem = bfloat(float(value) * splash_sigmoid(gate));
+    hidden[place.output * Width + query_head * HeadDim + thread_index] = elem;
+    const float xf = float(elem);
+    vals[h] = xf;
+    if (!isfinite(xf)) fin = 0u;
+    amax = max(amax, fabs(xf));
+  }
+  amax = simd_max(amax);
+  fin = simd_and(fin);
+  if (lane == 0u) {
+    sg_max[sg] = amax;
+    sg_fin[sg] = fin;
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const float q_max = max(max(max(sg_max[0], sg_max[1]), max(sg_max[2], sg_max[3])),
+                          max(max(sg_max[4], sg_max[5]), max(sg_max[6], sg_max[7])));
+  const uint q_fin = sg_fin[0] & sg_fin[1] & sg_fin[2] & sg_fin[3] &
+                     sg_fin[4] & sg_fin[5] & sg_fin[6] & sg_fin[7];
+  const float scale = q_fin ? (q_max / 127.0f) : NAN;
+  const float inv = (q_fin && q_max > 0.0f) ? (127.0f / q_max) : 0.0f;
+  if (thread_index == 0u) out_scales[place.output * 4u + q] = scale;
+#pragma unroll
+  for (uint h = 0u; h < 4u; ++h) {
+    const uint query_head = kv_head * Group + half_g * 4u + h;
+    const float qv = clamp(rint(vals[h] * inv), -127.0f, 127.0f);
+    out_codes[place.output * Width + query_head * HeadDim + thread_index] = int8_t(int(qv));
+  }
+}

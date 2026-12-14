@@ -459,10 +459,12 @@ public:
                      const LinearPlan &plan, uint32_t hidden, uint32_t streams,
                      const metal::MetalBuffer &outCodes = {}, const metal::MetalBuffer &outScales = {},
                      const metal::MetalBuffer &normScales = {}) const;
-  bool tryAddPlain8HyperDownUpMixSgM8(metal::CommandGraph &graph, const LinearBuffers &downBuffers,
-                                      const Projection &down, const Projection &up, metal::MetalBuffer output,
-                                      metal::MetalBuffer normalized, uint32_t rows, uint32_t hidden,
-                                      uint32_t streams) const;
+  // Fused hyper.down split + hyper.up + hyper_connection_mix directly from partials (rows <= 128),
+  // eliminating plain8_split_reduce_l_q8 dispatches and h.low/codes DRAM round-trips (0-bit parity).
+  bool tryAddPlain8HyperDownUpMix(metal::CommandGraph &graph, const LinearBuffers &downBuffers,
+                                  const Projection &down, const Projection &up, metal::MetalBuffer output,
+                                  metal::MetalBuffer normalized, uint32_t rows, uint32_t hidden,
+                                  uint32_t streams, const metal::MetalBuffer &normScales = {}) const;
   // Returns what the scratch table describes after the dispatch.
   PreparedInput add(metal::CommandGraph &graph, LinearBuffers buffers,
                     const Projection &projection, const LinearPlan &plan,
