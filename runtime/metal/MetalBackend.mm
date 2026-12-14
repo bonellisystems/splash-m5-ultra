@@ -25,6 +25,7 @@
 #include <filesystem>
 #include <iomanip>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <new>
 #include <optional>
@@ -418,8 +419,9 @@ struct MetalAllocation {
     BufferReach reach = BufferReach::Bound;
     // A table's: the views of Addressed buffers each range of its bytes
     // holds the addresses of (MetalBackend::setTableReach), which each
-    // encoder that uses those bytes declares. Ranges never overlap.
-    std::vector<TableReach> reaches;
+    // encoder that uses those bytes declares. Ranges never overlap and are
+    // keyed by range end (offsetBytes + lengthBytes) for O(log N) lookup/update.
+    std::map<uint64_t, TableReach> reaches;
     // The owner of wrapped memory (MetalBackend::wrapSharedMemory), which is
     // never released: our views keep it as well as Metal's deallocator.
     std::shared_ptr<void> owner;
@@ -1204,11 +1206,11 @@ struct MetalBackend::Impl {
         // A reach is declared once per encoder, so a table that reaches
         // itself ends.
         void reach(const MetalAllocation &allocation, uint64_t offsetBytes, uint64_t lengthBytes) {
-            for (const TableReach &range : allocation.reaches) {
-                if (range.offsetBytes >= offsetBytes + lengthBytes ||
-                    offsetBytes >= range.offsetBytes + range.lengthBytes)
-                    continue;
-                Reach &resolved = resolve(range.reached);
+            if (lengthBytes == 0 || allocation.reaches.empty()) return;
+            const uint64_t queryEnd = offsetBytes + lengthBytes;
+            for (auto it = allocation.reaches.upper_bound(offsetBytes);
+                 it != allocation.reaches.end() && it->second.offsetBytes < queryEnd; ++it) {
+                Reach &resolved = resolve(it->second.reached);
                 if (resolved.declaredIn == current_) continue;
                 resolved.declaredIn = current_;
                 use(resolved.allocations, true);
@@ -1249,8 +1251,8 @@ struct MetalBackend::Impl {
         };
 
         Reach &resolve(const std::shared_ptr<const std::vector<ReachedView>> &source) {
-            const auto known = std::ranges::find(reaches_, source, &Reach::source);
-            if (known != reaches_.end()) return *known;
+            const auto [it, inserted] = reachIndex_.emplace(source.get(), reaches_.size());
+            if (!inserted) return reaches_[it->second];
             Reach &added = reaches_.emplace_back();
             added.source = source;
             for (const ReachedView &view : *source) {
@@ -1286,6 +1288,7 @@ struct MetalBackend::Impl {
         // A deque, so a Reach stays where reach() holds it while the reaches
         // it follows are resolved.
         std::deque<Reach> reaches_;
+        std::unordered_map<const std::vector<ReachedView> *, size_t> reachIndex_;
         std::vector<__unsafe_unretained id<MTLResource>> pending_;
     };
 
@@ -2735,22 +2738,36 @@ void MetalBackend::setTableReach(const MetalBuffer &table, std::span<const Metal
         weak->push_back({buffer.impl_->allocation, buffer.impl_->offsetBytes, buffer.impl_->lengthBytes});
     }
     const uint64_t offset = table.impl_->offsetBytes, length = table.impl_->lengthBytes;
+    if (length == 0) return;
+    const uint64_t newEnd = offset + length;
+    // Fast path: replacing an exact existing slice in place avoids tree node churn.
+    if (auto exact = allocation.reaches.find(newEnd);
+        exact != allocation.reaches.end() && exact->second.offsetBytes == offset) {
+        if (weak->empty())
+            allocation.reaches.erase(exact);
+        else
+            exact->second.reached = std::move(weak);
+        return;
+    }
     // The new range replaces what the old ranges said of its bytes; the
     // bytes of theirs outside it keep their reach.
-    std::vector<TableReach> kept;
-    for (TableReach &reach : allocation.reaches) {
-        const uint64_t end = reach.offsetBytes + reach.lengthBytes;
-        if (end <= offset || offset + length <= reach.offsetBytes) {
-            kept.push_back(std::move(reach));
-            continue;
-        }
-        if (reach.offsetBytes < offset)
-            kept.push_back({reach.offsetBytes, offset - reach.offsetBytes, reach.reached});
-        if (offset + length < end)
-            kept.push_back({offset + length, end - offset - length, reach.reached});
+    std::array<TableReach, 2> splitTails{};
+    size_t tailCount = 0;
+    for (auto it = allocation.reaches.upper_bound(offset);
+         it != allocation.reaches.end() && it->second.offsetBytes < newEnd;) {
+        const TableReach old = std::move(it->second);
+        const uint64_t oldEnd = old.offsetBytes + old.lengthBytes;
+        it = allocation.reaches.erase(it);
+        if (old.offsetBytes < offset)
+            splitTails[tailCount++] = {old.offsetBytes, offset - old.offsetBytes, old.reached};
+        if (newEnd < oldEnd)
+            splitTails[tailCount++] = {newEnd, oldEnd - newEnd, old.reached};
     }
-    if (!weak->empty()) kept.push_back({offset, length, std::move(weak)});
-    allocation.reaches = std::move(kept);
+    for (size_t i = 0; i < tailCount; ++i) {
+        const uint64_t tailEnd = splitTails[i].offsetBytes + splitTails[i].lengthBytes;
+        allocation.reaches.emplace(tailEnd, std::move(splitTails[i]));
+    }
+    if (!weak->empty()) allocation.reaches.emplace(newEnd, TableReach{offset, length, std::move(weak)});
 }
 
 MetalBuffer MetalBackend::view(const MetalBuffer &base,
