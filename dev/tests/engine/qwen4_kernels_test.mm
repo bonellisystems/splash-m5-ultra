@@ -2590,14 +2590,14 @@ Plain8Fixture makePlain8Fixture(MetalBackend &backend, std::mt19937 &rng, uint32
   return f;
 }
 
-// Wave 20A-v2: Verify single-acc zero-spill wide dense PLAIN8 NAX tiles (4-SG 64x128 & 8-SG 128x128) against
-// 4-SG 128x64 reference across full & ragged row counts (including tail <= 64 and > 64) and all 4 epilogues (a, r, g, l).
+// Wave 20A-v3: Verify strictly 4-SG single-acc dense PLAIN8 NAX tiles (narrow-N 64x128 & wide-N 128x64 with
+// plain8_swizzle_2d8) across full & ragged row counts and all 4 epilogues (a, r, g, l), plus dispatch routing.
 void plain8DenseWideTest(MetalBackend &backend) {
   std::mt19937 rng(20261);
   constexpr uint32_t kK = 512u;
   const ops::Linear linear(backend.capabilities(), ops::Int8Activations::On, ops::StepKind::Prefill);
-  const auto checkShape = [&](uint32_t n, uint32_t rows, const char *expectedKernel, ops::LinearEpilogue ep,
-                              char epChar) {
+  const auto checkShape = [&](uint32_t n, uint32_t rows, const char *expectedKernel, const char *refBase, uint32_t refBm,
+                              ops::LinearEpilogue ep, char epChar) {
     const Plain8Fixture w = makePlain8Fixture(backend, rng, n, kK);
     const ops::LinearPlan plan = linear.plan(w.projection, rows, ep);
     const uint32_t storage = plan.storageRows();
@@ -2623,10 +2623,10 @@ void plain8DenseWideTest(MetalBackend &backend) {
       if (d.pipelineName == expectedKernel) sawExpected = true;
     run(backend, gGot);
 
-    // Reference: 4-SG plain8_gemm_128x64_<ep> on the exact quantized activations produced in ls.
-    const uint32_t cols64 = n / 64u, rowTiles = (rows + 127u) / 128u;
+    // Reference: 4-SG plain8_gemm_<refBm>x64_<ep> on the exact quantized activations produced in ls.
+    const uint32_t cols64 = n / 64u, rowTiles = (rows + refBm - 1u) / refBm;
     CommandGraph gRef;
-    gRef.add(std::string("plain8_gemm_128x64_") + epChar,
+    gRef.add(std::string(refBase) + epChar,
              {ls.input, ls.sums, w.segment.plane0, w.segment.meta, ref, aux},
              Plain8GemmParams{kK, rows, n, 0u, kK, n, 1u, HYPER_CONNECTION_MAXIMUM_STREAMS},
              {16u, (cols64 * rowTiles + 15u) / 16u, 1u}, {128, 1, 1});
@@ -2634,18 +2634,19 @@ void plain8DenseWideTest(MetalBackend &backend) {
 
     const bool match = std::memcmp(got.contents(), ref.contents(), uint64_t{rows} * n * 2u) == 0;
     check(sawExpected && match,
-          std::string("plain8 wide ") + expectedKernel + " (M=" + std::to_string(rows) + ", N=" + std::to_string(n) +
-              "): dispatched and 0-bit match to 128x64");
+          std::string("plain8 4-SG ") + expectedKernel + " (M=" + std::to_string(rows) + ", N=" + std::to_string(n) +
+              "): dispatched and 0-bit exact");
   };
 
-  // 4-SG 64x128 (M >= 256, N=2048 -> 16*10 = 160 TGs @ M=640; ragged M=645)
-  checkShape(2048u, 640u, "plain8_gemm_64x128_a", ops::LinearEpilogue::None, 'a');
-  checkShape(2048u, 645u, "plain8_gemm_64x128_r", ops::LinearEpilogue::Residual, 'r');
-  // 8-SG single-acc 128x128 (M >= 512, N=4096 -> 32*10 = 320 TGs @ M=1280; tail<=64 M=1300; tail>64 M=1365; g @ M=1290)
-  checkShape(4096u, 1280u, "plain8_gemm_128x128_a", ops::LinearEpilogue::None, 'a');
-  checkShape(4096u, 1300u, "plain8_gemm_128x128_a", ops::LinearEpilogue::None, 'a');
-  checkShape(4096u, 1290u, "plain8_gemm_128x128_g", ops::LinearEpilogue::UpWithGate, 'g');
-  checkShape(4096u, 1365u, "plain8_gemm_128x128_l", ops::LinearEpilogue::HyperLow, 'l');
+  // Narrow-N (N <= 512, M >= 256): 4-SG 64x128 with plain8_swizzle_2d8 vs 128x64.
+  checkShape(512u, 2560u, "plain8_gemm_64x128_a", "plain8_gemm_128x64_", 128u, ops::LinearEpilogue::None, 'a');
+  checkShape(512u, 2575u, "plain8_gemm_64x128_r", "plain8_gemm_128x64_", 128u, ops::LinearEpilogue::Residual, 'r');
+  checkShape(512u, 2575u, "plain8_gemm_64x128_g", "plain8_gemm_128x64_", 128u, ops::LinearEpilogue::UpWithGate, 'g');
+  checkShape(512u, 2575u, "plain8_gemm_64x128_l", "plain8_gemm_128x64_", 128u, ops::LinearEpilogue::HyperLow, 'l');
+  // Wide-N (N > 512): 4-SG 128x64 with plain8_swizzle_2d8 vs 64x64 (confirms 8-SG is gone!).
+  checkShape(2048u, 1280u, "plain8_gemm_128x64_a", "plain8_gemm_64x64_", 64u, ops::LinearEpilogue::None, 'a');
+  checkShape(2048u, 1290u, "plain8_gemm_128x64_g", "plain8_gemm_64x64_", 64u, ops::LinearEpilogue::UpWithGate, 'g');
+  checkShape(2048u, 1365u, "plain8_gemm_128x64_l", "plain8_gemm_64x64_", 64u, ops::LinearEpilogue::HyperLow, 'l');
 }
 
 // Wave 20A-v2: Verify zero-spill 4-SG s4_64x64_l and upgraded 4-SG 16B-uint4 plain8_hmix_q8_64x64

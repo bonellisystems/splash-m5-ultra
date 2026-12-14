@@ -1136,8 +1136,8 @@ kernel void hyper_connection_combine_norm_quarters_plain8_bf16_2048(
 
 // Fused MoE combine (zero residual) + hyper-connection combine + RMSNorm + per-stream PLAIN8 INT8 quantization.
 // Eliminates 40 moe_combine_vec8 dispatches, 1.34 GB zero-residual reads, and 2.68 GB h.branch round-trip @ 8K!
-// Optimized: zero routing barrier (warp simd_broadcast), 9-route hoisted 18-load burst MLP, 2 total barriers,
-// packed bfloat4 Phase 2->3 state (-16 regs/thread), bit-exact FP32 reduction pragmas.
+// Optimized: zero routing barrier (warp simd_broadcast), lean Wave-19 4-route inner loop (zero extra hoist regs),
+// 2 total barriers, packed bfloat4 Phase 2->3 state (-16 regs/thread), bit-exact FP32 reduction pragmas.
 template <uint kNormHidden, bool kWriteNorm = true, class Stream = float>
 inline void hyper_moe_combine_norm_loaded_plain8_row(
     device Stream *streams, device const float *norm, device const float *inject, device bfloat *normalized,
@@ -1153,90 +1153,46 @@ inline void hyper_moe_combine_norm_loaded_plain8_row(
   const uint width = kStreams * kNormHidden;
 
   // 1. Fuse moe_combine directly into registers (0-bit exact BF16 match to moe_combine_vec8; 0 barriers).
-  // Lean 3-way 6-load bursts keep peak vector regs at 20 (matching combine_norm's high Apple10 occupancy).
   float4 b[kVecs];
+#pragma unroll
+  for (uint v = 0; v < kVecs; ++v) b[v] = float4(0.0f);
   const ulong route_base = ulong(row) * mp.routes_per_row;
-  if (mp.routes_per_row == 9u && kVecs == 2u) {
-    const uint g_lane = (lane < 9u) ? route_rows[route_base + lane] : ~0u;
-    const float w_lane = (lane < 9u) ? routing_weights[route_base + lane] : 0.0f;
-    const uint c0 = tid * 4u;
-    const uint c1 = (tid + kRowThreads) * 4u;
-    const bfloat4 zbf = bfloat4(bfloat(0.0f));
-    float4 b0 = float4(0.0f);
-    float4 b1 = float4(0.0f);
-#pragma unroll
-    for (uint grp = 0u; grp < 3u; ++grp) {
-      const uint r0 = grp * 3u;
-      const uint g0 = simd_broadcast(g_lane, ushort(r0 + 0u));
-      const uint g1 = simd_broadcast(g_lane, ushort(r0 + 1u));
-      const uint g2 = simd_broadcast(g_lane, ushort(r0 + 2u));
-      const float rw0 = simd_broadcast(w_lane, ushort(r0 + 0u));
-      const float rw1 = simd_broadcast(w_lane, ushort(r0 + 1u));
-      const float rw2 = simd_broadcast(w_lane, ushort(r0 + 2u));
-      const bfloat4 e0_0 =
-          (g0 != ~0u) ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g0) * kNormHidden + c0) : zbf;
-      const bfloat4 e0_1 =
-          (g0 != ~0u) ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g0) * kNormHidden + c1) : zbf;
-      const bfloat4 e1_0 =
-          (g1 != ~0u) ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g1) * kNormHidden + c0) : zbf;
-      const bfloat4 e1_1 =
-          (g1 != ~0u) ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g1) * kNormHidden + c1) : zbf;
-      const bfloat4 e2_0 =
-          (g2 != ~0u) ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g2) * kNormHidden + c0) : zbf;
-      const bfloat4 e2_1 =
-          (g2 != ~0u) ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g2) * kNormHidden + c1) : zbf;
-      if (g0 != ~0u) { b0 = fma(rw0, float4(e0_0), b0); b1 = fma(rw0, float4(e0_1), b1); }
-      if (g1 != ~0u) { b0 = fma(rw1, float4(e1_0), b0); b1 = fma(rw1, float4(e1_1), b1); }
-      if (g2 != ~0u) { b0 = fma(rw2, float4(e2_0), b0); b1 = fma(rw2, float4(e2_1), b1); }
-    }
-    b[0] = float4(bfloat4(b0));
-    b[1] = float4(bfloat4(b1));
-  } else {
-#pragma unroll
-    for (uint v = 0; v < kVecs; ++v) b[v] = float4(0.0f);
-    const bfloat4 zbf = bfloat4(bfloat(0.0f));
-    for (uint base = 0u; base < mp.routes_per_row; base += 32u) {
-      const uint chunk = min(32u, mp.routes_per_row - base);
-      const uint g_lane = (lane < chunk) ? route_rows[route_base + base + lane] : ~0u;
-      const float w_lane = (lane < chunk) ? routing_weights[route_base + base + lane] : 0.0f;
-      for (uint i = 0u; i < chunk; i += 4u) {
-        const uint g0 = simd_broadcast(g_lane, ushort(i + 0u));
-        const uint g1 = (i + 1u < chunk) ? simd_broadcast(g_lane, ushort(i + 1u)) : ~0u;
-        const uint g2 = (i + 2u < chunk) ? simd_broadcast(g_lane, ushort(i + 2u)) : ~0u;
-        const uint g3 = (i + 3u < chunk) ? simd_broadcast(g_lane, ushort(i + 3u)) : ~0u;
-        const float rw0 = simd_broadcast(w_lane, ushort(i + 0u));
-        const float rw1 = (i + 1u < chunk) ? simd_broadcast(w_lane, ushort(i + 1u)) : 0.0f;
-        const float rw2 = (i + 2u < chunk) ? simd_broadcast(w_lane, ushort(i + 2u)) : 0.0f;
-        const float rw3 = (i + 3u < chunk) ? simd_broadcast(w_lane, ushort(i + 3u)) : 0.0f;
-        bfloat4 e0[kVecs], e1[kVecs], e2[kVecs], e3[kVecs];
-#pragma unroll
-        for (uint v = 0; v < kVecs; ++v) {
-          const uint c = (tid + v * kRowThreads) * 4u;
-          e0[v] = (g0 != ~0u)
-                      ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g0) * kNormHidden + c)
-                      : zbf;
-          e1[v] = (g1 != ~0u)
-                      ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g1) * kNormHidden + c)
-                      : zbf;
-          e2[v] = (g2 != ~0u)
-                      ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g2) * kNormHidden + c)
-                      : zbf;
-          e3[v] = (g3 != ~0u)
-                      ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g3) * kNormHidden + c)
-                      : zbf;
-        }
-#pragma unroll
-        for (uint v = 0; v < kVecs; ++v) {
-          if (g0 != ~0u) b[v] += rw0 * float4(e0[v]);
-          if (g1 != ~0u) b[v] += rw1 * float4(e1[v]);
-          if (g2 != ~0u) b[v] += rw2 * float4(e2[v]);
-          if (g3 != ~0u) b[v] += rw3 * float4(e3[v]);
-        }
+  for (uint base = 0u; base < mp.routes_per_row; base += 32u) {
+    const uint chunk = min(32u, mp.routes_per_row - base);
+    const uint g_lane = (lane < chunk) ? route_rows[route_base + base + lane] : ~0u;
+    const float w_lane = (lane < chunk) ? routing_weights[route_base + base + lane] : 0.0f;
+    for (uint i = 0u; i < chunk; i += 4u) {
+      const uint g0 = simd_broadcast(g_lane, ushort(i + 0u));
+      const uint g1 = (i + 1u < chunk) ? simd_broadcast(g_lane, ushort(i + 1u)) : ~0u;
+      const uint g2 = (i + 2u < chunk) ? simd_broadcast(g_lane, ushort(i + 2u)) : ~0u;
+      const uint g3 = (i + 3u < chunk) ? simd_broadcast(g_lane, ushort(i + 3u)) : ~0u;
+      const float rw0 = simd_broadcast(w_lane, ushort(i + 0u));
+      const float rw1 = (i + 1u < chunk) ? simd_broadcast(w_lane, ushort(i + 1u)) : 0.0f;
+      const float rw2 = (i + 2u < chunk) ? simd_broadcast(w_lane, ushort(i + 2u)) : 0.0f;
+      const float rw3 = (i + 3u < chunk) ? simd_broadcast(w_lane, ushort(i + 3u)) : 0.0f;
+      for (uint v = 0; v < kVecs; ++v) {
+        const uint c = (tid + v * kRowThreads) * 4u;
+        const bfloat4 e0 = (g0 != ~0u)
+                               ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g0) * kNormHidden + c)
+                               : bfloat4(bfloat(0.0f));
+        const bfloat4 e1 = (g1 != ~0u)
+                               ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g1) * kNormHidden + c)
+                               : bfloat4(bfloat(0.0f));
+        const bfloat4 e2 = (g2 != ~0u)
+                               ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g2) * kNormHidden + c)
+                               : bfloat4(bfloat(0.0f));
+        const bfloat4 e3 = (g3 != ~0u)
+                               ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g3) * kNormHidden + c)
+                               : bfloat4(bfloat(0.0f));
+        if (g0 != ~0u) b[v] = fma(rw0, float4(e0), b[v]);
+        if (g1 != ~0u) b[v] = fma(rw1, float4(e1), b[v]);
+        if (g2 != ~0u) b[v] = fma(rw2, float4(e2), b[v]);
+        if (g3 != ~0u) b[v] = fma(rw3, float4(e3), b[v]);
       }
     }
-#pragma unroll
-    for (uint v = 0; v < kVecs; ++v) b[v] = float4(bfloat4(b[v]));
   }
+#pragma unroll
+  for (uint v = 0; v < kVecs; ++v) b[v] = float4(bfloat4(b[v]));
 
   // 2. Hyper-connection combine + RMSNorm + PLAIN8 per-stream INT8 quantization (2 barriers total).
   device Stream *x = streams + ulong(row) * width;

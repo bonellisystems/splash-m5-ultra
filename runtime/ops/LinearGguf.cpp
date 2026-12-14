@@ -471,20 +471,9 @@ PreparedInput Linear::addPlain8(metal::CommandGraph &graph, const LinearBuffers 
                 grid, {128, 1, 1});
       return;
     }
-    // Apple10 M5 Ultra single-acc zero-spill wide NAX tiles (1 acc ONLY, 16 KiB out_tg, 8x8 2D L2 swizzle):
-    // - 128x128 (8 SGs, 64 int32/thread): +50% arithmetic intensity vs 128x64 for large-M prefill (N >= 1024, >= 320 TGs).
-    // - 64x128 (4 SGs, 64 int32/thread): medium-M prefill (M >= 256, N % 128 == 0, >= 160 TGs).
-    if (w.rows >= 512u && s.outputSize % 128u == 0u &&
-        (s.outputSize / 128u) * ((w.rows + 127u) / 128u) >= 320u) {
-      const uint32_t cols128 = s.outputSize / 128u;
-      const uint32_t rowTiles = (w.rows + 127u) / 128u;
-      graph.add(std::string("plain8_gemm_128x128_") + epChar,
-                {b.scratch.input, b.scratch.sums, s.plane0, s.meta, output, aux},
-                Plain8GemmParams{k, w.rows, n, s.columnOffset, pK, s.outputSize, 1u, HYPER_CONNECTION_MAXIMUM_STREAMS},
-                {cols128 * rowTiles, 1u, 1u}, {256, 1, 1});
-      return;
-    }
-    if (w.rows >= 256u && s.outputSize % 128u == 0u &&
+    // Apple10 M5 Ultra strictly 4-SG single-acc NAX (16 KiB out_tg, 8x8 2D L2 swizzle):
+    // Narrow-N (N <= 512, N % 128 == 0, M >= 256): 4-SG 64x128 halves A reads vs 128x64 (identical reg footprint).
+    if (w.rows >= 256u && s.outputSize <= 512u && s.outputSize % 128u == 0u &&
         (s.outputSize / 128u) * ((w.rows + 63u) / 64u) >= 160u) {
       const uint32_t cols128 = s.outputSize / 128u;
       const uint32_t rowTiles = (w.rows + 63u) / 64u;

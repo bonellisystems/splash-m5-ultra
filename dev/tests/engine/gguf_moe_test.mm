@@ -2252,9 +2252,9 @@ int stagedTiles(MetalBackend &backend, const char *metallib) {
   return failures;
 }
 
-// Wave 20A-v2: Verify zero-spill 4-SG single-acc PLAIN8 MoE BM=64 and BM=128 true tile grouping, 2-row unrolled
-// plain8_moe_gather, L1-warm reversed-half2 plain8_moe_gate_up_g4_m128, and plain8_moe_down_g4_fast_m{64,128}
-// across full & ragged tile heights (<=32, 33..64, 65..127, 128) against CPU reference and 0-bit m64==m128 parity.
+// Wave 20A-v3: Verify zero-spill 4-SG single-acc PLAIN8 MoE BM=64 with 8x8 2D tile-block swizzle, 2-row unrolled
+// plain8_moe_gather, plain8_moe_gate_up_g4_m64, and plain8_moe_down_g4_fast_m64 across full & ragged tile heights
+// (<=16, 17..32, 33..63, 64) at 768 & 2055 rows against legacy GPU kernels (0-bit exact) and CPU reference.
 int plain8MoeM64M128Test(MetalBackend &backend) {
   if (kShape.selectionBias || kShape.sharedSlices != 1u || !kShape.sharedGate) return 0;
   constexpr uint32_t H = 1024u, I = 512u, E = 16u, TopK = 4u, Shared = 1u;
@@ -2399,40 +2399,40 @@ int plain8MoeM64M128Test(MetalBackend &backend) {
     return result;
   };
 
-  bool sawM64 = false, sawM128 = false;
+  bool sawM64a = false, sawM64b = false;
   std::vector<uint32_t> tiles64, tiles128;
   std::vector<uint16_t> legacyRef64;
   const std::vector<uint16_t> out64 =
-      runPlain8(R64, "plain8_moe_gate_up_g4_m64", "plain8_moe_down_g4_fast_m64", sawM64, tiles64, &legacyRef64);
+      runPlain8(R64, "plain8_moe_gate_up_g4_m64", "plain8_moe_down_g4_fast_m64", sawM64a, tiles64, &legacyRef64);
   const std::vector<uint16_t> out128 =
-      runPlain8(R128, "plain8_moe_gate_up_g4_m128", "plain8_moe_down_g4_fast_m128", sawM128, tiles128);
+      runPlain8(R128, "plain8_moe_gate_up_g4_m64", "plain8_moe_down_g4_fast_m64", sawM64b, tiles128);
 
-  bool sawLe32 = false, saw33_64 = false, saw65_127 = false, saw128 = false;
+  bool sawLe16 = false, saw17_32 = false, saw33_63 = false, saw64 = false;
   for (const uint32_t tr : tiles128) {
-    sawLe32 |= (tr >= 1u && tr <= 32u);
-    saw33_64 |= (tr >= 33u && tr <= 64u);
-    saw65_127 |= (tr >= 65u && tr <= 127u);
-    saw128 |= (tr == 128u);
+    sawLe16 |= (tr >= 1u && tr <= 16u);
+    saw17_32 |= (tr >= 17u && tr <= 32u);
+    saw33_63 |= (tr >= 33u && tr <= 63u);
+    saw64 |= (tr == 64u);
   }
 
   int failures = 0;
-  if (!sawM64 || !sawM128) {
-    printf("  plain8 MoE: dispatch check failed (sawM64=%d, sawM128=%d) FAIL\n", int(sawM64), int(sawM128));
+  if (!sawM64a || !sawM64b) {
+    printf("  plain8 MoE: dispatch check failed (sawM64a=%d, sawM64b=%d) FAIL\n", int(sawM64a), int(sawM64b));
     ++failures;
   }
-  if (!sawLe32 || !saw33_64 || !saw65_127 || !saw128) {
-    printf("  plain8 MoE m128 tile buckets incomplete (<=32:%d, 33..64:%d, 65..127:%d, 128:%d) FAIL\n", int(sawLe32),
-           int(saw33_64), int(saw65_127), int(saw128));
+  if (!sawLe16 || !saw17_32 || !saw33_63 || !saw64) {
+    printf("  plain8 MoE m64 tile buckets incomplete (<=16:%d, 17..32:%d, 33..63:%d, 64:%d) FAIL\n", int(sawLe16),
+           int(saw17_32), int(saw33_63), int(saw64));
     ++failures;
   }
-  // 1. Exact 0-bit parity between BM=64 (4-SG), BM=128 (8-SG), and untouched legacy GPU kernels on all 768 * 1024 outputs!
+  // 1. Exact 0-bit parity between 768-row, 2055-row (swizzled 2D8 m64), and untouched legacy GPU kernels!
   size_t m64Diffs = 0, legacyDiffs = 0;
   for (size_t i = 0; i < size_t{R64} * H; ++i) {
     m64Diffs += (out64[i] != out128[i]);
     legacyDiffs += (out128[i] != legacyRef64[i]);
   }
   if (m64Diffs != 0 || legacyDiffs != 0) {
-    printf("  plain8 MoE m64/m128/legacy diffs: m64=%zu legacy=%zu of %zu FAIL\n", m64Diffs, legacyDiffs,
+    printf("  plain8 MoE m64/2055/legacy diffs: r64_vs_2055=%zu legacy=%zu of %zu FAIL\n", m64Diffs, legacyDiffs,
            size_t{R64} * H);
     ++failures;
   }
