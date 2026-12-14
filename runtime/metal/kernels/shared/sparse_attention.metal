@@ -224,10 +224,14 @@ SPARSE_LOCATED_SPLIT(attention_q8_sparse_located_kv2_g12_vt, 2, 12, 256, int8_t)
 SPARSE_LOCATED_SPLIT(attention_bf16_sparse_located_kv2_g12_vt, 2, 12, 256, bfloat)
 // Qwen4-35B-A3B's group of eight over the same two KV heads (_kv2_g8_vt).
 // Non-aliased 4-row (M=32, N=64, 8-SG) INT8-query sparse attention split for Qwen4-35B-A3B (G=8, D=256).
-// Splits each 8-row tile into 2 4-row halves (group.z in {0, 1}), filtering the union block list on the fly
-// via 32-lane simd_ballot: cuts union list bloat ~35-45% at 64K-1M, halves `running` registers (32 vs 64 ->
-// zero spill), eliminates stage/scores aliasing (29.2 KiB TGEM), cuts barriers from 7 to 5/step, and overlaps
-// V-gather 100% with single-pass vectorized softmax!
+// Splits each 8-row tile into 2 4-row halves, filtering the union block list on the fly via 32-lane
+// simd_ballot:
+//   - Fused single-split remaps grid {2, tiles, 2} to part=group.x, tile=group.y, kv_head=group.z so both
+//     halves of each tile + 40 consecutive tiles of one KV head co-schedule on adjacent cores and share KV
+//     in L2/SLC (0 extra regs, 0 extra TGEM).
+//   - 256-thread single-pass bfloat4-buffered query INT8 quantization (1x device Q read vs 2x, 16 uint32 regs).
+//   - Cached per-row reciprocal in fused epilogue; keeps exact Wave 19 29.2 KiB TGEM & single qk/pv path
+//     for zero register spill.
 struct SplashSparseQ8Q32Scratch {
   uint entries[16];
   SplashKvPage pages[16];
@@ -244,6 +248,40 @@ struct SplashSparseQ8Q32Scratch {
   uint interior;
   uint step_count;
 };
+
+// All-256-thread single-pass bfloat4-buffered INT8 query quantization for M=32, D=256 (8 lanes/row, 32 dims/lane).
+// Uses bfloat4[8] (16 uint32 regs < running's 32 regs) so peak register pressure stays unchanged while reading Q once.
+inline float splash_attention_query_codes_m32_d256(device const bfloat *queries, device int8_t *codes,
+                                                   uint thread_index) {
+  constexpr uint Chunk = 32u; // 256 / 8 lanes per row
+  const uint row = thread_index >> 3u;
+  const uint sub = thread_index & 7u;
+  const uint first = row * 256u + sub * Chunk;
+  device const bfloat4 *source = reinterpret_cast<device const bfloat4 *>(queries + first);
+  bfloat4 qv[8];
+  float maximum = 0.0f;
+  uint finite = 1u;
+#pragma unroll
+  for (uint i = 0u; i < 8u; ++i) {
+    const bfloat4 query = source[i];
+    finite &= !int8_activation_not_finite(query);
+    qv[i] = query;
+    const float4 value = abs(float4(query));
+    maximum = max(maximum, max(max(value.x, value.y), max(value.z, value.w)));
+  }
+  maximum = max(maximum, simd_shuffle_xor(maximum, 1));
+  maximum = max(maximum, simd_shuffle_xor(maximum, 2));
+  maximum = max(maximum, simd_shuffle_xor(maximum, 4));
+  finite &= simd_shuffle_xor(finite, 1);
+  finite &= simd_shuffle_xor(finite, 2);
+  finite &= simd_shuffle_xor(finite, 4);
+  const Int8Block block = int8_activation_block(maximum);
+  device char4 *target = reinterpret_cast<device char4 *>(codes + first);
+#pragma unroll
+  for (uint i = 0u; i < 8u; ++i)
+    target[i] = char4(int8_activation_code(float4(qv[i]), block.inverse));
+  return as_type<float>(int8_activation_bits(block.scale, finite != 0u));
+}
 
 template <bool Fused>
 inline void attention_q8q_sparse_m32_impl(
@@ -279,14 +317,17 @@ inline void attention_q8q_sparse_m32_impl(
   (void)hidden;
 
   if (group.y >= params.tiles) return;
-  const uint part = group.z;
-  if (part >= 2u) return;
+  // For Fused single-split (grid {2, tiles, 2}, splits == 1), map part=group.x, tile=group.y, kv_head=group.z
+  // so both 4-row halves of each tile and 40 consecutive tiles of one KV head co-schedule and share KV in L2/SLC.
+  const uint part = Fused ? group.x : group.z;
+  const uint kv_head = Fused ? group.z : (group.x % Heads);
+  const uint split = Fused ? 0u : (group.x / Heads);
+  if (part >= 2u || kv_head >= Heads) return;
 
   const uint tile_gy = group.y;
   const uint s = splash_attention_sequence_of_tile(params, tile_gy);
   constant SplashAttentionSequence &sequence = params.sequence[s];
   const SplashAttentionRows rows = splash_attention_rows(layout, params, s);
-  const uint kv_head = group.x % Heads, split = group.x / Heads;
   const uint tile_index = tile_gy - sequence.first_tile;
   const SplashAttentionTile tile =
       splash_attention_tile<Heads, Group, D>(params, sequence, rows, kv_head, tile_index);
@@ -323,12 +364,12 @@ inline void attention_q8q_sparse_m32_impl(
           ? row_masks + rows.first + (tile.first_position - sequence.committed_tokens) + row_off
           : nullptr;
 
-  // Quantize this 4-row half's queries (32 x 256 = 8 KiB int8) into its own disjoint partials slice.
+  // Quantize this 4-row half's queries (32 x 256 = 8 KiB int8) into its own disjoint partials slice (1x device read).
   device int8_t *q_codes = reinterpret_cast<device int8_t *>(part_partials);
   const float score_scale = splash_attention_scale<D>();
-  const float qscale = splash_attention_query_codes<M, D>(part_tile_queries, q_codes, thread_index);
-  if ((thread_index & 3u) == 0u && (thread_index >> 2u) < M)
-    scratch.query_scales[thread_index >> 2u] = score_scale * qscale;
+  const float qscale = splash_attention_query_codes_m32_d256(part_tile_queries, q_codes, thread_index);
+  if ((thread_index & 7u) == 0u)
+    scratch.query_scales[thread_index >> 3u] = score_scale * qscale;
   if (thread_index < M) {
     scratch.row_max[thread_index] = -INFINITY;
     scratch.row_sum[thread_index] = 0.0f;
@@ -460,13 +501,19 @@ inline void attention_q8q_sparse_m32_impl(
   if constexpr (Fused) {
     // Fused single-split epilogue: normalize + sigmoid gate directly into hidden (0 partials DRAM write, 0 reduce!).
     threadgroup bfloat *out_bf = reinterpret_cast<threadgroup bfloat *>(scratch.stage);
+    int prev_lr = -1;
+    float inv_denom = 0.0f;
 #pragma unroll
     for (ushort index = 0; index < running.get_capacity(); ++index) {
       if (!running_full && !running.is_valid_element(index)) continue;
       const auto c = running.get_multidimensional_index(index);
       const uint lr = uint(c[1]), dim = uint(c[0]);
-      const float denom = scratch.row_sum[lr];
-      out_bf[lr * D + dim] = bfloat(denom > 0.0f ? running[index] / denom : 0.0f);
+      if (int(lr) != prev_lr) {
+        prev_lr = int(lr);
+        const float denom = scratch.row_sum[lr];
+        inv_denom = denom > 0.0f ? (1.0f / denom) : 0.0f;
+      }
+      out_bf[lr * D + dim] = bfloat(running[index] * inv_denom);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const uint base_row = tile.first_position - sequence.committed_tokens + row_off;
