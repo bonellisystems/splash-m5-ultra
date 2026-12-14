@@ -430,7 +430,7 @@ void QwenTarget::addPrefillMixer(PrefillStep &step, const QwenAttentionWeights &
       b.attentionStatistics, sequences, std::span(histories).first(sequences.size()), rows,
       {b.fullPacked, b.attentionHidden, lastRows ? ops::AttentionOutput::Last : ops::AttentionOutput::Every,
        b.linearScratch, lastRows ? ops::LinearInput::Plain : outputPlan.input()},
-      mixer.sinks);
+      mixer.sinks, !step.decode && !lastRows);
   // The read rows' residual rows, gathered into the normalized rows the
   // input projection has read.
   metal::MetalBuffer residual = std::move(output.residual);

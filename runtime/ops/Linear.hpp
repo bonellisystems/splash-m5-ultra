@@ -455,6 +455,10 @@ public:
   void addHyperUpMix(metal::CommandGraph &graph, const LinearBuffers &buffers, const Projection &projection,
                      const LinearPlan &plan, uint32_t hidden, uint32_t streams,
                      const metal::MetalBuffer &outCodes = {}, const metal::MetalBuffer &outScales = {}) const;
+  bool tryAddPlain8HyperDownUpMixSgM8(metal::CommandGraph &graph, const LinearBuffers &downBuffers,
+                                      const Projection &down, const Projection &up, metal::MetalBuffer output,
+                                      metal::MetalBuffer normalized, uint32_t rows, uint32_t hidden,
+                                      uint32_t streams) const;
   // Returns what the scratch table describes after the dispatch.
   PreparedInput add(metal::CommandGraph &graph, LinearBuffers buffers,
                     const Projection &projection, const LinearPlan &plan,

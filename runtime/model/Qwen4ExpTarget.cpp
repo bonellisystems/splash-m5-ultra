@@ -202,8 +202,16 @@ ops::PreparedInput Qwen4ExpTarget::addMix(PrefillStep &step, const Qwen4HyperWei
   // step of its own took 1.0 us a mix at 16 rows on a 16-core M5 Pro, its
   // dispatch. Else it runs apart, into the up projection's table where that
   // reads one.
+  // B1 fast path: fuse hyper.down split-reduce + silu + k256 quantize directly into hyper.up mix (rows <= 8; at 9..16 partials is 128 KB so separate reduce + plain8_hmix_sg_m16 avoids 64x redundant L2 traffic).
   const bool lowInDown =
       upPlan.input() == ops::LinearInput::Plain && ops::Linear::takesHyperLow(downPlan, hyper.down);
+  if (canFuseHmix && lowInDown && !fuseExternalQ8 && !fuseNextQ8 && step.rows <= 8u &&
+      linear.tryAddPlain8HyperDownUpMixSgM8(
+          step.graph,
+          {.input = h.normalized, .output = h.low, .scratch = scratch, .prepared = downPrepared},
+          hyper.down, hyper.up, output, h.normalized, step.rows, hs.hidden, hs.streams)) {
+    return {};
+  }
   const ops::PreparedInput downOut = linear.add(
       step.graph, {.input = h.normalized, .output = h.low, .scratch = scratch, .prepared = std::move(downPrepared)},
       hyper.down, lowInDown ? linear.plan(hyper.down, step.rows, ops::LinearEpilogue::HyperLow) : downPlan);
@@ -270,8 +278,7 @@ bool Qwen4ExpTarget::defersCombine(const PrefillStep &step, uint32_t index) cons
 
 bool Qwen4ExpTarget::defersMoeCombine(const PrefillStep &step, uint32_t index) const {
   const bool hasNextMix = (index + 1 < step.layerEnd) || (step.layerEnd == geometry_.layers);
-  if (!hasNextMix || !defersCombine(step, index) || !step.moe || step.rows <= HYPER_CONNECTION_NORM_QUARTER_ROWS)
-    return false;
+  if (!hasNextMix || !defersCombine(step, index) || !step.moe) return false;
   const Qwen4HyperWeights &nextHyper =
       index + 1 < applications_.size() ? applications_[index + 1]->mixerHyper : weights_.finalHyper;
   const ops::HyperShape hs = hyperShape(geometry_);

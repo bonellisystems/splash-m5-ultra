@@ -349,7 +349,14 @@ PreparedInput Linear::addPlain8(metal::CommandGraph &graph, const LinearBuffers 
     const uint32_t cols64 = s.outputSize / 64u;
     const uint32_t pK = planeInputs ? planeInputs : k;
     if (plan.destination() == FloatOutput::Float32) {
-      const uint32_t bm = w.rows <= 32u ? 16u : w.rows <= 128u ? 64u : 128u;
+      if (w.rows <= 16u && k % 256u == 0u && s.outputSize % 32u == 0u) {
+        graph.add(w.rows <= 8u ? "plain8_gemm_sg_m8_f32" : "plain8_gemm_sg_m16_f32",
+                  {b.scratch.input, b.scratch.sums, s.plane0, s.meta, output},
+                  Plain8GemmParams{k, w.rows, n, s.columnOffset, pK, s.outputSize, 1u, 0u},
+                  {s.outputSize / 32u, 1u, 1u}, {256, 1, 1});
+        return;
+      }
+      const uint32_t bm = w.rows <= 16u ? 16u : w.rows <= 64u ? 64u : 128u;
       const uint32_t rowTiles = (w.rows + bm - 1u) / bm;
       const metal::DispatchSize grid =
           bm >= 64u ? metal::DispatchSize{16u, (cols64 * rowTiles + 15u) / 16u, 1u}
@@ -363,10 +370,11 @@ PreparedInput Linear::addPlain8(metal::CommandGraph &graph, const LinearBuffers 
     const bool fuseHyperLowQ8 =
         (ep == LinearEpilogue::HyperLow && n == 256u && s.outputSize == 256u && s.columnOffset == 0u &&
          segments.size() == 1u);
-    if (w.rows <= 8u && k % 256u == 0u) {
+    if (w.rows <= 16u && k % 256u == 0u) {
+      const char *sgTag = w.rows <= 8u ? "m8" : "m16";
       if (useS4 && s.outputSize <= 512u && s.outputSize % 32u == 0u && (k / 256u) % 32u == 0u && b.scratch.partials &&
           b.scratch.partials.sizeBytes() >= 8ull * w.rows * n * sizeof(float)) {
-        graph.add("plain8_gemm_sg_m8_split",
+        graph.add(std::string("plain8_gemm_sg_") + sgTag + "_split",
                   {b.scratch.input, b.scratch.sums, s.plane0, s.meta, b.scratch.partials},
                   Plain8GemmParams{k, w.rows, n, s.columnOffset, pK, s.outputSize, 8u,
                                    HYPER_CONNECTION_MAXIMUM_STREAMS},
@@ -387,7 +395,7 @@ PreparedInput Linear::addPlain8(metal::CommandGraph &graph, const LinearBuffers 
         return;
       }
       if (useS4 && k % 1024u == 0u && s.outputSize % 32u == 0u && s.outputSize >= 512u) {
-        graph.add(std::string("plain8_gemm_s4_sg_m8_") + epChar,
+        graph.add(std::string("plain8_gemm_s4_sg_") + sgTag + "_" + epChar,
                   {b.scratch.input, b.scratch.sums, s.plane0, s.meta, output, aux},
                   Plain8GemmParams{k, w.rows, n, s.columnOffset, pK, s.outputSize, 1u,
                                    HYPER_CONNECTION_MAXIMUM_STREAMS},
@@ -395,7 +403,7 @@ PreparedInput Linear::addPlain8(metal::CommandGraph &graph, const LinearBuffers 
         return;
       }
       if (!useS4 && k % 512u == 0u && s.outputSize % 32u == 0u && s.outputSize >= 256u) {
-        graph.add(std::string("plain8_gemm_sg_m8_") + epChar,
+        graph.add(std::string("plain8_gemm_sg_") + sgTag + "_" + epChar,
                   {b.scratch.input, b.scratch.sums, s.plane0, s.meta, output, aux},
                   Plain8GemmParams{k, w.rows, n, s.columnOffset, pK, s.outputSize, 1u,
                                    HYPER_CONNECTION_MAXIMUM_STREAMS},
@@ -444,8 +452,7 @@ PreparedInput Linear::addPlain8(metal::CommandGraph &graph, const LinearBuffers 
       return;
     }
     if (useS4) {
-      // Occupancy-aware BM for 4-quarter NAX (hyper.down N=256, out_proj/o_proj N=2048):
-      // keep >= 160 TGs across 80 cores!
+      // Occupancy-aware BM for 4-quarter NAX: BM=64 wins at 8K+ (19.2ms vs 22.6ms), BM=32/16 for smaller batches.
       const uint32_t bm = w.rows <= 32u ? 16u
                           : (cols64 * ((w.rows + 63u) / 64u) >= 160u) ? 64u
                           : (cols64 * ((w.rows + 31u) / 32u) >= 120u) ? 32u
@@ -1007,6 +1014,35 @@ bool Linear::canFuseHyperUpMix(const LinearPlan &plan, const Projection &p, uint
   return false;
 }
 
+bool Linear::tryAddPlain8HyperDownUpMixSgM8(metal::CommandGraph &graph, const LinearBuffers &b,
+                                           const Projection &down, const Projection &up, metal::MetalBuffer output,
+                                           metal::MetalBuffer normalized, uint32_t rows, uint32_t hidden,
+                                           uint32_t streams) const {
+  if (!rows || rows > 8u || hidden % 32u != 0u || streams != HYPER_CONNECTION_MAXIMUM_STREAMS) return false;
+  if (!isPlain8Projection(down) || !isPlain8Projection(up)) return false;
+  if (down.blocks().segments.size() != 1u || up.blocks().segments.size() != 1u) return false;
+  const QuantizedSegment &sd = down.blocks().segments.front();
+  const QuantizedSegment &su = up.blocks().segments.front();
+  const uint32_t k = down.inputSize;
+  const uint32_t rank = sd.outputSize;
+  if (rank != 256u || sd.columnOffset != 0u || up.inputSize != 256u) return false;
+  if (k < 4096u || (k / 256u) % 32u != 0u) return false;
+  if (!b.scratch.partials || b.scratch.partials.sizeBytes() < 8ull * rows * rank * sizeof(float)) return false;
+  if (b.prepared.layout != LinearInput::PrefillInt8 || !b.prepared.source.sameView(b.input)) {
+    graph.add("plain8_quantize_rows_s4", {b.input, b.scratch.input, b.scratch.sums}, Plain8QuantParams{k, rows},
+              {rows, 1, 1}, {128, 1, 1});
+  }
+  const uint32_t pKd = down.planeInputs() ? down.planeInputs() : k;
+  const uint32_t pKu = up.planeInputs() ? up.planeInputs() : 256u;
+  graph.add("plain8_gemm_sg_m8_split",
+            {b.scratch.input, b.scratch.sums, sd.plane0, sd.meta, b.scratch.partials},
+            Plain8GemmParams{k, rows, rank, 0u, pKd, rank, 8u, streams}, {rank / 32u, 1u, 8u}, {128, 1, 1});
+  graph.add("plain8_hmix_from_partials_sg_m8",
+            {b.scratch.partials, su.plane0, su.meta, std::move(output), std::move(normalized)},
+            Plain8GemmParams{256u, rows, hidden, 0u, pKu, hidden, 8u, streams}, {hidden / 32u, 1u, 1u}, {128, 1, 1});
+  return true;
+}
+
 void Linear::addHyperUpMix(metal::CommandGraph &graph, const LinearBuffers &b, const Projection &p,
                            const LinearPlan &plan, uint32_t hidden, uint32_t streams,
                            const metal::MetalBuffer &outCodes, const metal::MetalBuffer &outScales) const {
@@ -1024,13 +1060,13 @@ void Linear::addHyperUpMix(metal::CommandGraph &graph, const LinearBuffers &b, c
                   {w.rows, 1, 1}, {128, 1, 1});
       }
     }
-    if (w.rows <= 8u && k == 256u && hidden % 32u == 0u) {
-      graph.add("plain8_hmix_sg_m8",
+    if (w.rows <= 16u && k == 256u && hidden % 32u == 0u) {
+      graph.add(w.rows <= 8u ? "plain8_hmix_sg_m8" : "plain8_hmix_sg_m16",
                 {b.scratch.input, b.scratch.sums, s.plane0, s.meta, b.output, b.residual},
                 Plain8GemmParams{k, w.rows, hidden, 0u, k, hidden, 1u, streams}, {hidden / 32u, 1u, 1u}, {128, 1, 1});
       return;
     }
-    const uint32_t bm = w.rows <= 32u ? 16u : 32u;
+    const uint32_t bm = w.rows <= 32u ? 16u : w.rows >= 2048u ? 64u : 32u;
     const uint32_t rowTiles = (w.rows + bm - 1u) / bm;
     const metal::DispatchSize grid =
         bm >= 32u ? metal::DispatchSize{16u, (columnTiles * rowTiles + 15u) / 16u, 1u}
@@ -1119,18 +1155,25 @@ void Linear::addPrefillInt8Argmax(metal::CommandGraph &graph, const LinearBuffer
                 {w.rows, 1, 1}, {128, 1, 1});
     }
     graph.add("gguf_prefill_int8_argmax_init", {b.output}, totalSlots, {slotGroups, 1, 1}, {256, 1, 1});
-    const uint32_t columnTiles = s.outputSize / 64u;
-    const bool wide = w.rows > 64u;
-    const uint32_t bm = wide ? 128u : 16u;
-    const uint32_t rowTiles = (w.rows + bm - 1u) / bm;
-    const metal::DispatchSize grid =
-        wide ? metal::DispatchSize{16u, (columnTiles * rowTiles + 15u) / 16u, 1u}
-             : metal::DispatchSize{columnTiles, rowTiles, 1u};
-    graph.add("plain8_gemm_" + std::to_string(bm) + "x64_argmax",
-              {b.scratch.input, b.scratch.sums, s.plane0, s.meta, b.output},
-              Plain8GemmParams{k, w.rows, n, s.columnOffset, p.planeInputs() ? p.planeInputs() : k, s.outputSize, 1u,
-                               SPLASH_TARGET_SAMPLING_SHARDS},
-              grid, {128, 1, 1});
+    if (w.rows <= 16u && k % 256u == 0u && s.outputSize % 32u == 0u) {
+      graph.add(w.rows <= 8u ? "plain8_gemm_sg_m8_argmax" : "plain8_gemm_sg_m16_argmax",
+                {b.scratch.input, b.scratch.sums, s.plane0, s.meta, b.output},
+                Plain8GemmParams{k, w.rows, n, s.columnOffset, p.planeInputs() ? p.planeInputs() : k, s.outputSize, 1u,
+                                 SPLASH_TARGET_SAMPLING_SHARDS},
+                {s.outputSize / 32u, 1u, 1u}, {256, 1, 1});
+    } else {
+      const uint32_t columnTiles = s.outputSize / 64u;
+      const uint32_t bm = w.rows > 64u ? 128u : w.rows > 16u ? 64u : 16u;
+      const uint32_t rowTiles = (w.rows + bm - 1u) / bm;
+      const metal::DispatchSize grid =
+          bm >= 64u ? metal::DispatchSize{16u, (columnTiles * rowTiles + 15u) / 16u, 1u}
+                    : metal::DispatchSize{columnTiles, rowTiles, 1u};
+      graph.add("plain8_gemm_" + std::to_string(bm) + "x64_argmax",
+                {b.scratch.input, b.scratch.sums, s.plane0, s.meta, b.output},
+                Plain8GemmParams{k, w.rows, n, s.columnOffset, p.planeInputs() ? p.planeInputs() : k, s.outputSize, 1u,
+                                 SPLASH_TARGET_SAMPLING_SHARDS},
+                grid, {128, 1, 1});
+    }
     graph.add("gguf_prefill_int8_argmax_unpack", {b.output, argmaxValues, argmaxIndices}, totalSlots,
               {slotGroups, 1, 1}, {256, 1, 1});
     return;

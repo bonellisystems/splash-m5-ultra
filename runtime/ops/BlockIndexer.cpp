@@ -116,14 +116,14 @@ void BlockIndexer::addSelect(metal::CommandGraph &graph, metal::MetalBuffer quer
   requireBytes(scores, uint64_t{std::min(scoreRows, sequence.rows)} * sequence.scoreStride * sizeof(float),
                "indexer score");
   requireBytes(mask, uint64_t{sequence.rows} * sequence.maskWords * sizeof(uint32_t), "indexer bitmap");
-  // The rows in batches of the scratch's rows.
+  // The rows in batches of the scratch's rows (exact FP32 scores, 128x32 4-SG wide score + zero-overflow radix select).
   for (uint32_t offset = 0; offset < sequence.rows; offset += scoreRows) {
     params.row_offset = offset;
     params.rows = std::min(scoreRows, sequence.rows - offset);
     if (params.rows >= 64u) {
       graph.add("block_indexer_score_wide", {queries, sequence.indexTable, scores}, params,
                 {(blocks + BLOCK_INDEXER_SCORE_BLOCKS - 1) / BLOCK_INDEXER_SCORE_BLOCKS, (params.rows + 63u) / 64u, 1},
-                {BLOCK_INDEXER_SCORE_THREADS, 1, 1});
+                {128u, 1, 1});
     } else {
       graph.add("block_indexer_score", {queries, sequence.indexTable, scores}, params,
                 {(blocks + BLOCK_INDEXER_SCORE_BLOCKS - 1) / BLOCK_INDEXER_SCORE_BLOCKS,

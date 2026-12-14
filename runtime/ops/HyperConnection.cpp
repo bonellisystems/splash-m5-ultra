@@ -185,8 +185,11 @@ PreparedInput HyperConnection::addMoeCombineNormPlain8(
                                            std::move(routingWeights),
                                            scratch.input,
                                            scratch.sums};
-  graph.add("hyper_connection_moe_combine_norm_loaded_plain8_2048", std::move(bindings),
-            HyperConnectionMoeParams{hyperParams(shape, rows, injects), routesPerRow}, {rows, 1, 1}, {kThreads, 1, 1});
+  const bool quarters = injects && rows <= HYPER_CONNECTION_NORM_QUARTER_ROWS;
+  graph.add(quarters ? "hyper_connection_moe_combine_norm_quarters_plain8_2048"
+                     : "hyper_connection_moe_combine_norm_loaded_plain8_2048",
+            std::move(bindings), HyperConnectionMoeParams{hyperParams(shape, rows, injects), routesPerRow}, {rows, 1, 1},
+            {quarters ? HYPER_CONNECTION_NORM_QUARTER_THREADS : kThreads, 1, 1});
   return {std::move(normalized), LinearInput::PrefillInt8};
 }
 

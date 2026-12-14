@@ -232,7 +232,9 @@ AttentionWorkspace AttentionPlan::workspace() const noexcept {
 // split grid is one-dimensional, x the KV head and then the split
 // (sparse_attention.metal).
 metal::DispatchSize AttentionPlan::splitGroups(const Dispatch &dispatch) const noexcept {
-  if (sparse) return {uint64_t{layout.kvHeads} * dispatch.splits, dispatch.tiles, 1};
+  if (sparse)
+    return {uint64_t{layout.kvHeads} * dispatch.splits, dispatch.tiles,
+            splitPipeline_ == "attention_q8q_sparse_m32_kv2_g8_vt" ? 2u : 1u};
   return {uint64_t{layout.kvHeads} * tileParts(queryHeads, layout), dispatch.tiles, dispatch.splits};
 }
 
@@ -272,11 +274,14 @@ AttentionPlan PagedAttention::plan(std::span<const kv::ChunkedPrefillParams> seq
   const bool sparseInt8Q =
       sparse && int8Activations == Int8Activations::On && layout.format == kv::Format::Int8 &&
       queryHeads / layout.kvHeads == 8 && sequences.size() == 1 && sequences[0].chunk_tokens >= 256;
+  const bool sparseInt8QM32 = sparseInt8Q && sequences[0].committed_tokens >= 8192;
   const bool int8Queries = (!sparse && int8Activations == Int8Activations::On && layout.format == kv::Format::Int8 &&
                             splitReads >= calibration.int8QueriesFromPages) ||
                            sparseInt8Q;
   plan.splitPipeline_ =
-      kernelName((int8Queries ? "q8q" : kernelFormat(layout)) + (sparse ? "_sparse" : "_split"), suffix);
+      sparseInt8QM32 ? kernelName("q8q_sparse_m32", suffix)
+                     : kernelName((int8Queries ? "q8q" : kernelFormat(layout)) + (sparse ? "_sparse" : "_split"),
+                                  suffix);
   if (sparse) plan.locatedSplitPipeline_ = kernelName(kernelFormat(layout) + "_sparse_located", kernel.suffix);
   plan.reducePipeline_ =
       kernelName(sparse ? "sparse_reduce" : "reduce", suffix + (kernel.sinks ? "_sinks" : ""));
@@ -352,7 +357,8 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
                                            const metal::MetalBuffer &statistics,
                                            std::span<const kv::ChunkedPrefillParams> sequences,
                                            std::span<const AttentionHistory> histories, const AttentionRows &rows,
-                                           const AttentionOutputRows &output, metal::MetalBuffer sinks) {
+                                           const AttentionOutputRows &output, metal::MetalBuffer sinks,
+                                           bool fuseSingleSplit) {
   const CommandRows command = commandRows(sequences, plan.layout);
   const std::span<const AttentionPlan::Sequence> planned = plan.sequences();
   if (planned.size() != sequences.size() || histories.size() != sequences.size())
@@ -462,8 +468,16 @@ PreparedInput PagedAttention::addAttention(metal::CommandGraph &graph, const Att
       reduce.push_back(counts);
     }
     if (plan.sinks) reduce.push_back(sinks);
-    graph.add(std::string(plan.splitPipeline(static_cast<bool>(blocks.locations))), std::move(split), params,
-              plan.splitGroups(dispatch));
+    const std::string_view splitName = plan.splitPipeline(static_cast<bool>(blocks.locations));
+    const bool fused = fuseSingleSplit && !table && !last && !plan.sinks && !blocks.locations && dispatch.splits == 1 &&
+                       splitName == "attention_q8q_sparse_m32_kv2_g8_vt";
+    if (fused) {
+      split.insert(split.end(), {gates, output.hidden});
+      graph.add("attention_q8q_sparse_m32_fused_kv2_g8_vt", std::move(split), params, plan.splitGroups(dispatch));
+      graph.addresses(laneTable(std::span(tables).first(dispatch.sequences)), false);
+      return slot;
+    }
+    graph.add(std::string(splitName), std::move(split), params, plan.splitGroups(dispatch));
     graph.addresses(laneTable(std::span(tables).first(dispatch.sequences)), false);
     graph.add(reducePipeline, std::move(reduce), params, plan.reduceGroups(dispatch), reduceThreads(plan.layout));
     return slot;

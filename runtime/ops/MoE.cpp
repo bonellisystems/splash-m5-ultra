@@ -309,25 +309,26 @@ bool useInt8FusedGateUpQ8(const MoePlan &plan, const BlockMoeWeights &weights) n
 MoeGroupParams groupParams(const MoePlan &plan, const BlockMoeWeights &weights) {
   const MoeShape shape = plan.shape();
   const bool plain8 = !weights.stream && isPlain8Experts(shape, weights);
-  const bool plain8NarrowM8 =
-      usePlain8Narrow(plan, weights) && plan.rows() <= 8u && shape.hiddenSize % 512u == 0u &&
+  const bool plain8NarrowSg =
+      usePlain8Narrow(plan, weights) && plan.rows() <= 16u && shape.hiddenSize % 512u == 0u &&
       shape.expertIntermediateSize == 512u;
   const bool plain8M128 = plain8 && plan.rows() >= 2048u && plan.tileRows() == 64u;
+  const bool plain8M64 = plain8 && !plain8M128 && plan.rows() >= 768u && plan.tileRows() <= 32u;
   const bool int8M128 = plan.configuration().int8Passes && plan.tileRows() == 128;
   const bool int8M128Fused = useInt8FusedGateUpQ8(plan, weights) && int8M128;
   const uint32_t gateUpCols =
-      plain8NarrowM8 ? shape.expertIntermediateSize / 32u
+      plain8NarrowSg ? shape.expertIntermediateSize / 32u
       : plain8 ? shape.expertIntermediateSize / GGUF_TILE_COLUMNS
       : int8M128Fused ? (shape.expertIntermediateSize / GGUF_TILE_COLUMNS) * 2u
       : (plan.configuration().int8Passes || useBf16DirectExperts(plan, weights))
           ? shape.expertIntermediateSize / GGUF_TILE_COLUMNS
           : shape.expertIntermediateSize / GGUF_STAGED_COLUMNS;
   const uint32_t downCols =
-      plain8NarrowM8 ? shape.hiddenSize / 32u
+      plain8NarrowSg ? shape.hiddenSize / 32u
       : int8M128 ? (shape.hiddenSize / GGUF_TILE_COLUMNS) * 2u : shape.hiddenSize / GGUF_TILE_COLUMNS;
   return {plan.rows(),
           shape.expertsPerToken,
-          plain8M128 ? 128u : plan.tileRows(),
+          plain8M128 ? 128u : plain8M64 ? 64u : plan.tileRows(),
           shape.experts,
           gateUpCols,
           downCols,
@@ -538,23 +539,25 @@ void addPlain8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, con
   const auto [downSw0, downSmeta] = sharedOrSlots(weights.down);
 
   if (usePlain8Narrow(plan, weights)) {
-    // Narrow B1 verify mode (rows <= 16): zero-gather gate+up + 4-group down quantize.
-    // For rows <= 8, bandwidth-saturated SIMD-GEMV (~960/1920 TGs) loops only over live tile.rows!
-    const bool useM8 = rows <= 8u && hidden % 512u == 0u && intermediate == 512u;
+    // Narrow B1 / DFlash2 verify mode (rows <= 16): zero-gather per-SG K-split NAX gate+up + parallel 4-group down!
+    const bool useSg = rows <= 16u && hidden % 512u == 0u && intermediate == 512u;
+    const char *gateUpKernel = !useSg ? "plain8_moe_narrow_gate_up_m16"
+                                      : (rows <= 8u ? "plain8_moe_narrow_gate_up_sg_m8"
+                                                    : "plain8_moe_narrow_gate_up_sg_m16");
     graph.add("plain8_quantize_rows_packed", {buffers.input, scratch.expertIntermediate},
               Plain8QuantParams{hidden, rows}, {rows, 1, 1}, {128, 1, 1});
     const Plain8MoeNarrowParams np{
         {hidden, intermediate, shape.experts, floorSlots, chunkSlots, MOE_TILES_ALL, routes, shape.sharedSlices},
         rows,
         shape.routesPerToken()};
-    graph.add(useM8 ? "plain8_moe_narrow_gate_up_sg_m8" : "plain8_moe_narrow_gate_up_m16",
+    graph.add(gateUpKernel,
               {scratch.expertIntermediate, scratch.groupedRoutes, scratch.tileDescriptors, scratch.tileCount, gateSw0,
                gateSmeta, upSw0, upSmeta, scratch.expertOutput, weights.slotTable, weights.expertScales},
-              np, {group.gate_up_columns, tiles, 1u}, gateUpGrid, {useM8 ? 256u : 128u, 1, 1});
+              np, {group.gate_up_columns, tiles, 1u}, gateUpGrid, {useSg ? 256u : 128u, 1, 1});
     graph.addresses(weights.chunks.planes());
     graph.add("plain8_quantize_rows_g4_packed", {scratch.expertOutput, scratch.expertIntermediate},
               Plain8QuantParams{intermediate, routes}, {routes, 1, 1}, {128, 1, 1});
-    graph.add(useM8 ? "plain8_moe_down_g4_sg_m8" : "plain8_moe_down_g4_m16",
+    graph.add(useSg ? "plain8_moe_down_g4_sg_m8" : "plain8_moe_down_g4_m16",
               {scratch.expertIntermediate, scratch.tileDescriptors, scratch.tileCount, downSw0, downSmeta,
                scratch.expertOutput, weights.slotTable, weights.expertScales},
               Plain8MoeParams{intermediate, hidden, shape.experts, floorSlots, chunkSlots, MOE_TILES_ALL, routes,
@@ -573,16 +576,9 @@ void addPlain8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, con
             Plain8MoeGatherParams{hidden, shape.routesPerToken(), rows, routes},
             {tiles, (hidden + 511u) / 512u, 1u}, {256, 1, 1});
   if (group.tile_rows == 128u) {
-    // M=128 single-accumulator prefill path: 209 TOPS, 2x fewer expert weight loads on 8K prefill!
-    graph.add("plain8_moe_gate_m128",
-              {scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount, gateSw0, gateSmeta,
-               scratch.expertIntermediate, weights.slotTable, weights.expertScales},
-              Plain8MoeParams{hidden, intermediate, shape.experts, floorSlots, chunkSlots, MOE_TILES_ALL, routes,
-                              shape.sharedSlices},
-              {group.gate_up_columns, tiles, 1u}, gateUpGrid, {128, 1, 1});
-    graph.addresses(weights.chunks.planes());
-    graph.add("plain8_moe_up_m128",
-              {scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount, upSw0, upSmeta,
+    // Fused zero-spill M=128 prefill path: single acc + 16 KiB TGEM gate staging + coalesced uint4 + sub-tiling!
+    graph.add("plain8_moe_gate_up_m128",
+              {scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount, gateSw0, gateSmeta, upSw0, upSmeta,
                scratch.expertIntermediate, weights.slotTable, weights.expertScales},
               Plain8MoeParams{hidden, intermediate, shape.experts, floorSlots, chunkSlots, MOE_TILES_ALL, routes,
                               shape.sharedSlices},
@@ -605,7 +601,7 @@ void addPlain8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, con
     return;
   }
 
-  const uint32_t bm = plan.tileRows() <= 16u ? 16u : plan.tileRows() <= 32u ? 32u : 64u;
+  const uint32_t bm = group.tile_rows <= 16u ? 16u : group.tile_rows <= 32u ? 32u : 64u;
   const std::string suffix = "_m" + std::to_string(bm);
   graph.add("plain8_moe_gate_up" + suffix,
             {scratch.groupedInput, scratch.tileDescriptors, scratch.tileCount, gateSw0, gateSmeta, upSw0, upSmeta,
