@@ -159,8 +159,9 @@ PreparedInput HyperConnection::addNormPlain8(metal::CommandGraph &graph, metal::
   const std::string kernel = std::string(combines ? "hyper_connection_combine_norm_" : "hyper_connection_norm_") +
                              (quarters ? "quarters_plain8_" : (useQ8Only ? "loaded_plain8_q8only_" : "loaded_plain8_")) +
                              (bf16Streams ? "bf16_" : "") + std::to_string(shape.hidden);
-  graph.add(kernel, std::move(bindings), hyperParams(shape, rows, injects), {rows, 1, 1},
-            {quarters ? HYPER_CONNECTION_NORM_QUARTER_THREADS : kThreads, 1, 1});
+  const uint32_t threads =
+      quarters ? HYPER_CONNECTION_NORM_QUARTER_THREADS : (combines && shape.hidden == 2048u ? 512u : kThreads);
+  graph.add(kernel, std::move(bindings), hyperParams(shape, rows, injects), {rows, 1, 1}, {threads, 1, 1});
   return {std::move(normalized), LinearInput::PrefillInt8};
 }
 

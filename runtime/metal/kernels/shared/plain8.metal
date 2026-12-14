@@ -19,8 +19,17 @@ using namespace metal;
 using namespace mpp::tensor_ops;
 
 // ---- 1. Symmetric INT8 Activation Quantizers ----
+inline uint2 plain8_pack_char8(float4 x0, float4 x1, float inv) {
+  const float4 q0 = clamp(rint(x0 * inv), float4(-127.0f), float4(127.0f));
+  const float4 q1 = clamp(rint(x1 * inv), float4(-127.0f), float4(127.0f));
+  const char4 c0 = char4(int(q0.x), int(q0.y), int(q0.z), int(q0.w));
+  const char4 c1 = char4(int(q1.x), int(q1.y), int(q1.z), int(q1.w));
+  return uint2(as_type<uint>(c0), as_type<uint>(c1));
+}
+
 // 1a. General per-row quantizer: Grid {rows, 1, 1}, Threads {128, 1, 1}.
-// Register-cached single-pass fast paths for K=2048 (4 float4/thread) and K=4096 (8 float4/thread) -> zero 2nd DRAM read!
+// Register-cached 128-bit uint4 load + 64-bit uint2 store paths for K=2048 (8 regs) & K=4096 (16 regs):
+// halves register pressure vs float4 caching & doubles LSU load/store width (0-bit exact!).
 kernel void plain8_quantize_rows(device const bfloat *input [[buffer(0)]],
                                  device int8_t *out_codes [[buffer(1)]],
                                  device float *out_scales [[buffer(2)]],
@@ -33,22 +42,25 @@ kernel void plain8_quantize_rows(device const bfloat *input [[buffer(0)]],
   threadgroup float sg_max[4];
   threadgroup uint sg_fin[4];
   const uint K = p.input_size;
-  const uint vecs = K / 4u;
-  device const bfloat4 *in4 = reinterpret_cast<device const bfloat4 *>(input + ulong(row) * K);
-  device char4 *out4 = reinterpret_cast<device char4 *>(out_codes + ulong(row) * K);
 
   if (K == 2048u) {
-    float4 xs[4];
-    float amax = 0.0f;
+    device const uint4 *in16 = reinterpret_cast<device const uint4 *>(input + ulong(row) * 2048u);
+    device uint2 *out8 = reinterpret_cast<device uint2 *>(out_codes + ulong(row) * 2048u);
+    uint4 raw[2];
+    float4 amax4 = float4(0.0f);
     uint fin = 1u;
 #pragma unroll
-    for (uint i = 0u; i < 4u; ++i) {
-      const float4 x = float4(in4[tid + i * 128u]);
-      xs[i] = x;
-      if (!isfinite(x.x) || !isfinite(x.y) || !isfinite(x.z) || !isfinite(x.w)) fin = 0u;
-      amax = max(amax, max(max(fabs(x.x), fabs(x.y)), max(fabs(x.z), fabs(x.w))));
+    for (uint i = 0u; i < 2u; ++i) {
+      const uint4 r = in16[tid + i * 128u];
+      raw[i] = r;
+      const float4 x0 = float4(as_type<bfloat4>(r.xy));
+      const float4 x1 = float4(as_type<bfloat4>(r.zw));
+      if (!isfinite(x0.x) || !isfinite(x0.y) || !isfinite(x0.z) || !isfinite(x0.w) ||
+          !isfinite(x1.x) || !isfinite(x1.y) || !isfinite(x1.z) || !isfinite(x1.w))
+        fin = 0u;
+      amax4 = max(amax4, max(fabs(x0), fabs(x1)));
     }
-    amax = simd_max(amax);
+    float amax = simd_max(max(max(amax4.x, amax4.y), max(amax4.z, amax4.w)));
     fin = simd_and(fin);
     if (lane == 0u) {
       sg_max[sg] = amax;
@@ -61,25 +73,31 @@ kernel void plain8_quantize_rows(device const bfloat *input [[buffer(0)]],
     const float inv = (row_fin && row_max > 0.0f) ? (127.0f / row_max) : 0.0f;
     if (tid == 0u) out_scales[row] = scale;
 #pragma unroll
-    for (uint i = 0u; i < 4u; ++i) {
-      const float4 q = clamp(rint(xs[i] * inv), float4(-127.0f), float4(127.0f));
-      out4[tid + i * 128u] = char4(int(q.x), int(q.y), int(q.z), int(q.w));
+    for (uint i = 0u; i < 2u; ++i) {
+      out8[tid + i * 128u] =
+          plain8_pack_char8(float4(as_type<bfloat4>(raw[i].xy)), float4(as_type<bfloat4>(raw[i].zw)), inv);
     }
     return;
   }
 
   if (K == 4096u) {
-    float4 xs[8];
-    float amax = 0.0f;
+    device const uint4 *in16 = reinterpret_cast<device const uint4 *>(input + ulong(row) * 4096u);
+    device uint2 *out8 = reinterpret_cast<device uint2 *>(out_codes + ulong(row) * 4096u);
+    uint4 raw[4];
+    float4 amax4 = float4(0.0f);
     uint fin = 1u;
 #pragma unroll
-    for (uint i = 0u; i < 8u; ++i) {
-      const float4 x = float4(in4[tid + i * 128u]);
-      xs[i] = x;
-      if (!isfinite(x.x) || !isfinite(x.y) || !isfinite(x.z) || !isfinite(x.w)) fin = 0u;
-      amax = max(amax, max(max(fabs(x.x), fabs(x.y)), max(fabs(x.z), fabs(x.w))));
+    for (uint i = 0u; i < 4u; ++i) {
+      const uint4 r = in16[tid + i * 128u];
+      raw[i] = r;
+      const float4 x0 = float4(as_type<bfloat4>(r.xy));
+      const float4 x1 = float4(as_type<bfloat4>(r.zw));
+      if (!isfinite(x0.x) || !isfinite(x0.y) || !isfinite(x0.z) || !isfinite(x0.w) ||
+          !isfinite(x1.x) || !isfinite(x1.y) || !isfinite(x1.z) || !isfinite(x1.w))
+        fin = 0u;
+      amax4 = max(amax4, max(fabs(x0), fabs(x1)));
     }
-    amax = simd_max(amax);
+    float amax = simd_max(max(max(amax4.x, amax4.y), max(amax4.z, amax4.w)));
     fin = simd_and(fin);
     if (lane == 0u) {
       sg_max[sg] = amax;
@@ -92,13 +110,16 @@ kernel void plain8_quantize_rows(device const bfloat *input [[buffer(0)]],
     const float inv = (row_fin && row_max > 0.0f) ? (127.0f / row_max) : 0.0f;
     if (tid == 0u) out_scales[row] = scale;
 #pragma unroll
-    for (uint i = 0u; i < 8u; ++i) {
-      const float4 q = clamp(rint(xs[i] * inv), float4(-127.0f), float4(127.0f));
-      out4[tid + i * 128u] = char4(int(q.x), int(q.y), int(q.z), int(q.w));
+    for (uint i = 0u; i < 4u; ++i) {
+      out8[tid + i * 128u] =
+          plain8_pack_char8(float4(as_type<bfloat4>(raw[i].xy)), float4(as_type<bfloat4>(raw[i].zw)), inv);
     }
     return;
   }
 
+  const uint vecs = K / 4u;
+  device const bfloat4 *in4 = reinterpret_cast<device const bfloat4 *>(input + ulong(row) * K);
+  device char4 *out4 = reinterpret_cast<device char4 *>(out_codes + ulong(row) * K);
   float amax = 0.0f;
   uint fin = 1u;
   for (uint v = tid; v < vecs; v += 128u) {
@@ -127,7 +148,8 @@ kernel void plain8_quantize_rows(device const bfloat *input [[buffer(0)]],
 }
 
 // 1b. Barrier-free 4-row-per-TG quantizer for K=256 (hyper.up input h.low):
-// Grid {(rows + 3)/4, 1, 1}, Threads {128, 1, 1} (1 SG = 32 lanes x 2 bfloat4 = 256 elems/row).
+// 1 SG = 32 lanes x 1 uint4 (16B = 8 bfloats) -> 1 uint2 (8B = 8 int8s): entire row in 1 warp load + 1 warp store!
+// Grid {(rows + 3)/4, 1, 1}, Threads {128, 1, 1}.
 kernel void plain8_quantize_rows_k256(device const bfloat *input [[buffer(0)]],
                                       device int8_t *out_codes [[buffer(1)]],
                                       device float *out_scales [[buffer(2)]],
@@ -137,23 +159,20 @@ kernel void plain8_quantize_rows_k256(device const bfloat *input [[buffer(0)]],
                                       ushort sg [[simdgroup_index_in_threadgroup]]) {
   const uint row = tg_id * 4u + sg;
   if (row >= p.rows) return;
-  device const bfloat4 *in4 = reinterpret_cast<device const bfloat4 *>(input + ulong(row) * 256u);
-  device char4 *out4 = reinterpret_cast<device char4 *>(out_codes + ulong(row) * 256u);
-  const float4 x0 = float4(in4[lane]);
-  const float4 x1 = float4(in4[lane + 32u]);
+  device const uint4 *in16 = reinterpret_cast<device const uint4 *>(input + ulong(row) * 256u);
+  device uint2 *out8 = reinterpret_cast<device uint2 *>(out_codes + ulong(row) * 256u);
+  const uint4 r = in16[lane];
+  const float4 x0 = float4(as_type<bfloat4>(r.xy));
+  const float4 x1 = float4(as_type<bfloat4>(r.zw));
   uint fin = (isfinite(x0.x) && isfinite(x0.y) && isfinite(x0.z) && isfinite(x0.w) &&
               isfinite(x1.x) && isfinite(x1.y) && isfinite(x1.z) && isfinite(x1.w)) ? 1u : 0u;
-  float amax = max(max(max(fabs(x0.x), fabs(x0.y)), max(fabs(x0.z), fabs(x0.w))),
-                   max(max(fabs(x1.x), fabs(x1.y)), max(fabs(x1.z), fabs(x1.w))));
-  amax = simd_max(amax);
+  const float4 amax4 = max(fabs(x0), fabs(x1));
+  float amax = simd_max(max(max(amax4.x, amax4.y), max(amax4.z, amax4.w)));
   fin = simd_and(fin);
   const float scale = fin ? (amax / 127.0f) : NAN;
   const float inv = (fin && amax > 0.0f) ? (127.0f / amax) : 0.0f;
   if (lane == 0u) out_scales[row] = scale;
-  const float4 q0 = clamp(rint(x0 * inv), float4(-127.0f), float4(127.0f));
-  const float4 q1 = clamp(rint(x1 * inv), float4(-127.0f), float4(127.0f));
-  out4[lane] = char4(int(q0.x), int(q0.y), int(q0.z), int(q0.w));
-  out4[lane + 32u] = char4(int(q1.x), int(q1.y), int(q1.z), int(q1.w));
+  out8[lane] = plain8_pack_char8(x0, x1, inv);
 }
 
 // 1c. Barrier-free 4-quarter quantizer for K >= 4096 (hyper.down 4x2048, out_proj/o_proj 4x1024):
@@ -208,20 +227,25 @@ kernel void plain8_quantize_rows_packed(device const bfloat *input [[buffer(0)]]
   device const bfloat4 *in4 = reinterpret_cast<device const bfloat4 *>(input + ulong(row) * K);
   device int8_t *out_codes = reinterpret_cast<device int8_t *>(out_buf);
   device float *out_scales = reinterpret_cast<device float *>(out_buf + ulong(p.rows) * K);
-  device char4 *out4 = reinterpret_cast<device char4 *>(out_codes + ulong(row) * K);
 
   if (K == 2048u) {
-    float4 xs[4];
-    float amax = 0.0f;
+    device const uint4 *in16 = reinterpret_cast<device const uint4 *>(input + ulong(row) * 2048u);
+    device uint2 *out8 = reinterpret_cast<device uint2 *>(out_codes + ulong(row) * 2048u);
+    uint4 raw[2];
+    float4 amax4 = float4(0.0f);
     uint fin = 1u;
 #pragma unroll
-    for (uint i = 0u; i < 4u; ++i) {
-      const float4 x = float4(in4[tid + i * 128u]);
-      xs[i] = x;
-      if (!isfinite(x.x) || !isfinite(x.y) || !isfinite(x.z) || !isfinite(x.w)) fin = 0u;
-      amax = max(amax, max(max(fabs(x.x), fabs(x.y)), max(fabs(x.z), fabs(x.w))));
+    for (uint i = 0u; i < 2u; ++i) {
+      const uint4 r = in16[tid + i * 128u];
+      raw[i] = r;
+      const float4 x0 = float4(as_type<bfloat4>(r.xy));
+      const float4 x1 = float4(as_type<bfloat4>(r.zw));
+      if (!isfinite(x0.x) || !isfinite(x0.y) || !isfinite(x0.z) || !isfinite(x0.w) ||
+          !isfinite(x1.x) || !isfinite(x1.y) || !isfinite(x1.z) || !isfinite(x1.w))
+        fin = 0u;
+      amax4 = max(amax4, max(fabs(x0), fabs(x1)));
     }
-    amax = simd_max(amax);
+    float amax = simd_max(max(max(amax4.x, amax4.y), max(amax4.z, amax4.w)));
     fin = simd_and(fin);
     if (lane == 0u) {
       sg_max[sg] = amax;
@@ -234,12 +258,14 @@ kernel void plain8_quantize_rows_packed(device const bfloat *input [[buffer(0)]]
     const float inv = (row_fin && row_max > 0.0f) ? (127.0f / row_max) : 0.0f;
     if (tid == 0u) out_scales[row] = scale;
 #pragma unroll
-    for (uint i = 0u; i < 4u; ++i) {
-      const float4 q = clamp(rint(xs[i] * inv), float4(-127.0f), float4(127.0f));
-      out4[tid + i * 128u] = char4(int(q.x), int(q.y), int(q.z), int(q.w));
+    for (uint i = 0u; i < 2u; ++i) {
+      out8[tid + i * 128u] =
+          plain8_pack_char8(float4(as_type<bfloat4>(raw[i].xy)), float4(as_type<bfloat4>(raw[i].zw)), inv);
     }
     return;
   }
+
+  device char4 *out4 = reinterpret_cast<device char4 *>(out_codes + ulong(row) * K);
 
   float amax = 0.0f;
   uint fin = 1u;
@@ -1540,44 +1566,49 @@ PLAIN8_HMIX_Q8_ENTRY(64, 4, true)
 #undef PLAIN8_HMIX_Q8_ENTRY
 
 // ---- 8. MoE Routed & Shared Expert Kernels (Full-K NAX Gate/Up + 4-Group NAX Down) ----
+// Single-TG-per-tile full-row gather (Grid {tiles, 1, 1}, Threads {256, 1, 1} = 8 warps):
+// Each warp copies 1 complete 2048B row in 4 back-to-back 512B uint4 bursts (4x fewer TGs, grouped_routes reads, and divs).
 kernel void plain8_moe_gather(device const uchar *in_buf [[buffer(0)]],
                               device const uint *grouped_routes [[buffer(1)]],
                               device const MoeTileDescriptor *tiles [[buffer(2)]],
                               device const uint *tile_count [[buffer(3)]],
                               device uchar *grouped_buf [[buffer(4)]],
                               constant Plain8MoeGatherParams &p [[buffer(5)]],
-                              uint2 group [[threadgroup_position_in_grid]],
+                              uint tg_id [[threadgroup_position_in_grid]],
                               uint tid [[thread_index_in_threadgroup]]) {
-  if (group.x >= *tile_count) return;
-  const MoeTileDescriptor tile = tiles[group.x];
+  if (tg_id >= *tile_count) return;
+  const MoeTileDescriptor tile = tiles[tg_id];
   device const int8_t *in_codes = reinterpret_cast<device const int8_t *>(in_buf);
   device const float *in_scales = reinterpret_cast<device const float *>(in_buf + ulong(p.rows) * p.input_size);
   device int8_t *out_codes = reinterpret_cast<device int8_t *>(grouped_buf);
   device float *out_scales = reinterpret_cast<device float *>(grouped_buf + ulong(p.routes) * p.input_size);
-  const uint lane = tid & 31u, col = group.y * 512u + lane * 16u;
+  const uint lane = tid & 31u;
   const uint row_end = tile.first_row + tile.rows;
-  uint row = tile.first_row + (tid >> 5u);
-  for (; row + 8u < row_end; row += 16u) {
-    const uint src0 = simd_broadcast_first((lane == 0u) ? (grouped_routes[row] / p.routes_per_row) : 0u);
-    const uint src1 = simd_broadcast_first((lane == 0u) ? (grouped_routes[row + 8u] / p.routes_per_row) : 0u);
-    if (col < p.input_size) {
-      const uint4 v0 = *reinterpret_cast<device const uint4 *>(in_codes + ulong(src0) * p.input_size + col);
-      const uint4 v1 = *reinterpret_cast<device const uint4 *>(in_codes + ulong(src1) * p.input_size + col);
-      *reinterpret_cast<device uint4 *>(out_codes + ulong(row) * p.input_size + col) = v0;
-      *reinterpret_cast<device uint4 *>(out_codes + ulong(row + 8u) * p.input_size + col) = v1;
+  if (p.input_size == 2048u) {
+    const uint base_col = lane * 16u;
+    for (uint row = tile.first_row + (tid >> 5u); row < row_end; row += 8u) {
+      const uint src = simd_broadcast_first((lane == 0u) ? (grouped_routes[row] / p.routes_per_row) : 0u);
+      device const int8_t *src_p = in_codes + ulong(src) * 2048u + base_col;
+      device int8_t *dst_p = out_codes + ulong(row) * 2048u + base_col;
+      const uint4 v0 = *reinterpret_cast<device const uint4 *>(src_p + 0u);
+      const uint4 v1 = *reinterpret_cast<device const uint4 *>(src_p + 512u);
+      const uint4 v2 = *reinterpret_cast<device const uint4 *>(src_p + 1024u);
+      const uint4 v3 = *reinterpret_cast<device const uint4 *>(src_p + 1536u);
+      *reinterpret_cast<device uint4 *>(dst_p + 0u) = v0;
+      *reinterpret_cast<device uint4 *>(dst_p + 512u) = v1;
+      *reinterpret_cast<device uint4 *>(dst_p + 1024u) = v2;
+      *reinterpret_cast<device uint4 *>(dst_p + 1536u) = v3;
+      if (lane == 0u) out_scales[row] = in_scales[src];
     }
-    if (group.y == 0u && lane == 0u) {
-      out_scales[row] = in_scales[src0];
-      out_scales[row + 8u] = in_scales[src1];
-    }
+    return;
   }
-  if (row < row_end) {
+  for (uint row = tile.first_row + (tid >> 5u); row < row_end; row += 8u) {
     const uint src = simd_broadcast_first((lane == 0u) ? (grouped_routes[row] / p.routes_per_row) : 0u);
-    if (col < p.input_size) {
+    for (uint col = lane * 16u; col < p.input_size; col += 512u) {
       *reinterpret_cast<device uint4 *>(out_codes + ulong(row) * p.input_size + col) =
           *reinterpret_cast<device const uint4 *>(in_codes + ulong(src) * p.input_size + col);
     }
-    if (group.y == 0u && lane == 0u) out_scales[row] = in_scales[src];
+    if (lane == 0u) out_scales[row] = in_scales[src];
   }
 }
 

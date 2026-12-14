@@ -576,7 +576,7 @@ void addPlain8Experts(metal::CommandGraph &graph, const MoeBuffers &buffers, con
             {scratch.expertOutput, scratch.groupedRoutes, scratch.tileDescriptors, scratch.tileCount,
              scratch.groupedInput},
             Plain8MoeGatherParams{hidden, shape.routesPerToken(), rows, routes},
-            {tiles, (hidden + 511u) / 512u, 1u}, {256, 1, 1});
+            {tiles, 1u, 1u}, {256, 1, 1});
   if (group.tile_rows == 64u && intermediate == 512u &&
       group.gate_up_columns == intermediate / 128u) {
     // Zero-intermediate fused BN=128 gate+up+g4-quantize -> zero-spill g4 down (BM=64 4-SG, 8x8 2D tile-block swizzle).

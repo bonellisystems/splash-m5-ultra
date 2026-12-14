@@ -801,6 +801,133 @@ inline void hyper_norm_loaded_plain8_row(device Stream *streams, device const fl
   if (tid < kStreams) weights[row * kStreams + tid] = 2.0f * splash_sigmoid(dots[tid] / kStreams);
 }
 
+// 512-thread (16-SG, kVecs=1) roofline-streaming PLAIN8 norm/combine_norm for hidden=2048:
+// Cuts peak vector regs ~80 -> ~28/thread (2.5x lower for full Apple10 occupancy across barriers),
+// eliminates inner kVecs loop, keeps 2 total barriers, and preserves 100% 0-bit exact FP32 streams!
+constant constexpr uint kPlain8Sgs2048 = 16u;
+
+template <bool kCombines, bool kWriteNorm = true, class Stream = float>
+inline void hyper_norm_loaded_plain8_512_row(device Stream *streams, device const float *norm,
+                                             device const float *inject, device bfloat *normalized,
+                                             device float *weights, device const bfloat *branch,
+                                             device int8_t *codes, device float *scales,
+                                             constant HyperConnectionParams &p, uint row, uint tid, uint lane, uint sg,
+                                             threadgroup float *scratch_sum, threadgroup float *scratch_max,
+                                             threadgroup uint *fin_tg, threadgroup float *scratch_dot) {
+  if (row >= p.rows) return;
+  constexpr uint kNormHidden = 2048u;
+  const uint width = kStreams * kNormHidden;
+  const uint col = tid * 4u;
+  device Stream *x = streams + ulong(row) * width;
+  device bfloat *out = normalized + ulong(row) * width;
+  device int8_t *out_c = codes + ulong(row) * width;
+
+  float4 b;
+  float w[kStreams];
+  if constexpr (kCombines) {
+    b = float4(*reinterpret_cast<device const bfloat4 *>(branch + ulong(row) * kNormHidden + col));
+#pragma unroll
+    for (uint s = 0; s < kStreams; ++s) w[s] = weights[row * kStreams + s];
+  }
+  float4 xs[kStreams];
+#pragma unroll
+  for (uint s = 0; s < kStreams; ++s)
+    xs[s] = float4(*reinterpret_cast<device const vec<Stream, 4> *>(x + s * kNormHidden + col));
+#pragma unroll
+  for (uint s = 0; s < kStreams; ++s) {
+    if constexpr (kCombines) {
+      xs[s] = xs[s] + b * w[s];
+      *reinterpret_cast<device vec<Stream, 4> *>(x + s * kNormHidden + col) = vec<Stream, 4>(xs[s]);
+      if constexpr (is_same<Stream, bfloat>::value) xs[s] = float4(bfloat4(xs[s]));
+    }
+    float sq_sum;
+    {
+#pragma clang fp reassociate(off) contract(off)
+      const float4 sq = xs[s] * xs[s];
+      sq_sum = (sq.x + sq.y) + (sq.z + sq.w);
+    }
+    const float sg_sum = simd_sum(sq_sum);
+    if (lane == 0u) scratch_sum[s * kPlain8Sgs2048 + sg] = sg_sum;
+  }
+  // Barrier #1: finalize per-stream RMS sums across all 16 simdgroups.
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  float scale[kStreams];
+#pragma unroll
+  for (uint s = 0; s < kStreams; ++s) {
+    float total = 0.0f;
+#pragma unroll
+    for (uint g = 0; g < kPlain8Sgs2048; ++g) total += scratch_sum[s * kPlain8Sgs2048 + g];
+    scale[s] = rsqrt(total / kNormHidden + kRmsEpsilon);
+  }
+  float dots[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f};
+  bfloat4 bfs[kStreams];
+#pragma unroll
+  for (uint s = 0; s < kStreams; ++s) {
+    const uint c = s * kNormHidden + col;
+    const float4 n4 = *reinterpret_cast<device const float4 *>(norm + c);
+    const float4 v4 = xs[s] * scale[s] * n4;
+    const bfloat4 bf4 = bfloat4(v4);
+    if constexpr (kWriteNorm) *reinterpret_cast<device bfloat4 *>(out + c) = bf4;
+    if (p.inject) {
+#pragma unroll
+      for (uint j = 0; j < kStreams; ++j) {
+        const float4 wj = *reinterpret_cast<device const float4 *>(inject + ulong(j) * width + c);
+        {
+#pragma clang fp reassociate(off) contract(off)
+          const float4 pj = wj * v4;
+          dots[j] += (pj.x + pj.y) + (pj.z + pj.w);
+        }
+      }
+    }
+    bfs[s] = bf4;
+    const float4 xf = float4(bf4);
+    uint sfin = (isfinite(xf.x) && isfinite(xf.y) && isfinite(xf.z) && isfinite(xf.w)) ? 1u : 0u;
+    float smax = max(max(fabs(xf.x), fabs(xf.y)), max(fabs(xf.z), fabs(xf.w)));
+    smax = simd_max(smax);
+    sfin = simd_and(sfin);
+    if (lane == 0u) {
+      scratch_max[s * kPlain8Sgs2048 + sg] = smax;
+      fin_tg[s * kPlain8Sgs2048 + sg] = sfin;
+    }
+  }
+  if (p.inject) {
+#pragma unroll
+    for (uint j = 0; j < kStreams; ++j) {
+      const float d = simd_sum(dots[j]);
+      if (lane == 0u) scratch_dot[j * kPlain8Sgs2048 + sg] = d;
+    }
+  }
+  // Barrier #2 (final): finalize quantization max/fin + inject dots together.
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  if (p.inject && tid < kStreams) {
+    float total = 0.0f;
+#pragma unroll
+    for (uint g = 0; g < kPlain8Sgs2048; ++g) total += scratch_dot[tid * kPlain8Sgs2048 + g];
+    weights[row * kStreams + tid] = 2.0f * splash_sigmoid(total / kStreams);
+  }
+  float sc_s[kStreams];
+  float inv_s[kStreams];
+#pragma unroll
+  for (uint s = 0; s < kStreams; ++s) {
+    float row_max = 0.0f;
+    uint row_fin = 1u;
+#pragma unroll
+    for (uint g = 0; g < kPlain8Sgs2048; ++g) {
+      row_max = max(row_max, scratch_max[s * kPlain8Sgs2048 + g]);
+      row_fin &= fin_tg[s * kPlain8Sgs2048 + g];
+    }
+    sc_s[s] = row_fin ? (row_max / 127.0f) : NAN;
+    inv_s[s] = (row_fin && row_max > 0.0f) ? (127.0f / row_max) : 0.0f;
+  }
+  if (tid < kStreams) scales[ulong(row) * kStreams + tid] = sc_s[tid];
+#pragma unroll
+  for (uint s = 0; s < kStreams; ++s) {
+    const uint c = s * kNormHidden + col;
+    const float4 q = clamp(rint(float4(bfs[s]) * inv_s[s]), float4(-127.0f), float4(127.0f));
+    *reinterpret_cast<device char4 *>(out_c + c) = char4(int(q.x), int(q.y), int(q.z), int(q.w));
+  }
+}
+
 #define HYPER_NORM_PLAIN8_KERNEL(name, hidden, combines)                                                        \
   kernel void name##_loaded_plain8_##hidden(                                                                    \
       device float *streams [[buffer(0)]], device const float *norm [[buffer(1)]],                              \
@@ -810,13 +937,21 @@ inline void hyper_norm_loaded_plain8_row(device Stream *streams, device const fl
       constant HyperConnectionParams &p [[buffer(8)]],                                                          \
       uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                      \
       uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {                    \
-    threadgroup float scratch_sum[kSimdgroups * kStreams];                                                      \
-    threadgroup float scratch_max[kSimdgroups * kStreams];                                                      \
-    threadgroup uint fin_tg[kSimdgroups * kStreams];                                                            \
-    threadgroup float scratch_dot[kSimdgroups * kStreams];                                                      \
-    hyper_norm_loaded_plain8_row<hidden, combines>(streams, norm, inject, normalized, weights, branch, codes,   \
-                                                   scales, p, row, tid, lane, sg, scratch_sum, scratch_max,     \
-                                                   fin_tg, scratch_dot);                                        \
+    constexpr bool kUse512 = (hidden == 2048u) && (combines);                                                   \
+    constexpr uint kSgs = kUse512 ? kPlain8Sgs2048 : kSimdgroups;                                               \
+    threadgroup float scratch_sum[kSgs * kStreams];                                                             \
+    threadgroup float scratch_max[kSgs * kStreams];                                                             \
+    threadgroup uint fin_tg[kSgs * kStreams];                                                                   \
+    threadgroup float scratch_dot[kSgs * kStreams];                                                             \
+    if constexpr (kUse512) {                                                                                    \
+      hyper_norm_loaded_plain8_512_row<combines, true>(streams, norm, inject, normalized, weights, branch,      \
+                                                       codes, scales, p, row, tid, lane, sg, scratch_sum,       \
+                                                       scratch_max, fin_tg, scratch_dot);                       \
+    } else {                                                                                                    \
+      hyper_norm_loaded_plain8_row<hidden, combines>(streams, norm, inject, normalized, weights, branch, codes, \
+                                                     scales, p, row, tid, lane, sg, scratch_sum, scratch_max,   \
+                                                     fin_tg, scratch_dot);                                      \
+    }                                                                                                           \
   }                                                                                                             \
   kernel void name##_quarters_plain8_##hidden(                                                                  \
       device float *streams [[buffer(0)]], device const float *norm [[buffer(1)]],                              \
@@ -962,13 +1097,12 @@ kernel void hyper_connection_combine_norm_loaded_plain8_q8only_2048(
     constant HyperConnectionParams &p [[buffer(8)]],
     uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float scratch_sum[kSimdgroups * kStreams];
-  threadgroup float scratch_max[kSimdgroups * kStreams];
-  threadgroup uint fin_tg[kSimdgroups * kStreams];
-  threadgroup float scratch_dot[kSimdgroups * kStreams];
-  hyper_norm_loaded_plain8_row<2048, true, false>(streams, norm, inject, normalized, weights, branch, codes, scales,
-                                                  p, row, tid, lane, sg, scratch_sum, scratch_max, fin_tg,
-                                                  scratch_dot);
+  threadgroup float scratch_sum[kPlain8Sgs2048 * kStreams];
+  threadgroup float scratch_max[kPlain8Sgs2048 * kStreams];
+  threadgroup uint fin_tg[kPlain8Sgs2048 * kStreams];
+  threadgroup float scratch_dot[kPlain8Sgs2048 * kStreams];
+  hyper_norm_loaded_plain8_512_row<true, false>(streams, norm, inject, normalized, weights, branch, codes, scales,
+                                                p, row, tid, lane, sg, scratch_sum, scratch_max, fin_tg, scratch_dot);
 }
 
 // BF16-streams variants (opt-in SPLASH_BF16_STREAMS=1; halves residual stream DRAM 256 -> 128 MiB @ 8K, FP32 compute inside registers).
@@ -1090,13 +1224,20 @@ inline void hyper_norm_quarters_plain8_bf16_row(
       constant HyperConnectionParams &p [[buffer(8)]],                                                          \
       uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],                      \
       uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {                    \
-    threadgroup float scratch_sum[kSimdgroups * kStreams];                                                      \
-    threadgroup float scratch_max[kSimdgroups * kStreams];                                                      \
-    threadgroup uint fin_tg[kSimdgroups * kStreams];                                                            \
-    threadgroup float scratch_dot[kSimdgroups * kStreams];                                                      \
-    hyper_norm_loaded_plain8_row<2048, combines, write_norm, bfloat>(                                           \
-        streams, norm, inject, normalized, weights, branch, codes, scales, p, row, tid, lane, sg, scratch_sum,  \
-        scratch_max, fin_tg, scratch_dot);                                                                      \
+    constexpr uint kSgs = (combines) ? kPlain8Sgs2048 : kSimdgroups;                                            \
+    threadgroup float scratch_sum[kSgs * kStreams];                                                             \
+    threadgroup float scratch_max[kSgs * kStreams];                                                             \
+    threadgroup uint fin_tg[kSgs * kStreams];                                                                   \
+    threadgroup float scratch_dot[kSgs * kStreams];                                                             \
+    if constexpr (combines) {                                                                                   \
+      hyper_norm_loaded_plain8_512_row<combines, write_norm, bfloat>(                                           \
+          streams, norm, inject, normalized, weights, branch, codes, scales, p, row, tid, lane, sg,             \
+          scratch_sum, scratch_max, fin_tg, scratch_dot);                                                       \
+    } else {                                                                                                    \
+      hyper_norm_loaded_plain8_row<2048, combines, write_norm, bfloat>(                                         \
+          streams, norm, inject, normalized, weights, branch, codes, scales, p, row, tid, lane, sg,             \
+          scratch_sum, scratch_max, fin_tg, scratch_dot);                                                       \
+    }                                                                                                           \
   }
 HYPER_NORM_PLAIN8_BF16_ENTRY(hyper_connection_norm_loaded_plain8_bf16_2048, false, true)
 HYPER_NORM_PLAIN8_BF16_ENTRY(hyper_connection_combine_norm_loaded_plain8_bf16_2048, true, true)
