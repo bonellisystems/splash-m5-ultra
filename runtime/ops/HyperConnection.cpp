@@ -160,7 +160,7 @@ PreparedInput HyperConnection::addNormPlain8(metal::CommandGraph &graph, metal::
                              (quarters ? "quarters_plain8_" : (useQ8Only ? "loaded_plain8_q8only_" : "loaded_plain8_")) +
                              (bf16Streams ? "bf16_" : "") + std::to_string(shape.hidden);
   const uint32_t threads =
-      quarters ? HYPER_CONNECTION_NORM_QUARTER_THREADS : (shape.hidden == 2048u ? 512u : kThreads);
+      quarters ? HYPER_CONNECTION_NORM_QUARTER_THREADS : (combines && shape.hidden == 2048u ? 512u : kThreads);
   graph.add(kernel, std::move(bindings), hyperParams(shape, rows, injects), {rows, 1, 1}, {threads, 1, 1});
   return {std::move(normalized), LinearInput::PrefillInt8};
 }
@@ -207,9 +207,8 @@ PreparedInput HyperConnection::addMoeCombineNormPlain8(
           : (quarters ? "hyper_connection_moe_combine_norm_quarters_plain8_2048"
                       : (q8Only ? "hyper_connection_moe_combine_norm_loaded_plain8_q8only_2048"
                                 : "hyper_connection_moe_combine_norm_loaded_plain8_2048"));
-  const uint32_t threads = quarters ? HYPER_CONNECTION_NORM_QUARTER_THREADS : 512u;
   graph.add(kernel, std::move(bindings), HyperConnectionMoeParams{hyperParams(shape, rows, injects), routesPerRow},
-            {rows, 1, 1}, {threads, 1, 1});
+            {rows, 1, 1}, {quarters ? HYPER_CONNECTION_NORM_QUARTER_THREADS : kThreads, 1, 1});
   return {std::move(normalized), LinearInput::PrefillInt8};
 }
 
