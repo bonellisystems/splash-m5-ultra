@@ -63,21 +63,20 @@ struct GDNGatePrefillParams {
 static_assert(sizeof(GDNGatePrefillParams) == 4,
               "GDN prefill gate parameters are 4 bytes on both sides");
 
-// Chunkwise WY-transform GDN prefill (C=64 tokens per chunk, D=128), with
-// exact G=8 segment-parallel scan for chunks >= 32 and fused state+out+gate.
+// Chunkwise WY-transform GDN prefill (C=64 tokens per chunk, D=128):
+// Stage 1 produces W, U, causal A_qk, Gamma, TailD; 4-SG fused Stage 2 updates
+// state and writes O directly to recurrentRows (zero S_chunks / U_tilde DRAM);
+// tiled zero-barrier gate applies RMSNorm + SiLU/Sigmoid into hidden.
 #define SPLASH_GDN_FLA_CHUNK 64u
-#define SPLASH_GDN_FLA_SEGMENTS 8u
-#define SPLASH_GDN_FLA_PAR_MIN_CHUNKS 32u
 
 struct GDNFlaParams {
   uint32_t tokens;
   uint32_t chunks;
-  uint32_t flags;    // Same bits as GDNGatePrefillParams (GDN_TILED_HEADS, GDN_SIGMOID_GATE).
-  uint32_t segments; // 1 (serial fused) or SPLASH_GDN_FLA_SEGMENTS (G=8 segment-parallel).
+  uint32_t flags; // Same bits as GDNGatePrefillParams (GDN_TILED_HEADS, GDN_SIGMOID_GATE).
 };
 
-static_assert(sizeof(GDNFlaParams) == 16,
-              "GDN FLA prefill parameters are 16 bytes on both sides");
+static_assert(sizeof(GDNFlaParams) == 12,
+              "GDN FLA prefill parameters are 12 bytes on both sides");
 
 inline constexpr uint64_t gdn_fla_align256(uint64_t n) { return (n + 255u) & ~uint64_t(255u); }
 inline constexpr uint64_t gdn_fla_wu_bytes(uint32_t value_heads, uint32_t head_dim, uint32_t chunks) {
@@ -89,23 +88,12 @@ inline constexpr uint64_t gdn_fla_aqk_bytes(uint32_t value_heads, uint32_t chunk
 inline constexpr uint64_t gdn_fla_gamma_bytes(uint32_t value_heads, uint32_t chunks) {
   return gdn_fla_align256(uint64_t(chunks) * value_heads * SPLASH_GDN_FLA_CHUNK * 4u);
 }
-inline constexpr uint64_t gdn_fla_seg_matrix_bytes(uint32_t value_heads, uint32_t head_dim, uint32_t count) {
-  return gdn_fla_align256(uint64_t(count) * value_heads * head_dim * head_dim * 4u);
-}
-inline constexpr uint64_t gdn_fla_seg_scratch_bytes(uint32_t value_heads, uint32_t head_dim, uint32_t chunks) {
-  if (chunks < SPLASH_GDN_FLA_PAR_MIN_CHUNKS) return 0;
-  // FP32 segment boundary state buffers: H_b1 (1), B_seg (G-1), M_seg (G-1), H_bounds (G-2).
-  return gdn_fla_seg_matrix_bytes(value_heads, head_dim, 1u) +
-         2u * gdn_fla_seg_matrix_bytes(value_heads, head_dim, SPLASH_GDN_FLA_SEGMENTS - 1u) +
-         gdn_fla_seg_matrix_bytes(value_heads, head_dim, SPLASH_GDN_FLA_SEGMENTS - 2u);
-}
 inline constexpr uint64_t gdn_fla_scratch_bytes(uint32_t value_heads, uint32_t head_dim, uint32_t max_tokens) {
   const uint32_t chunks = max_tokens / SPLASH_GDN_FLA_CHUNK;
   if (!chunks) return 0;
   return 2u * gdn_fla_wu_bytes(value_heads, head_dim, chunks) +
          gdn_fla_aqk_bytes(value_heads, chunks) +
-         2u * gdn_fla_gamma_bytes(value_heads, chunks) +
-         gdn_fla_seg_scratch_bytes(value_heads, head_dim, chunks);
+         2u * gdn_fla_gamma_bytes(value_heads, chunks);
 }
 
 // A decode step leaves its rows on the lane's tape: one layer's holds room

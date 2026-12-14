@@ -363,15 +363,14 @@ inline void indexer_load_index(threadgroup IndexerScoreTile &tile, device const 
 }
 
 struct IndexerWideScoreTile {
-  alignas(16) bfloat k_tg[64u * kDimension];
+  alignas(16) bfloat k_tg[kScoreBlocks * kDimension];
+  alignas(16) float red[16u * kHeads * kScoreBlocks];
 };
-static_assert(sizeof(IndexerWideScoreTile) == 16384u, "Wide score tile must be 16 KiB for 2x occupancy");
 
-// Wide 128-row x 64-block FP32 prefill score kernel (8 SGs = 256 threads, 16 KiB TGEM -> 2 TGs/core):
-//   - Each SG owns one entire 8-block KV page (1 page-table lookup per SG, coalesced 512 B loads, 1 barrier total!).
-//   - Two passes of 64 rows x 64 blocks: 4 per-head 64x64x128 BF16 NAX matmuls (full 2x 16x16 tiles/SG)
-//     accumulating sum_h relu(q_h . k_b) directly in cooperative registers (ZERO tile.red TGEM, ZERO pass barriers!).
-//   - Fast-path cooperative store on full 64x64 tiles, bounds-checked scatter on partial row/block edges.
+// Wide 128-row x 32-block FP32 prefill score kernel (4 SGs = 128 threads, 16 KiB TGEM -> 2 TGs/core):
+//   - Each SG owns one full 8-block KV page (1 page-table lookup/SG vs 512/TG, coalesced 512 B loads).
+//   - 4-SG cooperative 64x32x128 BF16 NAX matmul (16 rows x 4 heads per pass, 8 passes = 128 rows)
+//     preserving Apple10 4-SG occupancy and writing exact FP32 scores.
 kernel void block_indexer_score_wide(device const bfloat *queries [[buffer(0)]],
                                      device const SplashKvPage *index_table [[buffer(1)]],
                                      device float *scores [[buffer(2)]],
@@ -382,14 +381,15 @@ kernel void block_indexer_score_wide(device const bfloat *queries [[buffer(0)]],
                                      uint sg [[simdgroup_index_in_threadgroup]]) {
   (void)tid;
   constexpr uint kWideRows = 128u;
-  constexpr uint kPassRows = 64u;
-  constexpr uint kWideN = 64u;
+  constexpr uint kRowsPerPass = 16u;
+  constexpr uint kM = kRowsPerPass * kHeads; // 64
+  constexpr uint kN = kScoreBlocks;          // 32 = 4 KV pages
   constexpr uint kPageChunks = kPageBlocks * kScoreChunks; // 8 * 16 = 128 uint4s per KV page
-  static_assert(kWideN == 8u * kPageBlocks && kPageChunks == 128u, "8 SGs load 8 full KV pages (64 blocks)");
+  static_assert(kN == 4u * kPageBlocks && kPageChunks == 128u, "4 SGs load 4 full KV pages (32 blocks)");
 
   threadgroup IndexerWideScoreTile tile;
   const uint row0 = group.y * kWideRows;
-  const uint block0 = group.x * kWideN;
+  const uint block0 = group.x * kN;
   if (row0 >= p.rows) return;
   const uint last = min(p.rows, row0 + kWideRows);
   const uint complete = (p.first_position + p.row_offset + last) / kBlock;
@@ -414,67 +414,39 @@ kernel void block_indexer_score_wide(device const bfloat *queries [[buffer(0)]],
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
-  tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> tK(
-      tile.k_tg, dextents<int, 2>{int(kDimension), int(kWideN)}, array<int, 2>{1, int(kDimension)});
+  tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> tK(tile.k_tg, dextents<int, 2>{int(kDimension), int(kN)},
+                                                                 array<int, 2>{1, int(kDimension)});
+  tensor<threadgroup float, dextents<int, 2>, tensor_inline> tR(tile.red, dextents<int, 2>{int(kN), int(kM)},
+                                                                array<int, 2>{1, int(kN)});
   constexpr auto desc =
-      matmul2d_descriptor(kPassRows, kWideN, kDimension, false, true, false, matmul2d_descriptor::mode::multiply);
-  matmul2d<desc, execution_simdgroups<8>> op;
+      matmul2d_descriptor(kM, kN, kDimension, false, true, false, matmul2d_descriptor::mode::multiply);
+  matmul2d<desc, execution_simdgroups<4>> op;
   const float inv_sqrt_d = 1.0f / sqrt(float(kDimension));
-  constexpr int kQRowStride = int(kHeads * kDimension);
+  const bool valid_col = (block0 + lane) < complete;
 
-  for (uint pass = 0u; pass < kWideRows / kPassRows; ++pass) {
-    const uint r0 = row0 + pass * kPassRows;
+  for (uint pass = 0u; pass < kWideRows / kRowsPerPass; ++pass) {
+    const uint r0 = row0 + pass * kRowsPerPass;
     if (r0 >= p.rows) break;
-    const uint safe_r0 = min(r0, p.rows - kPassRows);
-    const ulong q_base = (ulong(p.row_offset) + safe_r0) * kHeads * kDimension;
-
-    tensor<device bfloat, dextents<int, 2>, tensor_inline> tQ0(
-        const_cast<device bfloat *>(queries + q_base), dextents<int, 2>{int(kDimension), int(kPassRows)},
-        array<int, 2>{1, kQRowStride});
-    auto acc = op.template get_destination_cooperative_tensor<decltype(tQ0), decltype(tK), float>();
-    auto dots = op.template get_destination_cooperative_tensor<decltype(tQ0), decltype(tK), float>();
-    const bool full_acc = uint(acc.get_capacity()) * 256u == kPassRows * kWideN;
-
-    op.run(tQ0, tK, dots);
+    const uint safe_r0 = min(r0, p.rows - kRowsPerPass);
+    auto tQ = tensor(const_cast<device bfloat *>(queries + (ulong(p.row_offset) + safe_r0) * kHeads * kDimension),
+                     extents<int, kDimension, kM>(), array<int, 2>{1, int(kDimension)});
+    auto dots = op.template get_destination_cooperative_tensor<decltype(tQ), decltype(tK), float>();
+    op.run(tQ, tK, dots);
+    dots.store(tR);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (valid_col) {
 #pragma unroll
-    for (ushort i = 0; i < acc.get_capacity(); ++i) {
-      if (!full_acc && !acc.is_valid_element(i)) continue;
-      acc[i] = max(dots[i], 0.0f);
-    }
-#pragma unroll
-    for (uint h = 1u; h < kHeads; ++h) {
-      tensor<device bfloat, dextents<int, 2>, tensor_inline> tQh(
-          const_cast<device bfloat *>(queries + q_base + h * kDimension),
-          dextents<int, 2>{int(kDimension), int(kPassRows)}, array<int, 2>{1, kQRowStride});
-      op.run(tQh, tK, dots);
-#pragma unroll
-      for (ushort i = 0; i < acc.get_capacity(); ++i) {
-        if (!full_acc && !acc.is_valid_element(i)) continue;
-        acc[i] += max(dots[i], 0.0f);
+      for (uint ri = 0u; ri < 4u; ++ri) {
+        const uint r = sg * 4u + ri;
+        const uint row_out = safe_r0 + r;
+        if (row_out < r0 || row_out >= p.rows) continue;
+        const uint base = (r * kHeads) * kN + lane;
+        const float sc = max(tile.red[base], 0.0f) + max(tile.red[base + kN], 0.0f) +
+                         max(tile.red[base + 2u * kN], 0.0f) + max(tile.red[base + 3u * kN], 0.0f);
+        scores[ulong(row_out) * p.score_stride + block0 + lane] = sc * inv_sqrt_d;
       }
     }
-#pragma unroll
-    for (ushort i = 0; i < acc.get_capacity(); ++i) {
-      if (!full_acc && !acc.is_valid_element(i)) continue;
-      acc[i] *= inv_sqrt_d;
-    }
-
-    if (r0 + kPassRows <= p.rows && block0 + kWideN <= complete) {
-      tensor<device float, dextents<int, 2>, tensor_inline> tOut(
-          scores + ulong(r0) * p.score_stride + block0, dextents<int, 2>{int(kWideN), int(kPassRows)},
-          array<int, 2>{1, int(p.score_stride)});
-      acc.store(tOut);
-    } else {
-#pragma unroll
-      for (ushort i = 0; i < acc.get_capacity(); ++i) {
-        if (!full_acc && !acc.is_valid_element(i)) continue;
-        const auto c = acc.get_multidimensional_index(i);
-        const uint row_out = safe_r0 + uint(c[1]);
-        const uint col_out = block0 + uint(c[0]);
-        if (row_out >= r0 && row_out < p.rows && col_out < complete)
-          scores[ulong(row_out) * p.score_stride + col_out] = acc[i];
-      }
-    }
+    if (pass + 1u < kWideRows / kRowsPerPass) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 

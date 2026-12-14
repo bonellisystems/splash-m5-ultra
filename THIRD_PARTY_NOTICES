@@ -47,20 +47,6 @@ Copyright 2025 oMLX contributors
 Licensed under the Apache License, Version 2.0, the license of Splash itself
 (LICENSE).
 
-TurboNAX (https://github.com/davidtai/turbonax)
-
-The G=8 segment-parallel affine WY-transform scan (`STACKED_BM8` Pass 2A,
-FP32 affine boundary composition Pass 2B, and 16 KiB SMEM K-split fused
-state+output+RMSNorm+gate Pass 2C) and Stage 1 factored-decay parallel
-triangular inversion in runtime/metal/kernels/prefill/gdn.metal and
-runtime/ops/GDN.cpp are adapted from TurboNAX's src/qwen4/gdn_chunk.metal and
-src/qwen4/gdn_chunk.zig to Splash's GDN ABI and head/state formats.
-
-Copyright 2026 TurboNAX contributors
-
-Licensed under the Apache License, Version 2.0, the license of Splash itself
-(LICENSE).
-
 Looped Qwen (https://github.com/jasontitus/loopedqwen-next)
 
 The loop adapter's entry and mixers in
