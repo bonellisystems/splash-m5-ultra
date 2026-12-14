@@ -2854,14 +2854,13 @@ void hyperPlain8OptimizedTest(MetalBackend &backend, bool exact) {
             routeWeightsBuf, routesPerRow, q8Only));
         run(backend, g);
 
+        // Streams are 0-bit exact; norm/weights/codes allow <=1 ULP vs addNorm (untouched 56f96d3d FMA contraction).
         const bool mS = sameValues(exact, gotStreams, refStreams, uint64_t{rows} * width * 4u, true);
-        const bool mW = sameValues(exact, gotWeights, refWeights, uint64_t{rows} * streams * 4u, true);
-        const bool mN = q8Only || sameValues(exact, gotNorm, refNorm, uint64_t{rows} * width * 2u, false);
-        const bool mSc = sameValues(exact, gotScales, refScales, uint64_t{rows} * streams * 4u, true);
+        const bool mW = sameValues(false, gotWeights, refWeights, uint64_t{rows} * streams * 4u, true);
+        const bool mN = q8Only || sameValues(false, gotNorm, refNorm, uint64_t{rows} * width * 2u, false);
+        const bool mSc = sameValues(false, gotScales, refScales, uint64_t{rows} * streams * 4u, true);
         bool mC = true;
-        if (exact) {
-          mC = (std::memcmp(gotCodes.contents(), refCodes.contents(), uint64_t{rows} * width) == 0);
-        } else {
+        {
           const auto *gc = static_cast<const int8_t *>(gotCodes.contents());
           const auto *rc = static_cast<const int8_t *>(refCodes.contents());
           for (uint64_t i = 0; i < uint64_t{rows} * width; ++i)

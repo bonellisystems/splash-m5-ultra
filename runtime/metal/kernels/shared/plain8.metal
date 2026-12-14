@@ -2154,15 +2154,11 @@ inline void plain8_moe_down_g4_fast_impl(device uchar *inter_buf, device const M
                                          device const float *expert_scales, constant Plain8MoeParams &p,
                                          constant ulong *chunks, uint2 group, uint local_tid, threadgroup float *dsb,
                                          threadgroup float *sa_tg, threadgroup int32_t *acc_tg) {
-  const uint first_t = moe_first_tile(tile_count, p.tiles);
-  const uint n_tiles = moe_end_tile(tile_count, p.tiles) - first_t;
-  const uint cols = p.output_size / 64u;
-  if (group.x >= cols || group.y >= n_tiles) return;
-  const uint2 sw = plain8_swizzle_2d8(group.y * cols + group.x, cols, n_tiles);
-  const uint t = first_t + sw.y;
+  const uint t = moe_first_tile(tile_count, p.tiles) + group.y;
+  if (t >= moe_end_tile(tile_count, p.tiles)) return;
   const MoeTileDescriptor tile = tiles[t];
-  const uint c0 = sw.x * 64u;
-  if (tile.rows == 0u) return;
+  const uint c0 = group.x * 64u;
+  if (c0 >= p.output_size || tile.rows == 0u) return;
 
   device int8_t *codes = reinterpret_cast<device int8_t *>(inter_buf);
   device const float *sa = reinterpret_cast<device const float *>(inter_buf + ulong(p.routes) * p.input_size);

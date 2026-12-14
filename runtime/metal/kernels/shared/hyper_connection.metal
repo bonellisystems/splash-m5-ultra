@@ -1136,40 +1136,36 @@ kernel void hyper_connection_combine_norm_quarters_plain8_bf16_2048(
 
 // Fused MoE combine (zero residual) + hyper-connection combine + RMSNorm + per-stream PLAIN8 INT8 quantization.
 // Eliminates 40 moe_combine_vec8 dispatches, 1.34 GB zero-residual reads, and 2.68 GB h.branch round-trip @ 8K!
-// Optimized: zero routing barrier (warp simd_broadcast), lean Wave-19 4-route inner loop (zero extra hoist regs),
-// 2 total barriers, packed bfloat4 Phase 2->3 state (-16 regs/thread), bit-exact FP32 reduction pragmas.
 template <uint kNormHidden, bool kWriteNorm = true, class Stream = float>
 inline void hyper_moe_combine_norm_loaded_plain8_row(
     device Stream *streams, device const float *norm, device const float *inject, device bfloat *normalized,
     device float *weights, device const bfloat *expert_output, device const uint *route_rows,
     device const float *routing_weights, device int8_t *codes, device float *scales,
     constant HyperConnectionMoeParams &mp, uint row, uint tid, uint lane, uint sg,
-    threadgroup float *scratch_sum, threadgroup float *scratch_max, threadgroup uint *fin_tg,
-    threadgroup float *scratch_dot) {
+    threadgroup float *scratch, threadgroup uint *fin_tg, threadgroup uint *tg_grouped,
+    threadgroup float *tg_weights) {
   constant HyperConnectionParams &p = mp.hyper;
   if (row >= p.rows) return;
   constexpr uint kVecs = kNormHidden / (kRowThreads * 4u);
   static_assert(kNormHidden % (kRowThreads * 4u) == 0u, "vectorized float4 per-row layout");
   const uint width = kStreams * kNormHidden;
 
-  // 1. Fuse moe_combine directly into registers (0-bit exact BF16 match to moe_combine_vec8; 0 barriers).
+  // 1. Fuse moe_combine directly into registers (exact BF16 rounding match to moe_combine_vec8).
   float4 b[kVecs];
-#pragma unroll
   for (uint v = 0; v < kVecs; ++v) b[v] = float4(0.0f);
   const ulong route_base = ulong(row) * mp.routes_per_row;
   for (uint base = 0u; base < mp.routes_per_row; base += 32u) {
     const uint chunk = min(32u, mp.routes_per_row - base);
-    const uint g_lane = (lane < chunk) ? route_rows[route_base + base + lane] : ~0u;
-    const float w_lane = (lane < chunk) ? routing_weights[route_base + base + lane] : 0.0f;
+    if (tid < chunk) {
+      tg_grouped[tid] = route_rows[route_base + base + tid];
+      tg_weights[tid] = routing_weights[route_base + base + tid];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i = 0u; i < chunk; i += 4u) {
-      const uint g0 = simd_broadcast(g_lane, ushort(i + 0u));
-      const uint g1 = (i + 1u < chunk) ? simd_broadcast(g_lane, ushort(i + 1u)) : ~0u;
-      const uint g2 = (i + 2u < chunk) ? simd_broadcast(g_lane, ushort(i + 2u)) : ~0u;
-      const uint g3 = (i + 3u < chunk) ? simd_broadcast(g_lane, ushort(i + 3u)) : ~0u;
-      const float rw0 = simd_broadcast(w_lane, ushort(i + 0u));
-      const float rw1 = (i + 1u < chunk) ? simd_broadcast(w_lane, ushort(i + 1u)) : 0.0f;
-      const float rw2 = (i + 2u < chunk) ? simd_broadcast(w_lane, ushort(i + 2u)) : 0.0f;
-      const float rw3 = (i + 3u < chunk) ? simd_broadcast(w_lane, ushort(i + 3u)) : 0.0f;
+      const uint g0 = tg_grouped[i + 0u];
+      const uint g1 = (i + 1u < chunk) ? tg_grouped[i + 1u] : ~0u;
+      const uint g2 = (i + 2u < chunk) ? tg_grouped[i + 2u] : ~0u;
+      const uint g3 = (i + 3u < chunk) ? tg_grouped[i + 3u] : ~0u;
       for (uint v = 0; v < kVecs; ++v) {
         const uint c = (tid + v * kRowThreads) * 4u;
         const bfloat4 e0 = (g0 != ~0u)
@@ -1184,146 +1180,87 @@ inline void hyper_moe_combine_norm_loaded_plain8_row(
         const bfloat4 e3 = (g3 != ~0u)
                                ? *reinterpret_cast<device const bfloat4 *>(expert_output + ulong(g3) * kNormHidden + c)
                                : bfloat4(bfloat(0.0f));
-        if (g0 != ~0u) b[v] = fma(rw0, float4(e0), b[v]);
-        if (g1 != ~0u) b[v] = fma(rw1, float4(e1), b[v]);
-        if (g2 != ~0u) b[v] = fma(rw2, float4(e2), b[v]);
-        if (g3 != ~0u) b[v] = fma(rw3, float4(e3), b[v]);
+        if (g0 != ~0u) b[v] += tg_weights[i + 0u] * float4(e0);
+        if (g1 != ~0u) b[v] += tg_weights[i + 1u] * float4(e1);
+        if (g2 != ~0u) b[v] += tg_weights[i + 2u] * float4(e2);
+        if (g3 != ~0u) b[v] += tg_weights[i + 3u] * float4(e3);
       }
     }
+    if (base + 32u < mp.routes_per_row) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-#pragma unroll
   for (uint v = 0; v < kVecs; ++v) b[v] = float4(bfloat4(b[v]));
 
-  // 2. Hyper-connection combine + RMSNorm + PLAIN8 per-stream INT8 quantization (2 barriers total).
+  // 2. Hyper-connection combine + RMSNorm + PLAIN8 per-stream INT8 quantization.
   device Stream *x = streams + ulong(row) * width;
   device bfloat *out = normalized + ulong(row) * width;
   device int8_t *out_c = codes + ulong(row) * width;
   float w[kStreams];
-#pragma unroll
   for (uint s = 0; s < kStreams; ++s) w[s] = weights[row * kStreams + s];
   float4 xs[kStreams][kVecs];
-#pragma unroll
-  for (uint s = 0; s < kStreams; ++s) {
-#pragma unroll
-    for (uint v = 0; v < kVecs; ++v) {
-      const uint c = s * kNormHidden + (tid + v * kRowThreads) * 4u;
-      xs[s][v] = float4(*reinterpret_cast<device const vec<Stream, 4> *>(x + c));
-    }
-  }
   float sums[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f};
-#pragma unroll
   for (uint s = 0; s < kStreams; ++s) {
-#pragma unroll
     for (uint v = 0; v < kVecs; ++v) {
       const uint c = s * kNormHidden + (tid + v * kRowThreads) * 4u;
-      xs[s][v] = xs[s][v] + b[v] * w[s];
+      xs[s][v] = float4(*reinterpret_cast<device const vec<Stream, 4> *>(x + c)) + b[v] * w[s];
       *reinterpret_cast<device vec<Stream, 4> *>(x + c) = vec<Stream, 4>(xs[s][v]);
       if constexpr (is_same<Stream, bfloat>::value) xs[s][v] = float4(bfloat4(xs[s][v]));
-      {
-#pragma clang fp reassociate(off) contract(off)
-        const float4 sq = xs[s][v] * xs[s][v];
-        sums[s] += (sq.x + sq.y) + (sq.z + sq.w);
-      }
+      const float4 sq = xs[s][v] * xs[s][v];
+      sums[s] += (sq.x + sq.y) + (sq.z + sq.w);
     }
-    const float sg_sum = simd_sum(sums[s]);
-    if (lane == 0u) scratch_sum[sg * kStreams + s] = sg_sum;
   }
-  // Barrier #1: finalize per-stream RMS sums across all 8 simdgroups.
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  reduce_streams(sums, kStreams, scratch, lane, sg);
   float scale[kStreams];
-#pragma unroll
-  for (uint s = 0; s < kStreams; ++s) {
-    float total = 0.0f;
-#pragma unroll
-    for (uint g = 0; g < kSimdgroups; ++g) total += scratch_sum[g * kStreams + s];
-    scale[s] = rsqrt(total / kNormHidden + kRmsEpsilon);
-  }
+  for (uint s = 0; s < kStreams; ++s) scale[s] = rsqrt(sums[s] / kNormHidden + kRmsEpsilon);
   float dots[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f};
-  bfloat4 bfs[kStreams][kVecs];
-#pragma unroll
+  float smax[kStreams] = {0.0f, 0.0f, 0.0f, 0.0f};
+  uint sfin[kStreams] = {1u, 1u, 1u, 1u};
   for (uint s = 0; s < kStreams; ++s) {
-    float4 n4[kVecs];
-#pragma unroll
     for (uint v = 0; v < kVecs; ++v) {
       const uint c = s * kNormHidden + (tid + v * kRowThreads) * 4u;
-      n4[v] = *reinterpret_cast<device const float4 *>(norm + c);
-    }
-    float smax = 0.0f;
-    uint sfin = 1u;
-#pragma unroll
-    for (uint v = 0; v < kVecs; ++v) {
-      const uint c = s * kNormHidden + (tid + v * kRowThreads) * 4u;
-      const float4 v4 = xs[s][v] * scale[s] * n4[v];
+      const float4 n4 = *reinterpret_cast<device const float4 *>(norm + c);
+      const float4 v4 = xs[s][v] * scale[s] * n4;
       const bfloat4 bf4 = bfloat4(v4);
       if constexpr (kWriteNorm) *reinterpret_cast<device bfloat4 *>(out + c) = bf4;
       if (p.inject) {
-        const float4 w0 = *reinterpret_cast<device const float4 *>(inject + ulong(0) * width + c);
-        const float4 w1 = *reinterpret_cast<device const float4 *>(inject + ulong(1) * width + c);
-        const float4 w2 = *reinterpret_cast<device const float4 *>(inject + ulong(2) * width + c);
-        const float4 w3 = *reinterpret_cast<device const float4 *>(inject + ulong(3) * width + c);
-        {
-#pragma clang fp reassociate(off) contract(off)
-          const float4 p0 = w0 * v4;
-          const float4 p1 = w1 * v4;
-          const float4 p2 = w2 * v4;
-          const float4 p3 = w3 * v4;
-          dots[0] += (p0.x + p0.y) + (p0.z + p0.w);
-          dots[1] += (p1.x + p1.y) + (p1.z + p1.w);
-          dots[2] += (p2.x + p2.y) + (p2.z + p2.w);
-          dots[3] += (p3.x + p3.y) + (p3.z + p3.w);
+        for (uint j = 0; j < kStreams; ++j) {
+          const float4 wj = *reinterpret_cast<device const float4 *>(inject + ulong(j) * width + c);
+          const float4 prod = wj * v4;
+          dots[j] += (prod.x + prod.y) + (prod.z + prod.w);
         }
       }
-      bfs[s][v] = bf4;
       const float4 xf = float4(bf4);
-      if (!isfinite(xf.x) || !isfinite(xf.y) || !isfinite(xf.z) || !isfinite(xf.w)) sfin = 0u;
-      smax = max(smax, max(max(fabs(xf.x), fabs(xf.y)), max(fabs(xf.z), fabs(xf.w))));
+      xs[s][v] = xf;
+      if (!isfinite(xf.x) || !isfinite(xf.y) || !isfinite(xf.z) || !isfinite(xf.w)) sfin[s] = 0u;
+      smax[s] = max(smax[s], max(max(fabs(xf.x), fabs(xf.y)), max(fabs(xf.z), fabs(xf.w))));
     }
-    smax = simd_max(smax);
-    sfin = simd_and(sfin);
+    smax[s] = simd_max(smax[s]);
+    sfin[s] = simd_and(sfin[s]);
     if (lane == 0u) {
-      scratch_max[s * kSimdgroups + sg] = smax;
-      fin_tg[s * kSimdgroups + sg] = sfin;
+      scratch[s * kSimdgroups + sg] = smax[s];
+      fin_tg[s * kSimdgroups + sg] = sfin[s];
     }
   }
-  if (p.inject) {
-#pragma unroll
-    for (uint j = 0; j < kStreams; ++j) {
-      const float d = simd_sum(dots[j]);
-      if (lane == 0u) scratch_dot[sg * kStreams + j] = d;
-    }
-  }
-  // Barrier #2 (final): fuse quantization max/fin reduction + inject dot reduction into a single barrier.
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  if (p.inject && tid < kStreams) {
-    float total = 0.0f;
-#pragma unroll
-    for (uint g = 0; g < kSimdgroups; ++g) total += scratch_dot[g * kStreams + tid];
-    weights[row * kStreams + tid] = 2.0f * splash_sigmoid(total / kStreams);
-  }
-  float sc_s[kStreams];
-  float inv_s[kStreams];
-#pragma unroll
   for (uint s = 0; s < kStreams; ++s) {
     float row_max = 0.0f;
     uint row_fin = 1u;
-#pragma unroll
     for (uint g = 0; g < kSimdgroups; ++g) {
-      row_max = max(row_max, scratch_max[s * kSimdgroups + g]);
+      row_max = max(row_max, scratch[s * kSimdgroups + g]);
       row_fin &= fin_tg[s * kSimdgroups + g];
     }
-    sc_s[s] = row_fin ? (row_max / 127.0f) : NAN;
-    inv_s[s] = (row_fin && row_max > 0.0f) ? (127.0f / row_max) : 0.0f;
-  }
-  if (tid < kStreams) scales[ulong(row) * kStreams + tid] = sc_s[tid];
-#pragma unroll
-  for (uint s = 0; s < kStreams; ++s) {
-#pragma unroll
+    const float sc = row_fin ? (row_max / 127.0f) : NAN;
+    const float inv = (row_fin && row_max > 0.0f) ? (127.0f / row_max) : 0.0f;
+    if (tid == 0u) scales[ulong(row) * kStreams + s] = sc;
     for (uint v = 0; v < kVecs; ++v) {
       const uint c = s * kNormHidden + (tid + v * kRowThreads) * 4u;
-      const float4 q = clamp(rint(float4(bfs[s][v]) * inv_s[s]), float4(-127.0f), float4(127.0f));
+      const float4 q = clamp(rint(xs[s][v] * inv), float4(-127.0f), float4(127.0f));
       *reinterpret_cast<device char4 *>(out_c + c) = char4(int(q.x), int(q.y), int(q.z), int(q.w));
     }
   }
+  if (!p.inject) return;
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  reduce_streams(dots, kStreams, scratch, lane, sg);
+  if (tid < kStreams) weights[row * kStreams + tid] = 2.0f * splash_sigmoid(dots[tid] / kStreams);
 }
 
 kernel void hyper_connection_moe_combine_norm_loaded_plain8_2048(
@@ -1335,13 +1272,13 @@ kernel void hyper_connection_moe_combine_norm_loaded_plain8_2048(
     constant HyperConnectionMoeParams &mp [[buffer(10)]],
     uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float scratch_sum[kSimdgroups * kStreams];
-  threadgroup float scratch_max[kSimdgroups * kStreams];
+  threadgroup float scratch[kSimdgroups * kStreams];
   threadgroup uint fin_tg[kSimdgroups * kStreams];
-  threadgroup float scratch_dot[kSimdgroups * kStreams];
+  threadgroup uint tg_grouped[32];
+  threadgroup float tg_weights[32];
   hyper_moe_combine_norm_loaded_plain8_row<2048, true>(streams, norm, inject, normalized, weights, expert_output,
                                                        route_rows, routing_weights, codes, scales, mp, row, tid, lane,
-                                                       sg, scratch_sum, scratch_max, fin_tg, scratch_dot);
+                                                       sg, scratch, fin_tg, tg_grouped, tg_weights);
 }
 
 kernel void hyper_connection_moe_combine_norm_loaded_plain8_q8only_2048(
@@ -1353,13 +1290,13 @@ kernel void hyper_connection_moe_combine_norm_loaded_plain8_q8only_2048(
     constant HyperConnectionMoeParams &mp [[buffer(10)]],
     uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float scratch_sum[kSimdgroups * kStreams];
-  threadgroup float scratch_max[kSimdgroups * kStreams];
+  threadgroup float scratch[kSimdgroups * kStreams];
   threadgroup uint fin_tg[kSimdgroups * kStreams];
-  threadgroup float scratch_dot[kSimdgroups * kStreams];
+  threadgroup uint tg_grouped[32];
+  threadgroup float tg_weights[32];
   hyper_moe_combine_norm_loaded_plain8_row<2048, false>(streams, norm, inject, normalized, weights, expert_output,
                                                         route_rows, routing_weights, codes, scales, mp, row, tid, lane,
-                                                        sg, scratch_sum, scratch_max, fin_tg, scratch_dot);
+                                                        sg, scratch, fin_tg, tg_grouped, tg_weights);
 }
 
 kernel void hyper_connection_moe_combine_norm_loaded_plain8_bf16_2048(
@@ -1371,14 +1308,14 @@ kernel void hyper_connection_moe_combine_norm_loaded_plain8_bf16_2048(
     constant HyperConnectionMoeParams &mp [[buffer(10)]],
     uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float scratch_sum[kSimdgroups * kStreams];
-  threadgroup float scratch_max[kSimdgroups * kStreams];
+  threadgroup float scratch[kSimdgroups * kStreams];
   threadgroup uint fin_tg[kSimdgroups * kStreams];
-  threadgroup float scratch_dot[kSimdgroups * kStreams];
+  threadgroup uint tg_grouped[32];
+  threadgroup float tg_weights[32];
   hyper_moe_combine_norm_loaded_plain8_row<2048, true, bfloat>(streams, norm, inject, normalized, weights,
                                                                expert_output, route_rows, routing_weights, codes,
-                                                               scales, mp, row, tid, lane, sg, scratch_sum, scratch_max,
-                                                               fin_tg, scratch_dot);
+                                                               scales, mp, row, tid, lane, sg, scratch, fin_tg,
+                                                               tg_grouped, tg_weights);
 }
 
 kernel void hyper_connection_moe_combine_norm_loaded_plain8_q8only_bf16_2048(
@@ -1390,14 +1327,14 @@ kernel void hyper_connection_moe_combine_norm_loaded_plain8_q8only_bf16_2048(
     constant HyperConnectionMoeParams &mp [[buffer(10)]],
     uint row [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]], uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float scratch_sum[kSimdgroups * kStreams];
-  threadgroup float scratch_max[kSimdgroups * kStreams];
+  threadgroup float scratch[kSimdgroups * kStreams];
   threadgroup uint fin_tg[kSimdgroups * kStreams];
-  threadgroup float scratch_dot[kSimdgroups * kStreams];
+  threadgroup uint tg_grouped[32];
+  threadgroup float tg_weights[32];
   hyper_moe_combine_norm_loaded_plain8_row<2048, false, bfloat>(streams, norm, inject, normalized, weights,
                                                                 expert_output, route_rows, routing_weights, codes,
-                                                                scales, mp, row, tid, lane, sg, scratch_sum,
-                                                                scratch_max, fin_tg, scratch_dot);
+                                                                scales, mp, row, tid, lane, sg, scratch, fin_tg,
+                                                                tg_grouped, tg_weights);
 }
 
 // B1/B4 Decode Quarters (1024 threads = 4 quarters of 256): fused MoE combine (2048 cols via 4 KiB b_tg) +
