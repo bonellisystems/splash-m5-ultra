@@ -439,12 +439,27 @@ PreparedInput GDN::addDecode(metal::CommandGraph &graph, GdnDecodeBuffers buffer
     if ((tape.pendingPath && !(tape.pendingPath & 1)) || tape.pendingPath >> SPLASH_TARGET_VERIFY_ROWS ||
         params.pending_tape[lane] % 16 || params.step_tape[lane] % 16)
       throw std::invalid_argument("invalid GDN decode tape");
-    for (uint32_t other = 0; other <= lane; ++other)
-      if (overlaps(params.step_tape[lane], params.pending_tape[other]) ||
-          overlaps(params.step_tape[other], params.pending_tape[lane]) ||
-          (other != lane && overlaps(params.step_tape[lane], params.step_tape[other])))
-        throw std::invalid_argument("invalid GDN decode tape");
     requireBytes(buffers.tape, std::max(params.pending_tape[lane], params.step_tape[lane]) + tapeBytes, "GDN tape");
+  }
+  if (lanes == 1u) {
+    if (overlaps(params.step_tape[0], params.pending_tape[0]))
+      throw std::invalid_argument("invalid GDN decode tape");
+  } else {
+    std::array<uint64_t, SPLASH_MAXIMUM_BATCH_WIDTH> sortedSteps;
+    for (uint32_t lane = 0; lane < lanes; ++lane)
+      sortedSteps[lane] = params.step_tape[lane];
+    std::sort(sortedSteps.begin(), sortedSteps.begin() + lanes);
+    for (uint32_t i = 1; i < lanes; ++i)
+      if (sortedSteps[i - 1] + tapeBytes > sortedSteps[i])
+        throw std::invalid_argument("invalid GDN decode tape");
+    const auto stepsEnd = sortedSteps.begin() + lanes;
+    for (uint32_t lane = 0; lane < lanes; ++lane) {
+      const uint64_t p = params.pending_tape[lane];
+      const auto it = std::lower_bound(sortedSteps.begin(), stepsEnd, p);
+      if ((it != stepsEnd && *it < p + tapeBytes) ||
+          (it != sortedSteps.begin() && *(it - 1) + tapeBytes > p))
+        throw std::invalid_argument("invalid GDN decode tape");
+    }
   }
   const bool prepare = input != LinearInput::Plain;
   if (prepare)
