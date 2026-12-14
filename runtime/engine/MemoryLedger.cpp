@@ -230,8 +230,12 @@ void MemoryLedger::allocationRefused() noexcept { refusals_ = saturatingAdd(refu
 
 void MemoryLedger::setWaiting(ClaimId claim, bool waiting) {
   ClaimState &state = claims_.at(claim.value);
-  if (waiting && !state.waiting)
+  if (waiting && !state.waiting) {
     state.waitingSinceSeconds = nowSeconds_;
+    ++waitingCount_;
+  } else if (!waiting && state.waiting) {
+    --waitingCount_;
+  }
   state.waiting = waiting;
 }
 
@@ -260,11 +264,19 @@ void MemoryLedger::refusedAfterMet(ClaimId claimId, const Need &need) {
     note(claim.spec, &need, "met, yet refused again");
 }
 
-void MemoryLedger::close(ClaimId claim) noexcept { claims_.erase(claim.value); }
+void MemoryLedger::close(ClaimId claim) noexcept {
+  if (const auto it = claims_.find(claim.value); it != claims_.end()) {
+    if (it->second.waiting)
+      --waitingCount_;
+    claims_.erase(it);
+  }
+}
 
 const ClaimState &MemoryLedger::claim(ClaimId claim) const { return claims_.at(claim.value); }
 
 uint64_t MemoryLedger::heldByClaims(const ClaimRank &rank, std::optional<uint64_t> self) const noexcept {
+  if (!waitingCount_)
+    return 0;
   uint64_t held = 0;
   for (const auto &[id, state] : claims_)
     if (state.waiting && (!self || id != *self) && state.spec.rank > rank)
@@ -284,6 +296,8 @@ uint64_t MemoryLedger::heldFor(const ClaimSpec &spec, std::optional<uint64_t> se
 uint64_t MemoryLedger::heldBytes(ClaimId claim) const { return heldFor(claims_.at(claim.value).spec, claim.value); }
 
 std::array<uint32_t, kv::kPageForms> MemoryLedger::heldPages(ClaimId claim, uint64_t roomBytes) const {
+  if (!waitingCount_)
+    return {};
   const ClaimState &self = claims_.at(claim.value);
   std::array<uint32_t, kv::kPageForms> held{};
   for (const auto &[id, state] : claims_)
@@ -304,9 +318,7 @@ std::array<uint32_t, kv::kPageForms> MemoryLedger::heldPages(ClaimId claim, uint
   return held;
 }
 
-bool MemoryLedger::claimWaiting() const noexcept {
-  return std::ranges::any_of(claims_, [](const auto &entry) { return entry.second.waiting; });
-}
+bool MemoryLedger::claimWaiting() const noexcept { return waitingCount_ != 0; }
 
 bool MemoryLedger::holdsGrowth() const noexcept {
   return std::ranges::any_of(claims_, [](const auto &entry) {
@@ -810,11 +822,15 @@ FreeResult MemoryLedger::free(ClaimId claimId, const Need &need, uint64_t freeBy
   // nothing. Met: its wait stays as it was, since a need met for one of its
   // request's allocations does not end the request's wait for another.
   if (result.outcome == FreeOutcome::Pending) {
-    if (!claim.waiting)
+    if (!claim.waiting) {
       claim.waitingSinceSeconds = nowSeconds_;
+      ++waitingCount_;
+    }
     claim.waiting = true;
     claim.need = need;
   } else if (result.outcome == FreeOutcome::Short) {
+    if (claim.waiting)
+      --waitingCount_;
     claim.waiting = false;
   }
   // Met by the room, or by takes that cost no work later (Run::costly): the

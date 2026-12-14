@@ -605,6 +605,11 @@ void Engine::signalResourceProgress() noexcept {
 
 std::optional<Engine::Denied> Engine::growLane(Request &active, uint64_t workEnd, const PlanContext &plan) {
   const uint64_t id = active.request.id;
+  if (active.claim.id && kvCapacity(id) >= workEnd) {
+    const ClaimState &st = governor().ledger().claim(active.claim.id);
+    if (!st.hostExempt && st.logged.empty())
+      return std::nullopt;
+  }
   ClaimSpec spec = claimFor(active, ClaimClass::InService);
   spec.supersedes = plan.supersedes;
   spec.kvGrowth = true;
@@ -807,7 +812,8 @@ uint32_t Engine::reserveCaptures(Request &active, const BatchItem &item,
 }
 
 void Engine::reserveReplyCapture(Request &active, std::vector<StateCapture> &states,
-                                 std::vector<LaneCapture> &captures, bool supersedes) {
+                                 std::vector<LaneCapture> &captures, bool supersedes,
+                                 std::vector<CompositeStateLease> &recoveryPoints, bool &recoveryPinned) {
   if (!model_.capturesInDecode())
     return;
   // A cycle retains rows from the tokens the lane holds on, a verify block's
@@ -819,15 +825,17 @@ void Engine::reserveReplyCapture(Request &active, std::vector<StateCapture> &sta
   if (page - held > std::min(model::ExecutionLimits::targetVerifyRows, output))
     return;
   // In one attempt a reply at the wall keeps no state. The claim spares the
-  // running lanes' recovery points (pinned), which the cache's order gives
-  // up before an idle conversation's lost state, so that an optional capture
-  // takes no lane's way back; and it walks once a page.
+  // running lanes' recovery points (pinned once for the batch), which the cache's
+  // order gives up before an idle conversation's lost state, so that an optional
+  // capture takes no lane's way back; and it walks once a page.
   const bool claims = active.captureRefusedAt != page;
-  std::vector<CompositeStateLease> recoveryPoints;
-  for (const auto &[_, lane] : requests_)
-    if (claims && lane.lane && !lane.finalized && lane.latestCheckpoint)
-      if (std::optional<CompositeStateLease> pin = cache_.pinState(lane.latestCheckpoint.kvBlock))
-        recoveryPoints.push_back(std::move(*pin));
+  if (claims && !recoveryPinned) {
+    recoveryPinned = true;
+    for (const auto &[_, lane] : requests_)
+      if (lane.lane && !lane.finalized && lane.latestCheckpoint)
+        if (std::optional<CompositeStateLease> pin = cache_.pinState(lane.latestCheckpoint.kvBlock))
+          recoveryPoints.push_back(std::move(*pin));
+  }
   std::shared_ptr<StateReservation> buffers;
   static_cast<void>(allocate(
       [&] {

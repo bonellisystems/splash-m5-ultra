@@ -432,11 +432,16 @@ struct MetalAllocation {
     // The last encoder that declared the buffer for reading, and for reading
     // and writing (MetalBackend::Impl::EncoderResidency, its only writer).
     uint64_t declaredIn[2] = {};
+    // Cached buffer.gpuAddress (avoids O(lanes * layers) objc_msgSend in prepare()).
+    uint64_t gpuAddress = 0;
+    // Monotonic stamp for O(1) allocation dedup in PreparedTable construction.
+    uint64_t tableStamp = 0;
 
     // Takes the buffer, which joins the residency set and the accounting.
     void attach(id<MTLBuffer> allocated) {
         buffer = allocated;
         bytes = allocated.allocatedSize;
+        gpuAddress = allocated.gpuAddress;
         if (auto kept = residency.lock()) kept->add(buffer);
         raisePeak(accounting->peakAllocatedBytes,
                   accounting->allocatedBytes.fetch_add(
@@ -449,6 +454,7 @@ struct MetalAllocation {
         accounting->allocatedBytes.fetch_sub(bytes, std::memory_order_relaxed);
         buffer = nil;
         bytes = 0;
+        gpuAddress = 0;
     }
 
     ~MetalAllocation() { detach(); }
@@ -1293,6 +1299,7 @@ struct MetalBackend::Impl {
     };
 
     EncoderStamps encoderStamps;
+    uint64_t nextTableStamp = 0;
 
     std::function<void()> operationGuard;
 
@@ -1625,6 +1632,7 @@ struct MetalBackend::Impl {
         size_t bindings = 0;
         const std::vector<MetalBuffer> *lastTableSource = nullptr;
         size_t lastTableIndex = 0;
+        std::unordered_map<const std::vector<MetalBuffer> *, size_t> tableIndexMap;
         auto step = events.begin();
         for (size_t index = 0; index < dispatches.size(); ++index) {
             const ComputeDispatch &dispatch = dispatches[index];
@@ -1701,6 +1709,9 @@ struct MetalBackend::Impl {
                 size_t tableIndex = command.tables.size();
                 if (source == lastTableSource) {
                     tableIndex = lastTableIndex;
+                } else if (!tableIndexMap.empty()) {
+                    if (const auto it = tableIndexMap.find(source); it != tableIndexMap.end())
+                        tableIndex = it->second;
                 } else {
                     const auto known = std::ranges::find(command.tables, source, &PreparedTable::source);
                     tableIndex = static_cast<size_t>(known - command.tables.begin());
@@ -1710,6 +1721,7 @@ struct MetalBackend::Impl {
                     PreparedTable &table = command.tables.emplace_back();
                     table.source = source;
                     table.addresses.reserve(source->size());
+                    const uint64_t stamp = ++nextTableStamp;
                     for (size_t entry = 0; entry < source->size(); ++entry) {
                         const MetalBuffer &buffer = (*source)[entry];
                         if (!buffer.impl_) {
@@ -1728,12 +1740,21 @@ struct MetalBackend::Impl {
                             throw MetalBackendError(message.str());
                         }
                         MetalAllocation *allocation = buffer.impl_->allocation.get();
-                        table.addresses.push_back(allocation->buffer.gpuAddress + buffer.impl_->offsetBytes);
-                        if (std::ranges::find(table.allocations, allocation) == table.allocations.end())
+                        table.addresses.push_back(allocation->gpuAddress + buffer.impl_->offsetBytes);
+                        if (allocation->tableStamp != stamp) {
+                            allocation->tableStamp = stamp;
                             table.allocations.push_back(allocation);
+                        }
                         if (!allocation->reaches.empty()) table.reaching.push_back(buffer.impl_.get());
                     }
                     bindings += source->size();
+                    if (!tableIndexMap.empty()) {
+                        tableIndexMap.emplace(source, tableIndex);
+                    } else if (command.tables.size() == 8) {
+                        tableIndexMap.reserve(64);
+                        for (size_t ti = 0; ti < command.tables.size(); ++ti)
+                            tableIndexMap.emplace(command.tables[ti].source, ti);
+                    }
                 }
                 lastTableSource = source;
                 lastTableIndex = item.table;

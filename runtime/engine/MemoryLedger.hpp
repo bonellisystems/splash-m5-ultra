@@ -661,6 +661,8 @@ private:
   CountChecks checks_;
   // The allocations refused in any claim's scope (allocationRefused).
   uint64_t refusals_ = 0;
+  // Number of open claims with state.waiting == true (for O(1) claimWaiting/heldPages fast path).
+  uint32_t waitingCount_ = 0;
 };
 
 } // namespace splash::engine

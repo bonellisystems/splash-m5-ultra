@@ -1780,9 +1780,14 @@ Engine::Prepared Engine::prepare(const BatchPlan &plan, std::vector<ModelBatchIt
   }
   // A decoding lane reserves the state its cycle captures
   // (reserveReplyCapture), which takes what frees at once once a page.
-  for (size_t index = 0; !prefill && plan.decodeStage == DecodeStage::Regular && index < plan.items.size();
-       ++index)
-    reserveReplyCapture(request(plan.items[index].requestId), states[index], captures[index], supersedes);
+  // Pin running lanes' recovery points at most once per batch rather than O(N^2) per lane.
+  if (!prefill && plan.decodeStage == DecodeStage::Regular && model_.capturesInDecode()) {
+    std::vector<CompositeStateLease> recoveryPoints;
+    bool recoveryPinned = false;
+    for (size_t index = 0; index < plan.items.size(); ++index)
+      reserveReplyCapture(request(plan.items[index].requestId), states[index], captures[index], supersedes,
+                          recoveryPoints, recoveryPinned);
+  }
   // The items come last: making room for a state's buffers may move KV
   // pages out of an extent, which rewrites the page lists of the lanes
   // on them.

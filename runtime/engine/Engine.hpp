@@ -934,7 +934,8 @@ private:
   // holds, when the rows it may retain reach it. Its claim is a
   // checkpoint's, which frees what frees at once, once a page.
   void reserveReplyCapture(Request &request, std::vector<StateCapture> &states,
-                           std::vector<LaneCapture> &captures, bool supersedes);
+                           std::vector<LaneCapture> &captures, bool supersedes,
+                           std::vector<CompositeStateLease> &recoveryPoints, bool &recoveryPinned);
   // The claim of a state's buffers of class `kind`: the prompt's replay
   // point, the state the request's next turn resumes from, is work in
   // service that may wait for memory on its way back and reaches what is in
