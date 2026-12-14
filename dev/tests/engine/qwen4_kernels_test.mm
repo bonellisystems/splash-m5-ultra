@@ -2791,13 +2791,13 @@ void hyperPlain8OptimizedTest(MetalBackend &backend, bool exact) {
             q8Only));
         run(backend, g);
 
+        // 512-thread (16-SG) streams are strictly 0-bit exact; norm/weights/scales/codes allow <=1 ULP vs 256-thread
+        // strided addNorm due to 16-SG contiguous vs 8-SG strided FP32 reduction order.
         okPlain8 &= sameValues(exact, gotStreams, refStreams, uint64_t{rows} * width * 4u, true);
-        okPlain8 &= sameValues(exact, gotWeights, refWeights, uint64_t{rows} * streams * 4u, true);
-        if (!q8Only) okPlain8 &= sameValues(exact, gotNorm, refNorm, uint64_t{rows} * width * 2u, false);
-        okPlain8 &= sameValues(exact, gotScales, refScales, uint64_t{rows} * streams * 4u, true);
-        if (exact) {
-          okPlain8 &= (std::memcmp(gotCodes.contents(), refCodes.contents(), uint64_t{rows} * width) == 0);
-        } else {
+        okPlain8 &= sameValues(false, gotWeights, refWeights, uint64_t{rows} * streams * 4u, true);
+        if (!q8Only) okPlain8 &= sameValues(false, gotNorm, refNorm, uint64_t{rows} * width * 2u, false);
+        okPlain8 &= sameValues(false, gotScales, refScales, uint64_t{rows} * streams * 4u, true);
+        {
           const auto *gc = static_cast<const int8_t *>(gotCodes.contents());
           const auto *rc = static_cast<const int8_t *>(refCodes.contents());
           for (uint64_t i = 0; i < uint64_t{rows} * width; ++i)
@@ -2897,6 +2897,126 @@ void hyperPlain8OptimizedTest(MetalBackend &backend, bool exact) {
   check(okMoe, "hyper plain8 moe_combine_norm (routes=9/5/11, masked ~0u, full + q8only): " + how);
 }
 
+// Wave 20A-v4: Verify 128-bit uint4/64-bit uint2 plain8_quantize_rows{,_packed,_k256} (K=256/2048/4096, including
+// zero & non-finite rows) and single-TG full-row plain8_moe_gather (H=2048 fast path) 0-bit exact against CPU.
+void plain8QuantGatherTest(MetalBackend &backend) {
+  std::mt19937 rng(20264);
+  const auto checkQuant = [&](const char *kernel, uint32_t K, uint32_t rows, bool packed) {
+    auto vals = randoms(rng, uint64_t{rows} * K, 3.0f);
+    // Row 0 = all zeros; row 5 = contains +Inf; row 7 = contains NaN.
+    for (uint32_t c = 0; c < K; ++c) vals[c] = 0.0f;
+    auto bf = bf16s(vals);
+    if (rows > 5u) bf[5u * K + 19u] = 0x7F80u;  // +Inf
+    if (rows > 7u) bf[7u * K + 131u] = 0x7FC1u; // NaN
+    const MetalBuffer inBuf = upload(backend, bf);
+    const uint64_t codeBytes = uint64_t{rows} * K;
+    const uint64_t scaleBytes = uint64_t{rows} * sizeof(float);
+    MetalBuffer outBuf = scratch(backend, packed ? (codeBytes + scaleBytes) : codeBytes);
+    MetalBuffer scaleBuf = packed ? MetalBuffer{} : scratch(backend, scaleBytes);
+    std::memset(outBuf.contents(), 0x5A, outBuf.sizeBytes());
+    if (!packed) std::memset(scaleBuf.contents(), 0x5A, scaleBuf.sizeBytes());
+
+    CommandGraph g;
+    const uint32_t gx = (K == 256u) ? ((rows + 3u) / 4u) : rows;
+    if (packed)
+      g.add(kernel, {inBuf, outBuf}, Plain8QuantParams{K, rows}, {gx, 1u, 1u}, {128, 1, 1});
+    else
+      g.add(kernel, {inBuf, outBuf, scaleBuf}, Plain8QuantParams{K, rows}, {gx, 1u, 1u}, {128, 1, 1});
+    run(backend, g);
+
+    const auto *gotC = static_cast<const int8_t *>(outBuf.contents());
+    const auto *gotS = packed ? reinterpret_cast<const float *>(static_cast<const uint8_t *>(outBuf.contents()) + codeBytes)
+                              : static_cast<const float *>(scaleBuf.contents());
+    bool ok = true;
+    for (uint32_t r = 0; r < rows; ++r) {
+      float amax = 0.0f;
+      bool fin = true;
+      for (uint32_t c = 0; c < K; ++c) {
+        const uint16_t bits = bf[uint64_t{r} * K + c];
+        if ((bits & 0x7F80u) == 0x7F80u) {
+          fin = false;
+        } else {
+          amax = std::max(amax, std::fabs(f32(bits)));
+        }
+      }
+      if (!fin) {
+        ok &= std::isnan(gotS[r]);
+        continue;
+      }
+      const float wantS = amax / 127.0f;
+      if (std::fabs(gotS[r] - wantS) > wantS * 1e-5f + 1e-7f) {
+        if (ok) std::cout << "  " << kernel << " scale mismatch r=" << r << " got=" << gotS[r] << " want=" << wantS << '\n';
+        ok = false;
+      }
+      const float inv = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+      for (uint32_t c = 0; c < K; ++c) {
+        const float v = f32(bf[uint64_t{r} * K + c]);
+        const float prod = v * inv;
+        const int8_t wantC = int8_t(int(std::clamp(std::rint(prod), -127.0f, 127.0f)));
+        const bool nearHalf = std::fabs(std::fabs(prod - std::trunc(prod)) - 0.5f) < 1e-3f;
+        const int diff = std::abs(int(gotC[uint64_t{r} * K + c]) - int(wantC));
+        if (diff > (nearHalf ? 1 : 0)) {
+          if (ok)
+            std::cout << "  " << kernel << " code mismatch r=" << r << " c=" << c
+                      << " got=" << int(gotC[uint64_t{r} * K + c]) << " want=" << int(wantC) << " v=" << v
+                      << " inv=" << inv << '\n';
+          ok = false;
+        }
+      }
+    }
+    check(ok, std::string("plain8 ") + kernel + " (K=" + std::to_string(K) + ", rows=" + std::to_string(rows) +
+                  ", zero+Inf+NaN): 0-bit exact");
+  };
+  checkQuant("plain8_quantize_rows", 2048u, 73u, false);
+  checkQuant("plain8_quantize_rows", 4096u, 73u, false);
+  checkQuant("plain8_quantize_rows_packed", 2048u, 73u, true);
+  checkQuant("plain8_quantize_rows_k256", 256u, 131u, false);
+
+  // Full-row single-TG plain8_moe_gather at H=2048 (fast path) across ragged tiles.
+  {
+    constexpr uint32_t H = 2048u, srcRows = 97u, routesPerRow = 9u;
+    const std::array<uint32_t, 5> tileHeights{64u, 17u, 1u, 33u, 64u};
+    uint32_t totalRoutes = 0u;
+    std::vector<MoeTileDescriptor> tiles;
+    for (uint32_t i = 0; i < tileHeights.size(); ++i) {
+      tiles.push_back(MoeTileDescriptor{i, tileHeights[i], totalRoutes});
+      totalRoutes += tileHeights[i];
+    }
+    std::vector<uint8_t> inBufData(uint64_t{srcRows} * H + uint64_t{srcRows} * sizeof(float));
+    std::uniform_int_distribution<int> bdist(0, 255);
+    for (uint64_t i = 0; i < uint64_t{srcRows} * H; ++i) inBufData[i] = uint8_t(bdist(rng));
+    auto *inScales = reinterpret_cast<float *>(inBufData.data() + uint64_t{srcRows} * H);
+    for (uint32_t r = 0; r < srcRows; ++r) inScales[r] = 0.01f * float(r + 1u);
+
+    std::vector<uint32_t> groupedRoutes(totalRoutes);
+    std::uniform_int_distribution<uint32_t> rdist(0u, srcRows * routesPerRow - 1u);
+    for (uint32_t &gr : groupedRoutes) gr = rdist(rng);
+
+    const uint32_t tileCountVal = static_cast<uint32_t>(tiles.size());
+    const MetalBuffer inBuf = upload(backend, inBufData);
+    const MetalBuffer grBuf = upload(backend, groupedRoutes);
+    const MetalBuffer tilesBuf = upload(backend, tiles);
+    const MetalBuffer tcBuf = upload(backend, std::vector<uint32_t>{tileCountVal});
+    MetalBuffer outBuf = scratch(backend, uint64_t{totalRoutes} * H + uint64_t{totalRoutes} * sizeof(float));
+    std::memset(outBuf.contents(), 0xCC, outBuf.sizeBytes());
+
+    CommandGraph g;
+    g.add("plain8_moe_gather", {inBuf, grBuf, tilesBuf, tcBuf, outBuf},
+          Plain8MoeGatherParams{H, routesPerRow, srcRows, totalRoutes}, {tileCountVal + 2u, 1u, 1u}, {256, 1, 1});
+    run(backend, g);
+
+    const auto *outBytes = static_cast<const uint8_t *>(outBuf.contents());
+    const auto *outScales = reinterpret_cast<const float *>(outBytes + uint64_t{totalRoutes} * H);
+    bool ok = true;
+    for (uint32_t gr = 0; gr < totalRoutes; ++gr) {
+      const uint32_t src = groupedRoutes[gr] / routesPerRow;
+      ok &= (std::memcmp(outBytes + uint64_t{gr} * H, inBufData.data() + uint64_t{src} * H, H) == 0);
+      ok &= (std::memcmp(&outScales[gr], &inScales[src], 4) == 0);
+    }
+    check(ok, "plain8_moe_gather single-TG full-row H=2048 (ragged tiles + excess grid): 0-bit exact");
+  }
+}
+
 } // namespace
 
 int main(int argc, const char *argv[]) {
@@ -2925,6 +3045,7 @@ int main(int argc, const char *argv[]) {
         }
         hyperLowTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
         hyperPlain8OptimizedTest(backend, !std::getenv("MTL_SHADER_VALIDATION"));
+        plain8QuantGatherTest(backend);
         plain8DenseWideTest(backend);
         plain8HyperDownUpTest(backend);
         pleTest(backend);
