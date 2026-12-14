@@ -943,8 +943,8 @@ void runFla8kCase(MetalBackend &backend, const GdnShape &shape, GdnStateFormat s
   {
     CommandGraph g;
     GDN::addPrefill(g, backend, flaBuf, shape, kTokens, state, GdnHeadOrder::Grouped);
-    // prepare + stage1 + fused stage2 + tiled gate = 4 dispatches.
-    require(g.dispatches().size() == 4, label + "4-SG fused FLA prefill did not emit 4 dispatches");
+    // prepare + stage1 + stage2 + stage3 = 4 dispatches.
+    require(g.dispatches().size() == 4, label + "3-stage parallel FLA prefill did not emit 4 dispatches");
     (void)backend.submitCommandAsync(g.dispatches()).wait();
   }
 

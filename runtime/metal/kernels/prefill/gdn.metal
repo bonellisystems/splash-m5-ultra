@@ -12,31 +12,28 @@ using namespace mpp::tensor_ops;
 constant constexpr uint GdnScanBlock = 16;
 
 // ============================================================================
-// Chunkwise WY-Transform Gated DeltaNet Prefill (C=64, D=128) — 4-SG Fused
+// 3-Stage Parallel FLA Chunkwise WY-Transform Gated DeltaNet Prefill (C=64, D=128)
 // - Stage 1 (4 SGs, 128 threads, grid (chunks, KeyHeads)):
-//     Pass 1: Q@K^T -> causal decay-masked bfloat A_qk staged in T_h (8 KiB)
-//             for 100% coalesced uint4 writes; computes Gamma, TailD, LogG.
-//     Pass 2: K@K^T -> factored decay + lean 4x16/32/64 triangular inversion
-//             (I + A)^(-1) -> W and U.
-// - Stage 2 (4 SGs, 128 threads, grid (ValueHeads*8, 1), 6.5 KiB TGEM = 4 TGs/core):
-//     Single-pass fused state recurrence + output projection (Rows=16):
-//     computes W@S^T and Gamma*(Q@S^T) while S_hi is hot in TGEM, updates
-//     S_reg in-place via multiply_accumulate (zero acc_s), accumulates
-//     A_qk @ U_tilde into acc_o, and writes coalesced uint4 O directly to
-//     recurrentRows — ZERO S_chunks DRAM, ZERO U_tilde DRAM!
-// - Tiled Gate (4 SGs, 128 threads, 0 TGEM, 0 barriers):
-//     64-token/TG bfloat4 RMSNorm + SiLU/Sigmoid gate into hidden.
-// All FLA stages assume params.tokens == params.chunks * 64.
+//     Shared K@K^T, zero-log/zero-exp factored decay (exact LogG fallback),
+//     lean 4x16/32/64 triangular inversion, 16-byte uint4 KV staging -> W, U.
+// - Stage 2 (4 SGs, 128 threads, grid (ValueHeads*8, 1), 6.25 KiB TGEM):
+//     Minimal-serial inter-chunk FP32 state recurrence (Rows=16): in-place
+//     multiply_accumulate S_reg update (zero acc_s, -16 regs/thread!) and
+//     software-pipelined U/TailD/Gamma prefetch across chunks.
+// - Stage 3 (4 SGs, 128 threads, grid (chunks, KeyHeads), 16 KiB TGEM):
+//     Chunk-parallel Q@K^T with zero-decay/zero-log/zero-exp factored M_h,
+//     2x 32-row split cutting peak live regs 96->64 floats/thread, half-K
+//     triangular M_h[0..31, 0..31] @ U_tilde (-25% M@U FLOPs & reads), and
+//     fused warp RMSNorm + SiLU/Sigmoid gate directly into hidden.
 // ============================================================================
 
 template <uint KeyHeads, uint ValueHeads, uint HeadDim>
 inline void gdn_fla_stage1_phase(
-    device const bfloat *q, device const bfloat *k, device const bfloat *v, device const float *decay,
-    device const bfloat *beta, device half *W_out, device half *U_out, device bfloat *Aqk_out,
-    device float *Gamma_out, device float *TailD_out, constant GDNFlaParams &p,
-    threadgroup half *KV_stage, threadgroup half *T_h, threadgroup float *D_raw, threadgroup float *B_raw,
-    threadgroup float *Gamma_all, threadgroup float *TailD, threadgroup float *LogG_all, threadgroup float *InvG,
-    threadgroup float *cross, uint2 gid, uint tid, uint lane, uint sg) {
+    device const bfloat *k, device const bfloat *v, device const float *decay, device const bfloat *beta,
+    device half *W_out, device half *U_out, device float *Gamma_out, device float *TailD_out,
+    constant GDNFlaParams &p, threadgroup half *KV_stage, threadgroup half *T_h, threadgroup float *D_raw,
+    threadgroup float *B_raw, threadgroup float *Gamma, threadgroup float *TailD, threadgroup float *InvG,
+    threadgroup float *LogG, threadgroup float *cross, uint2 gid, uint tid, uint lane, uint sg) {
   constexpr uint C = SPLASH_GDN_FLA_CHUNK; // 64
   constexpr uint D = HeadDim;              // 128
   constexpr uint HPK = ValueHeads / KeyHeads;
@@ -47,110 +44,18 @@ inline void gdn_fla_stage1_phase(
   const uint start = c * C;
   threadgroup half *A_h = KV_stage;
   threadgroup half *Tmp_h = KV_stage + C * C;
-  threadgroup bfloat *M_stage = reinterpret_cast<threadgroup bfloat *>(T_h); // 64*64*2 = 8 KiB
 
   constexpr int kStride = int(KeyHeads * D);
-  tensor<device bfloat, dextents<int, 2>, tensor_inline> tQ_dev(
-      const_cast<device bfloat *>(q + (ulong(start) * KeyHeads + kh) * D), dextents<int, 2>{int(D), int(C)},
-      array<int, 2>{1, kStride});
   tensor<device bfloat, dextents<int, 2>, tensor_inline> tK_dev(
       const_cast<device bfloat *>(k + (ulong(start) * KeyHeads + kh) * D), dextents<int, 2>{int(D), int(C)},
       array<int, 2>{1, kStride});
+  tensor<threadgroup half, dextents<int, 2>, tensor_inline> tKV(KV_stage, dextents<int, 2>{int(D), int(C)},
+                                                                array<int, 2>{1, int(D)});
   constexpr auto desc_kk = matmul2d_descriptor(C, C, D, false, true, false, matmul2d_descriptor::mode::multiply);
   matmul2d<desc_kk, execution_simdgroups<4>> op_kk;
-
-  // Pass 1: Q @ K^T -> causal decay-masked A_qk (coalesced uint4 writes via T_h) + Gamma/TailD/LogG.
-  // Keeping acc_qk scoped here matches Wave 19's exact peak register count (32 floats/thread).
-  uint ok_mask = 0u;
-  {
-    auto acc_qk = op_kk.template get_destination_cooperative_tensor<decltype(tQ_dev), decltype(tK_dev), float>();
-    op_kk.run(tQ_dev, tK_dev, acc_qk);
-    for (uint sub = 0; sub < HPK; ++sub) {
-      const uint vh = kh * HPK + sub;
-      threadgroup float *Gamma = Gamma_all + sub * C;
-      threadgroup float *LogG = LogG_all + sub * C;
-      if (sub > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (tid < C) D_raw[tid] = decay[(start + tid) * ValueHeads + vh];
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-
-      if (sg < 2u) {
-        const float d0 = D_raw[tid];
-        float x = d0;
-#pragma unroll
-        for (uint d = 1u; d < 32u; d <<= 1u) {
-          const float s = simd_shuffle_up(x, d);
-          if (lane >= d) x *= s;
-        }
-        Gamma[tid] = x;
-        const float lg = simd_prefix_inclusive_sum(log(max(d0, 1e-30f)));
-        LogG[tid] = lg;
-        if (tid == 31u) {
-          cross[0] = x;
-          cross[2] = lg;
-        }
-      } else {
-        const uint half_rev = (sg == 2u) ? (63u - lane) : (31u - lane);
-        float x = (lane == 0u) ? 1.0f : D_raw[half_rev + 1u];
-#pragma unroll
-        for (uint d = 1u; d < 32u; d <<= 1u) {
-          const float s = simd_shuffle_up(x, d);
-          if (lane >= d) x *= s;
-        }
-        TailD[half_rev] = x;
-        if (sg == 2u && lane == 31u) cross[1] = x * D_raw[32u];
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-
-      const float g_last = Gamma[63u] * cross[0];
-      const bool use_factored = (g_last > 1e-30f);
-      if (use_factored) ok_mask |= (1u << sub);
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (tid < C) {
-        const float g_val = (tid >= 32u) ? (Gamma[tid] * cross[0]) : Gamma[tid];
-        const float td_val = (tid < 32u) ? (TailD[tid] * cross[1]) : TailD[tid];
-        const float lg_val = (tid >= 32u) ? (LogG[tid] + cross[2]) : LogG[tid];
-        Gamma[tid] = g_val;
-        InvG[tid] = use_factored ? (1.0f / g_val) : 0.0f;
-        LogG[tid] = lg_val;
-        const ulong g_base = (ulong(c) * ValueHeads + vh) * C;
-        Gamma_out[g_base + tid] = g_val;
-        TailD_out[g_base + tid] = td_val;
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-
-#pragma unroll
-      for (ushort i = 0; i < acc_qk.get_capacity(); ++i) {
-        if (!acc_qk.is_valid_element(i)) continue;
-        const auto idx = acc_qk.get_multidimensional_index(i);
-        const uint r = idx[1], col = idx[0];
-        float val = 0.0f;
-        if (col <= r) {
-          const float dec = (col == r) ? 1.0f
-                            : (use_factored ? (Gamma[r] * InvG[col]) : fast::exp(LogG[r] - LogG[col]));
-          val = dec * acc_qk[i];
-        }
-        M_stage[r * C + col] = bfloat(val);
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-
-      // 100% coalesced 16-byte uint4 stores (512 uint4s = 4 uint4s/thread = 8 KiB).
-      const ulong aqk_base = (ulong(c) * ValueHeads + vh) * C * C;
-      device uint4 *aqk_dst = reinterpret_cast<device uint4 *>(Aqk_out + aqk_base);
-      threadgroup const uint4 *aqk_src = reinterpret_cast<threadgroup const uint4 *>(M_stage);
-#pragma unroll
-      for (uint e = 0u; e < 4u; ++e) {
-        const uint idx = e * Threads + tid;
-        aqk_dst[idx] = aqk_src[idx];
-      }
-    }
-  }
-
-  // Pass 2: K @ K^T -> lean Wave 19 4x16/32/64 triangular inversion -> W and U.
   auto acc_kk = op_kk.template get_destination_cooperative_tensor<decltype(tK_dev), decltype(tK_dev), float>();
   op_kk.run(tK_dev, tK_dev, acc_kk);
 
-  tensor<threadgroup half, dextents<int, 2>, tensor_inline> tKV(KV_stage, dextents<int, 2>{int(D), int(C)},
-                                                                array<int, 2>{1, int(D)});
   tensor<threadgroup half, dextents<int, 2>, tensor_inline> tT(T_h, dextents<int, 2>{int(C), int(C)},
                                                                array<int, 2>{1, int(C)});
   constexpr auto desc_tw = matmul2d_descriptor(C, D, C, false, false, false, matmul2d_descriptor::mode::multiply);
@@ -158,18 +63,64 @@ inline void gdn_fla_stage1_phase(
 
   for (uint sub = 0; sub < HPK; ++sub) {
     const uint vh = kh * HPK + sub;
-    const bool use_factored = ((ok_mask >> sub) & 1u) != 0u;
-    threadgroup float *Gamma = Gamma_all + sub * C;
-    threadgroup float *LogG = LogG_all + sub * C;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sub > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid < C) {
-      B_raw[tid] = float(beta[(start + tid) * ValueHeads + vh]);
-      InvG[tid] = use_factored ? (1.0f / Gamma[tid]) : 0.0f;
+      const ulong gi = ulong(start + tid) * ValueHeads + vh;
+      D_raw[tid] = decay[gi];
+      B_raw[tid] = float(beta[gi]);
     }
-    for (uint idx = tid * 4u; idx < C * C; idx += Threads * 4u)
-      reinterpret_cast<threadgroup half4 *>(T_h + idx)[0] = half4(0.0h);
+    threadgroup uint4 *T_u4 = reinterpret_cast<threadgroup uint4 *>(T_h);
+#pragma unroll
+    for (uint e = 0u; e < 4u; ++e) T_u4[e * Threads + tid] = uint4(0u);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
+    // Parallel warp prefix/suffix product for Gamma, InvG, and TailD across all 4 SGs (skips log() on fast path).
+    if (sg < 2u) {
+      float x = D_raw[tid];
+#pragma unroll
+      for (uint d = 1u; d < 32u; d <<= 1u) {
+        const float s = simd_shuffle_up(x, d);
+        if (lane >= d) x *= s;
+      }
+      Gamma[tid] = x;
+      InvG[tid] = 1.0f / x;
+      if (tid == 31u) cross[0] = x;
+    } else {
+      const uint half_rev = (sg == 2u) ? (63u - lane) : (31u - lane);
+      float x = (lane == 0u) ? 1.0f : D_raw[half_rev + 1u];
+#pragma unroll
+      for (uint d = 1u; d < 32u; d <<= 1u) {
+        const float s = simd_shuffle_up(x, d);
+        if (lane >= d) x *= s;
+      }
+      TailD[half_rev] = x;
+      if (sg == 2u && lane == 31u) cross[1] = x * D_raw[32u];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const float g_scale = cross[0];
+    const float g_last = Gamma[63u] * g_scale;
+    const bool use_factored = (g_last > 1e-30f);
+    if (!use_factored) {
+      if (sg < 2u) {
+        const float lg = simd_prefix_inclusive_sum(log(max(D_raw[tid], 1e-30f)));
+        LogG[tid] = lg;
+        if (tid == 31u) cross[2] = lg;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Write final Gamma_out / TailD_out and cache beta * gamma into TailD[tid] (private to tid until barrier).
+    // Raw Gamma[] and InvG[] remain untouched for the factored acc_kk -> A_h loop (0 extra barrier!).
+    if (tid < C) {
+      const float g_val = (tid >= 32u) ? (Gamma[tid] * g_scale) : Gamma[tid];
+      const float td_val = (tid < 32u) ? (TailD[tid] * cross[1]) : TailD[tid];
+      TailD[tid] = B_raw[tid] * g_val;
+      const ulong g_base = (ulong(c) * ValueHeads + vh) * C;
+      Gamma_out[g_base + tid] = g_val;
+      TailD_out[g_base + tid] = td_val;
+    }
+    const float cross_lg = use_factored ? 0.0f : cross[2];
 #pragma unroll
     for (ushort i = 0; i < acc_kk.get_capacity(); ++i) {
       if (!acc_kk.is_valid_element(i)) continue;
@@ -177,14 +128,21 @@ inline void gdn_fla_stage1_phase(
       const uint r = idx[1], col = idx[0];
       float val = 0.0f;
       if (col < r) {
-        const float dec = use_factored ? (Gamma[r] * InvG[col]) : fast::exp(LogG[r] - LogG[col]);
+        float dec;
+        if (use_factored) {
+          const float gr = (r >= 32u && col < 32u) ? (Gamma[r] * g_scale) : Gamma[r];
+          dec = gr * InvG[col];
+        } else {
+          const float lg_r = (r >= 32u) ? (LogG[r] + cross_lg) : LogG[r];
+          const float lg_c = (col >= 32u) ? (LogG[col] + cross_lg) : LogG[col];
+          dec = fast::exp(lg_r - lg_c);
+        }
         val = B_raw[r] * dec * acc_kk[i];
       }
       A_h[r * C + col] = half(val);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // Lean Wave 19 4x16 block-diagonal inversion (1 barrier, zero extra TGEM).
     if (tid < C) {
       const uint blk = tid >> 4, col = tid & 15u, base = blk * 16u;
       float t16[16];
@@ -263,13 +221,16 @@ inline void gdn_fla_stage1_phase(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // W = T @ (beta * gamma * K)
-    for (uint idx = tid * 4u; idx < C * D; idx += Threads * 4u) {
-      const uint t = idx / D, d = idx % D;
-      const float sc = B_raw[t] * Gamma[t];
-      const float4 kv =
-          float4(reinterpret_cast<device const bfloat4 *>(k + (ulong(start + t) * KeyHeads + kh) * D + d)[0]) * sc;
-      reinterpret_cast<threadgroup half4 *>(KV_stage + idx)[0] = half4(kv);
+    // W = T @ (beta * gamma * K) — 16-byte uint4 (8-element) coalesced staging using cached TailD[t] = beta * gamma.
+#pragma unroll
+    for (uint e = 0u; e < 8u; ++e) {
+      const uint idx8 = e * Threads + tid;
+      const uint t = idx8 >> 4u, d8 = (idx8 & 15u) * 8u;
+      const float sc = TailD[t];
+      const uint4 ku = *reinterpret_cast<device const uint4 *>(k + (ulong(start + t) * KeyHeads + kh) * D + d8);
+      const half4 k0 = half4(float4(as_type<bfloat4>(ku.xy)) * sc);
+      const half4 k1 = half4(float4(as_type<bfloat4>(ku.zw)) * sc);
+      reinterpret_cast<threadgroup uint4 *>(KV_stage)[idx8] = uint4(as_type<uint2>(k0), as_type<uint2>(k1));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     const ulong out_base = (ulong(c) * ValueHeads + vh) * C * D;
@@ -278,13 +239,16 @@ inline void gdn_fla_stage1_phase(
     op_tw.run(tT, tKV, tWout);
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // U = T @ (beta * V)
-    for (uint idx = tid * 4u; idx < C * D; idx += Threads * 4u) {
-      const uint t = idx / D, d = idx % D;
+    // U = T @ (beta * V) — 16-byte uint4 (8-element) coalesced staging.
+#pragma unroll
+    for (uint e = 0u; e < 8u; ++e) {
+      const uint idx8 = e * Threads + tid;
+      const uint t = idx8 >> 4u, d8 = (idx8 & 15u) * 8u;
       const float sc = B_raw[t];
-      const float4 vv =
-          float4(reinterpret_cast<device const bfloat4 *>(v + (ulong(start + t) * ValueHeads + vh) * D + d)[0]) * sc;
-      reinterpret_cast<threadgroup half4 *>(KV_stage + idx)[0] = half4(vv);
+      const uint4 vu = *reinterpret_cast<device const uint4 *>(v + (ulong(start + t) * ValueHeads + vh) * D + d8);
+      const half4 v0 = half4(float4(as_type<bfloat4>(vu.xy)) * sc);
+      const half4 v1 = half4(float4(as_type<bfloat4>(vu.zw)) * sc);
+      reinterpret_cast<threadgroup uint4 *>(KV_stage)[idx8] = uint4(as_type<uint2>(v0), as_type<uint2>(v1));
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     tensor<device half, dextents<int, 2>, tensor_inline> tUout(U_out + out_base, dextents<int, 2>{int(D), int(C)},
@@ -293,49 +257,37 @@ inline void gdn_fla_stage1_phase(
   }
 }
 
-// 4-SG Fused Stage 2 + Output (Rows=16, 128 threads, 256 TGs across 32 VHs, 6.5 KiB TGEM -> 4 TGs/core):
-//   Updates FP32 state S_reg in-place via multiply_accumulate (zero acc_s!) and computes this 16-row slice of
-//   O = Gamma * (Q @ S_hi^T) + A_qk @ U_tilde while S_hi and U_tilde are already hot in TGEM, writing coalesced
-//   uint4 bfloat outputs directly into `output` (recurrentRows) — ZERO S_chunks DRAM, ZERO U_tilde DRAM!
+// Stage 2 (4 SGs, 128 threads, grid (ValueHeads*8, 1), 6.25 KiB TGEM -> 4+ TGs/core):
+//   Strictly minimal sequential recurrence: in-place multiply_accumulate S_reg update (eliminates acc_s,
+//   saving 16 FP32 regs/thread!) + software-pipelined U/TailD/Gamma prefetch across chunks.
 template <uint KeyHeads, uint ValueHeads, uint HeadDim, class State>
-inline void gdn_fla_stage2_fused_phase(
-    device const bfloat *q, device const bfloat *k, device const half *W, device const half *U,
-    device const bfloat *Aqk, device const float *Gamma_in, device const float *TailD_in,
-    device const State *state_in, device State *state_out, device bfloat *output, constant GDNFlaParams &p,
+inline void gdn_fla_stage2_phase(
+    device const bfloat *k, device half *W, device half *U, device const float *Gamma_in, device const float *TailD_in,
+    device const State *state_in, device State *state_out, device half *S_chunks, constant GDNFlaParams &p,
     threadgroup uint *scratch, uint group, uint tid) {
   constexpr uint C = SPLASH_GDN_FLA_CHUNK; // 64
   constexpr uint D = HeadDim;              // 128
   constexpr uint Rows = 16;
+  constexpr uint Threads = 128;
   constexpr uint GroupsPerHead = D / Rows; // 8
-  static_assert(C == 64 && D == 128 && Rows == 16, "Fused 4-SG FLA Stage 2 requires C=64, D=128, Rows=16");
   const uint vh = group / GroupsPerHead;
   const uint kh = vh / (ValueHeads / KeyHeads);
   const uint row_base = (group % GroupsPerHead) * Rows;
   const ulong state_base = (ulong(vh) * D + row_base) * D;
 
-  // 6,656 B (6.5 KiB) TGEM -> 4 TGs/core on Apple10!
-  // S_hi (4 KiB): holds S_hi[16, 128] during op_ws/op_qs, then lower 2 KiB holds U_raw[64, 16]
-  // while disjoint upper 2 KiB holds O_bf[64, 16] during op_mu/op_su.
-  threadgroup half *S_hi = reinterpret_cast<threadgroup half *>(scratch);                 // 16 * 128 * 2 = 4096 B
-  threadgroup bfloat *O_bf = reinterpret_cast<threadgroup bfloat *>(S_hi + C * Rows);     // upper 2048 B of S_hi
-  threadgroup half *U_tg = S_hi + Rows * D;                                               // 64 * 16 * 2  = 2048 B
-  threadgroup float *tail_d = reinterpret_cast<threadgroup float *>(U_tg + C * Rows);     // 64 * 4       =  256 B
-  threadgroup float *gamma_c = tail_d + C;                                                // 64 * 4       =  256 B
+  threadgroup half *S_hi = reinterpret_cast<threadgroup half *>(scratch);            // 16 * 128 = 4 KiB
+  threadgroup half *U_tg = S_hi + Rows * D;                                          // 64 * 16  = 2 KiB
+  threadgroup float *tail_d = reinterpret_cast<threadgroup float *>(U_tg + C * Rows); // 64 * 4  = 256 B
 
-  tensor<threadgroup half, dextents<int, 2>, tensor_inline> tShi(
-      S_hi, dextents<int, 2>{int(D), int(Rows)}, array<int, 2>{1, int(D)});
-  tensor<threadgroup half, dextents<int, 2>, tensor_inline> tUraw(
-      S_hi, dextents<int, 2>{int(Rows), int(C)}, array<int, 2>{1, int(Rows)});
-  tensor<threadgroup half, dextents<int, 2>, tensor_inline> tUtg(
-      U_tg, dextents<int, 2>{int(Rows), int(C)}, array<int, 2>{1, int(Rows)});
+  tensor<threadgroup half, dextents<int, 2>, tensor_inline> tShi(S_hi, dextents<int, 2>{int(D), int(Rows)},
+                                                                 array<int, 2>{1, int(D)});
+  tensor<threadgroup half, dextents<int, 2>, tensor_inline> tUtg(U_tg, dextents<int, 2>{int(Rows), int(C)},
+                                                                 array<int, 2>{1, int(Rows)});
 
   constexpr auto desc_ws = matmul2d_descriptor(C, Rows, D, false, true, false, matmul2d_descriptor::mode::multiply);
-  constexpr auto desc_mu =
-      matmul2d_descriptor(C, Rows, C, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
   constexpr auto desc_su =
       matmul2d_descriptor(Rows, D, C, true, false, false, matmul2d_descriptor::mode::multiply_accumulate);
   matmul2d<desc_ws, execution_simdgroups<4>> op_ws;
-  matmul2d<desc_mu, execution_simdgroups<4>> op_mu;
   matmul2d<desc_su, execution_simdgroups<4>> op_su;
 
   constexpr int kStride = int(KeyHeads * D);
@@ -359,40 +311,47 @@ inline void gdn_fla_stage2_fused_phase(
 
   const uint t_vec = tid >> 1u;
   const uint r_vec = (tid & 1u) * 8u;
+  uint4 u_cur = uint4(0u);
+  float tail_cur = 0.0f;
+  float g_end_cur = 1.0f;
+  if (p.chunks > 0u) {
+    const ulong chunk0 = ulong(vh) * C * D;
+    const ulong g0 = ulong(vh) * C;
+    u_cur = *reinterpret_cast<device const uint4 *>(U + chunk0 + ulong(t_vec) * D + row_base + r_vec);
+    if (tid < C) tail_cur = TailD_in[g0 + tid];
+    g_end_cur = Gamma_in[g0 + C - 1u];
+  }
 
   for (uint c = 0u; c < p.chunks; ++c) {
     const uint start = c * C;
     const ulong chunk_base = (ulong(c) * ValueHeads + vh) * C * D;
-    const ulong aqk_base = (ulong(c) * ValueHeads + vh) * C * C;
-    const ulong g_base = (ulong(c) * ValueHeads + vh) * C;
-    const ulong qk_base = (ulong(start) * KeyHeads + kh) * D;
+    const ulong s_chunk_base = ((ulong(c) * ValueHeads + vh) * D + row_base) * D;
 
+    // Pure register->TGEM staging (zero DRAM stall before Barrier 1!).
 #pragma unroll
     for (ushort i = 0; i < S_reg.get_capacity(); ++i) {
       if (!S_reg.is_valid_element(i)) continue;
       const auto idx = S_reg.get_multidimensional_index(i);
       S_hi[idx[1] * D + idx[0]] = half(S_reg[i]);
     }
-    if (tid < C)
-      tail_d[tid] = TailD_in[g_base + tid];
-    else
-      gamma_c[tid - C] = Gamma_in[g_base + (tid - C)];
-    reinterpret_cast<threadgroup uint4 *>(U_tg + t_vec * Rows + r_vec)[0] =
-        reinterpret_cast<device const uint4 *>(U + chunk_base + ulong(t_vec) * D + row_base + r_vec)[0];
+    if (tid < C) tail_d[tid] = tail_cur;
+    reinterpret_cast<threadgroup uint4 *>(U_tg + t_vec * Rows + r_vec)[0] = u_cur;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     tensor<device half, dextents<int, 2>, tensor_inline> tW(
-        const_cast<device half *>(W + chunk_base), dextents<int, 2>{int(D), int(C)}, array<int, 2>{1, int(D)});
-    tensor<device bfloat, dextents<int, 2>, tensor_inline> tQ(
-        const_cast<device bfloat *>(q + qk_base), dextents<int, 2>{int(D), int(C)}, array<int, 2>{1, kStride});
+        W + chunk_base, dextents<int, 2>{int(D), int(C)}, array<int, 2>{1, int(D)});
     auto acc_ws = op_ws.template get_destination_cooperative_tensor<decltype(tW), decltype(tShi), float>();
-    auto acc_o = op_ws.template get_destination_cooperative_tensor<decltype(tQ), decltype(tShi), float>();
     op_ws.run(tW, tShi, acc_ws);
-    op_ws.run(tQ, tShi, acc_o);
+    // Coalesced 16-byte S_chunks writes + S_reg decay scale overlap with tail SGs finishing op_ws.
+    for (uint idx = tid * 8u; idx < Rows * D; idx += Threads * 8u) {
+      reinterpret_cast<device uint4 *>(S_chunks + s_chunk_base + idx)[0] =
+          reinterpret_cast<threadgroup const uint4 *>(S_hi + idx)[0];
+    }
+    const float g_end = g_end_cur;
 #pragma unroll
-    for (ushort i = 0; i < acc_o.get_capacity(); ++i) {
-      if (!acc_o.is_valid_element(i)) continue;
-      acc_o[i] *= gamma_c[acc_o.get_multidimensional_index(i)[1]];
+    for (ushort i = 0; i < S_reg.get_capacity(); ++i) {
+      if (!S_reg.is_valid_element(i)) continue;
+      S_reg[i] *= g_end;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -406,30 +365,23 @@ inline void gdn_fla_stage2_fused_phase(
       S_hi[pos] = half(ut);
       U_tg[pos] = half(ut * tail_d[t]);
     }
-    const float g_end = gamma_c[C - 1u];
-#pragma unroll
-    for (ushort i = 0; i < S_reg.get_capacity(); ++i) {
-      if (!S_reg.is_valid_element(i)) continue;
-      S_reg[i] *= g_end;
-    }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    tensor<device bfloat, dextents<int, 2>, tensor_inline> tM(
-        const_cast<device bfloat *>(Aqk + aqk_base), dextents<int, 2>{int(C), int(C)}, array<int, 2>{1, int(C)});
+    // Prefetch next chunk's U, TailD, Gamma_end while writing U_tilde and running in-place op_su!
+    if (c + 1u < p.chunks) {
+      const ulong next_chunk = (ulong(c + 1u) * ValueHeads + vh) * C * D;
+      const ulong next_g = (ulong(c + 1u) * ValueHeads + vh) * C;
+      u_cur = *reinterpret_cast<device const uint4 *>(U + next_chunk + ulong(t_vec) * D + row_base + r_vec);
+      if (tid < C) tail_cur = TailD_in[next_g + tid];
+      g_end_cur = Gamma_in[next_g + C - 1u];
+    }
+    reinterpret_cast<device uint4 *>(U + chunk_base + ulong(t_vec) * D + row_base + r_vec)[0] =
+        reinterpret_cast<threadgroup const uint4 *>(S_hi + t_vec * Rows + r_vec)[0];
+
     tensor<device bfloat, dextents<int, 2>, tensor_inline> tK(
-        const_cast<device bfloat *>(k + qk_base), dextents<int, 2>{int(D), int(C)}, array<int, 2>{1, kStride});
-    op_mu.run(tM, tUraw, acc_o);
-#pragma unroll
-    for (ushort i = 0; i < acc_o.get_capacity(); ++i) {
-      if (!acc_o.is_valid_element(i)) continue;
-      const auto idx = acc_o.get_multidimensional_index(i);
-      O_bf[idx[1] * Rows + idx[0]] = bfloat(acc_o[i]);
-    }
+        const_cast<device bfloat *>(k + (ulong(start) * KeyHeads + kh) * D), dextents<int, 2>{int(D), int(C)},
+        array<int, 2>{1, kStride});
     op_su.run(tUtg, tK, S_reg);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    reinterpret_cast<device uint4 *>(output + ((ulong(start + t_vec) * ValueHeads + vh) * D + row_base + r_vec))[0] =
-        reinterpret_cast<threadgroup const uint4 *>(O_bf + t_vec * Rows + r_vec)[0];
     if (c + 1u < p.chunks) threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
@@ -447,7 +399,197 @@ inline void gdn_fla_stage2_fused_phase(
   }
 }
 
-// Zero-barrier, zero-TGEM tiled prefill RMSNorm + SiLU/Sigmoid gate:
+// Stage 3 (4 SGs, 128 threads, grid (chunks, KeyHeads), EXACTLY 16 KiB TGEM -> 2 TGs/core):
+//   - Zero-decay/zero-log/zero-exp factored M_h (exact LogG fallback when Gamma[63] <= 1e-30f).
+//   - 2x 32-row split (M_row=32, N=128) keeps O_half in disjoint upper 8 KiB while cutting peak
+//     live registers 96 -> 64 floats/thread AND cutting M@U_tilde FLOPs & reads by 25% via
+//     triangular K=32 on rows 0..31!
+template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim, uint PackedWidth, class W>
+inline void gdn_fla_stage3_gated_phase(
+    device const bfloat *q, device const bfloat *k, device half *U_tilde, device half *S_chunks,
+    device const float *decay, device const float *Gamma_in, device const bfloat *packed, device const W *norm_weight,
+    device bfloat *hidden, constant GDNFlaParams &p, threadgroup uint *scratch_u, uint2 gid, uint tid, uint lane,
+    uint sg) {
+  constexpr uint C = SPLASH_GDN_FLA_CHUNK; // 64
+  constexpr uint HalfC = C / 2u;           // 32
+  constexpr uint D = HeadDim;              // 128
+  constexpr uint HPK = ValueHeads / KeyHeads;
+  const uint c = gid.x, kh = gid.y;
+  const uint start = c * C;
+  const bool tiled = (p.flags & GDN_TILED_HEADS) != 0u;
+  const bool sigmoid_gate = (p.flags & GDN_SIGMOID_GATE) != 0u;
+
+  // 16 KiB scratch_u layout:
+  //   [0..8191 B]:     M_h[64 * 64] (bfloat)
+  //   [8192..16383 B]: Gamma[64] + InvG[64] during M_h build, then O_half[32 * 128] (bfloat) during output!
+  threadgroup bfloat *M_h = reinterpret_cast<threadgroup bfloat *>(scratch_u);
+  threadgroup bfloat *O_half = reinterpret_cast<threadgroup bfloat *>(scratch_u + 2048u);
+  threadgroup float *Gamma = reinterpret_cast<threadgroup float *>(scratch_u + 2048u);
+  threadgroup float *InvG = reinterpret_cast<threadgroup float *>(scratch_u + 2112u);
+
+  constexpr int kStride = int(KeyHeads * D);
+  const ulong qk_base = (ulong(start) * KeyHeads + kh) * D;
+  tensor<device bfloat, dextents<int, 2>, tensor_inline> tQ_full(
+      const_cast<device bfloat *>(q + qk_base), dextents<int, 2>{int(D), int(C)}, array<int, 2>{1, kStride});
+  tensor<device bfloat, dextents<int, 2>, tensor_inline> tK_full(
+      const_cast<device bfloat *>(k + qk_base), dextents<int, 2>{int(D), int(C)}, array<int, 2>{1, kStride});
+  tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> tM0(
+      M_h, dextents<int, 2>{int(HalfC), int(HalfC)}, array<int, 2>{1, int(C)});
+  tensor<threadgroup bfloat, dextents<int, 2>, tensor_inline> tM1(
+      M_h + HalfC * C, dextents<int, 2>{int(C), int(HalfC)}, array<int, 2>{1, int(C)});
+
+  constexpr auto desc_qk = matmul2d_descriptor(C, C, D, false, true, false, matmul2d_descriptor::mode::multiply);
+  constexpr auto desc_qs32 = matmul2d_descriptor(HalfC, D, D, false, true, false, matmul2d_descriptor::mode::multiply);
+  constexpr auto desc_mu32 =
+      matmul2d_descriptor(HalfC, D, HalfC, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+  constexpr auto desc_mu64 =
+      matmul2d_descriptor(HalfC, D, C, false, false, false, matmul2d_descriptor::mode::multiply_accumulate);
+  matmul2d<desc_qk, execution_simdgroups<4>> op_qk;
+  matmul2d<desc_qs32, execution_simdgroups<4>> op_qs32;
+  matmul2d<desc_mu32, execution_simdgroups<4>> op_mu32;
+  matmul2d<desc_mu64, execution_simdgroups<4>> op_mu64;
+
+  auto acc_qk = op_qk.template get_destination_cooperative_tensor<decltype(tQ_full), decltype(tK_full), float>();
+  op_qk.run(tQ_full, tK_full, acc_qk);
+
+  const uint d4 = lane * 4u;
+  const float4 nw = float4(*reinterpret_cast<device const vec<W, 4> *>(norm_weight + d4));
+
+  for (uint sub = 0; sub < HPK; ++sub) {
+    const uint vh = kh * HPK + sub;
+    const ulong chunk_base = (ulong(c) * ValueHeads + vh) * C * D;
+    const ulong s_base = (ulong(c) * ValueHeads + vh) * D * D;
+    const ulong g_base = (ulong(c) * ValueHeads + vh) * C;
+    const uint out_head = gdn_output_head<KeyHeads, ValueHeads>(vh, tiled);
+
+    if (sub > 0u) threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < C) {
+      const float g = Gamma_in[g_base + tid];
+      Gamma[tid] = g;
+      InvG[tid] = 1.0f / g;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const bool use_factored = (Gamma[C - 1u] > 1e-30f);
+    if (!use_factored) {
+      if (sg < 2u) {
+        const float d0 = decay[(start + tid) * ValueHeads + vh];
+        InvG[tid] = simd_prefix_inclusive_sum(log(max(d0, 1e-30f)));
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const float cross_lg = use_factored ? 0.0f : InvG[31u];
+#pragma unroll
+    for (ushort i = 0; i < acc_qk.get_capacity(); ++i) {
+      if (!acc_qk.is_valid_element(i)) continue;
+      const auto idx = acc_qk.get_multidimensional_index(i);
+      const uint r = idx[1], col = idx[0];
+      float val = 0.0f;
+      if (col <= r) {
+        float dec;
+        if (col == r) {
+          dec = 1.0f;
+        } else if (use_factored) {
+          dec = Gamma[r] * InvG[col];
+        } else {
+          const float lg_r = (r >= 32u) ? (InvG[r] + cross_lg) : InvG[r];
+          const float lg_c = (col >= 32u) ? (InvG[col] + cross_lg) : InvG[col];
+          dec = fast::exp(lg_r - lg_c);
+        }
+        val = dec * acc_qk[i];
+      }
+      M_h[r * C + col] = bfloat(val);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    tensor<device half, dextents<int, 2>, tensor_inline> tS(
+        S_chunks + s_base, dextents<int, 2>{int(D), int(D)}, array<int, 2>{1, int(D)});
+
+    auto emit_half = [&](uint row_off) {
+      for (uint rt = sg; rt < HalfC; rt += 4u) {
+        const uint token = start + row_off + rt;
+        const float4 val = float4(*reinterpret_cast<threadgroup const bfloat4 *>(O_half + rt * D + d4));
+        const float ss = simd_sum(val.x * val.x + val.y * val.y + val.z * val.z + val.w * val.w);
+        const float inv = rsqrt(ss / float(D) + kRmsEpsilon);
+        const bfloat4 norm_bf = bfloat4(val * inv * nw);
+        const float4 z = float4(*reinterpret_cast<device const bfloat4 *>(
+            packed + ulong(token) * PackedWidth + ConvDim + vh * D + d4));
+        const float4 g = sigmoid_gate
+                             ? float4(splash_sigmoid(z.x), splash_sigmoid(z.y), splash_sigmoid(z.z), splash_sigmoid(z.w))
+                             : float4(splash_silu(z.x), splash_silu(z.y), splash_silu(z.z), splash_silu(z.w));
+        const ulong hbase = (ulong(token) * ValueHeads + out_head) * D + d4;
+        *reinterpret_cast<device bfloat4 *>(hidden + hbase) = bfloat4(float4(norm_bf) * g);
+      }
+    };
+
+    // Half 0 (rows 0..31): triangular M_h[0..31, 0..31] @ U_tilde[0..31, 0..127] (half K = -50% FLOPs & U reads!).
+    {
+      tensor<device bfloat, dextents<int, 2>, tensor_inline> tQ0(
+          const_cast<device bfloat *>(q + qk_base), dextents<int, 2>{int(D), int(HalfC)}, array<int, 2>{1, kStride});
+      tensor<device half, dextents<int, 2>, tensor_inline> tU0(
+          U_tilde + chunk_base, dextents<int, 2>{int(D), int(HalfC)}, array<int, 2>{1, int(D)});
+      auto acc_o = op_qs32.template get_destination_cooperative_tensor<decltype(tQ0), decltype(tS), float>();
+      op_qs32.run(tQ0, tS, acc_o);
+      int prev_r = -1;
+      float prev_g = 1.0f;
+#pragma unroll
+      for (ushort i = 0; i < acc_o.get_capacity(); ++i) {
+        if (!acc_o.is_valid_element(i)) continue;
+        const int r = acc_o.get_multidimensional_index(i)[1];
+        if (r != prev_r) {
+          prev_r = r;
+          prev_g = Gamma_in[g_base + uint(r)];
+        }
+        acc_o[i] *= prev_g;
+      }
+      op_mu32.run(tM0, tU0, acc_o);
+#pragma unroll
+      for (ushort i = 0; i < acc_o.get_capacity(); ++i) {
+        if (!acc_o.is_valid_element(i)) continue;
+        const auto idx = acc_o.get_multidimensional_index(i);
+        O_half[idx[1] * D + idx[0]] = bfloat(acc_o[i]);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      emit_half(0u);
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Half 1 (rows 32..63): full K=64 M_h[32..63, 0..63] @ U_tilde[0..63, 0..127].
+    {
+      tensor<device bfloat, dextents<int, 2>, tensor_inline> tQ1(
+          const_cast<device bfloat *>(q + qk_base + ulong(HalfC) * kStride), dextents<int, 2>{int(D), int(HalfC)},
+          array<int, 2>{1, kStride});
+      tensor<device half, dextents<int, 2>, tensor_inline> tU1(
+          U_tilde + chunk_base, dextents<int, 2>{int(D), int(C)}, array<int, 2>{1, int(D)});
+      auto acc_o = op_qs32.template get_destination_cooperative_tensor<decltype(tQ1), decltype(tS), float>();
+      op_qs32.run(tQ1, tS, acc_o);
+      int prev_r = -1;
+      float prev_g = 1.0f;
+#pragma unroll
+      for (ushort i = 0; i < acc_o.get_capacity(); ++i) {
+        if (!acc_o.is_valid_element(i)) continue;
+        const int r = acc_o.get_multidimensional_index(i)[1];
+        if (r != prev_r) {
+          prev_r = r;
+          prev_g = Gamma_in[g_base + HalfC + uint(r)];
+        }
+        acc_o[i] *= prev_g;
+      }
+      op_mu64.run(tM1, tU1, acc_o);
+#pragma unroll
+      for (ushort i = 0; i < acc_o.get_capacity(); ++i) {
+        if (!acc_o.is_valid_element(i)) continue;
+        const auto idx = acc_o.get_multidimensional_index(i);
+        O_half[idx[1] * D + idx[0]] = bfloat(acc_o[i]);
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      emit_half(HalfC);
+    }
+  }
+}
+
+// Zero-barrier, zero-TGEM tiled prefill RMSNorm + SiLU/Sigmoid gate for non-FLA / remainder tokens:
 // Grid = ((tokens + 63) / 64, ValueHeads, 1), 128 threads (4 SGs x 16 tokens/SG, bfloat4 warp simd_sum).
 template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim, uint PackedWidth, class W>
 inline void gdn_gate_prefill_tiled_phase(
@@ -769,17 +911,15 @@ GDN_SCAN_PREFILL_BATCH_ENTRY(prefill_gdn_scan_batch_vh64, 16, 64, 128)
 
 #define GDN_FLA_STAGE1_ENTRY(Name, KeyHeads, ValueHeads, HeadDim)              \
   kernel void Name(                                                            \
-      device const bfloat *q [[buffer(0)]],                                    \
-      device const bfloat *k [[buffer(1)]],                                    \
-      device const bfloat *v [[buffer(2)]],                                    \
-      device const float *decay [[buffer(3)]],                                 \
-      device const bfloat *beta [[buffer(4)]],                                 \
-      device half *W_out [[buffer(5)]],                                        \
-      device half *U_out [[buffer(6)]],                                        \
-      device bfloat *Aqk_out [[buffer(7)]],                                    \
-      device float *Gamma_out [[buffer(8)]],                                   \
-      device float *TailD_out [[buffer(9)]],                                   \
-      constant GDNFlaParams &p [[buffer(10)]],                                 \
+      device const bfloat *k [[buffer(0)]],                                    \
+      device const bfloat *v [[buffer(1)]],                                    \
+      device const float *decay [[buffer(2)]],                                 \
+      device const bfloat *beta [[buffer(3)]],                                 \
+      device half *W_out [[buffer(4)]],                                        \
+      device half *U_out [[buffer(5)]],                                        \
+      device float *Gamma_out [[buffer(6)]],                                   \
+      device float *TailD_out [[buffer(7)]],                                   \
+      constant GDNFlaParams &p [[buffer(8)]],                                  \
       uint2 gid [[threadgroup_position_in_grid]],                              \
       uint tid [[thread_index_in_threadgroup]],                                \
       uint lane [[thread_index_in_simdgroup]],                                 \
@@ -787,15 +927,13 @@ GDN_SCAN_PREFILL_BATCH_ENTRY(prefill_gdn_scan_batch_vh64, 16, 64, 128)
     threadgroup half KV_stage[SPLASH_GDN_FLA_CHUNK * HeadDim];                 \
     threadgroup half T_h[SPLASH_GDN_FLA_CHUNK * SPLASH_GDN_FLA_CHUNK];         \
     threadgroup float D_raw[SPLASH_GDN_FLA_CHUNK],                             \
-        B_raw[SPLASH_GDN_FLA_CHUNK],                                           \
-        Gamma_all[(ValueHeads / KeyHeads) * SPLASH_GDN_FLA_CHUNK],             \
-        TailD[SPLASH_GDN_FLA_CHUNK],                                           \
-        LogG_all[(ValueHeads / KeyHeads) * SPLASH_GDN_FLA_CHUNK],              \
-        InvG[SPLASH_GDN_FLA_CHUNK], cross[3];                                  \
+        B_raw[SPLASH_GDN_FLA_CHUNK], Gamma[SPLASH_GDN_FLA_CHUNK],              \
+        TailD[SPLASH_GDN_FLA_CHUNK], InvG[SPLASH_GDN_FLA_CHUNK],               \
+        LogG[SPLASH_GDN_FLA_CHUNK], cross[3];                                  \
     gdn_fla_stage1_phase<KeyHeads, ValueHeads, HeadDim>(                       \
-        q, k, v, decay, beta, W_out, U_out, Aqk_out, Gamma_out, TailD_out, p,  \
-        KV_stage, T_h, D_raw, B_raw, Gamma_all, TailD, LogG_all, InvG, cross,  \
-        gid, tid, lane, sg);                                                   \
+        k, v, decay, beta, W_out, U_out, Gamma_out, TailD_out, p, KV_stage,    \
+        T_h, D_raw, B_raw, Gamma, TailD, InvG, LogG, cross, gid, tid, lane,    \
+        sg);                                                                   \
   }
 GDN_FLA_STAGE1_ENTRY(prefill_gdn_fla_stage1, 16, 48, 128)
 GDN_FLA_STAGE1_ENTRY(prefill_gdn_fla_stage1_vh32, 16, 32, 128)
@@ -804,22 +942,20 @@ GDN_FLA_STAGE1_ENTRY(prefill_gdn_fla_stage1_vh64, 16, 64, 128)
 
 #define GDN_FLA_STAGE2_KERNEL(Name, KeyHeads, ValueHeads, HeadDim, State)      \
   kernel void Name(                                                            \
-      device const bfloat *q [[buffer(0)]],                                    \
-      device const bfloat *k [[buffer(1)]],                                    \
-      device const half *W [[buffer(2)]],                                      \
-      device const half *U [[buffer(3)]],                                      \
-      device const bfloat *Aqk [[buffer(4)]],                                  \
-      device const float *Gamma_in [[buffer(5)]],                              \
-      device const float *TailD_in [[buffer(6)]],                              \
-      device const State *state_in [[buffer(7)]],                              \
-      device State *state_out [[buffer(8)]],                                   \
-      device bfloat *output [[buffer(9)]],                                     \
-      constant GDNFlaParams &p [[buffer(10)]],                                 \
+      device const bfloat *k [[buffer(0)]],                                    \
+      device half *W [[buffer(1)]],                                            \
+      device half *U [[buffer(2)]],                                            \
+      device const float *Gamma_in [[buffer(3)]],                              \
+      device const float *TailD_in [[buffer(4)]],                              \
+      device const State *state_in [[buffer(5)]],                              \
+      device State *state_out [[buffer(6)]],                                   \
+      device half *S_chunks [[buffer(7)]],                                     \
+      constant GDNFlaParams &p [[buffer(8)]],                                  \
       uint group [[threadgroup_position_in_grid]],                             \
       uint tid [[thread_index_in_threadgroup]]) {                              \
-    threadgroup uint scratch[1664]; /* 6,656 B = 6.5 KiB -> 4 TGs/core */      \
-    gdn_fla_stage2_fused_phase<KeyHeads, ValueHeads, HeadDim, State>(          \
-        q, k, W, U, Aqk, Gamma_in, TailD_in, state_in, state_out, output, p,   \
+    threadgroup uint scratch[1600]; /* 6,400 B = 6.25 KiB -> 4+ TGs/core */    \
+    gdn_fla_stage2_phase<KeyHeads, ValueHeads, HeadDim, State>(                \
+        k, W, U, Gamma_in, TailD_in, state_in, state_out, S_chunks, p,         \
         scratch, group, tid);                                                  \
   }
 #define GDN_FLA_STAGE2_ENTRY(Name, KeyHeads, ValueHeads, HeadDim)              \
@@ -830,6 +966,38 @@ GDN_FLA_STAGE2_ENTRY(prefill_gdn_fla_stage2_vh32, 16, 32, 128)
 GDN_FLA_STAGE2_ENTRY(prefill_gdn_fla_stage2_vh64, 16, 64, 128)
 #undef GDN_FLA_STAGE2_ENTRY
 #undef GDN_FLA_STAGE2_KERNEL
+
+#define GDN_FLA_STAGE3_ENTRY(Name, KeyHeads, ValueHeads, HeadDim, ConvDim,     \
+                             PackedWidth, W)                                   \
+  kernel void Name(                                                            \
+      device const bfloat *q [[buffer(0)]],                                    \
+      device const bfloat *k [[buffer(1)]],                                    \
+      device half *U_tilde [[buffer(2)]],                                      \
+      device half *S_chunks [[buffer(3)]],                                     \
+      device const float *decay [[buffer(4)]],                                 \
+      device const float *Gamma_in [[buffer(5)]],                              \
+      device const bfloat *packed [[buffer(6)]],                               \
+      device const W *norm_weight [[buffer(7)]],                               \
+      device bfloat *hidden [[buffer(8)]],                                     \
+      constant GDNFlaParams &p [[buffer(9)]],                                  \
+      uint2 gid [[threadgroup_position_in_grid]],                              \
+      uint tid [[thread_index_in_threadgroup]],                                \
+      uint lane [[thread_index_in_simdgroup]],                                 \
+      uint sg [[simdgroup_index_in_threadgroup]]) {                            \
+    threadgroup uint scratch_u[SPLASH_GDN_FLA_CHUNK * HeadDim / 2u];           \
+    gdn_fla_stage3_gated_phase<KeyHeads, ValueHeads, HeadDim, ConvDim,         \
+                               PackedWidth, W>(                                \
+        q, k, U_tilde, S_chunks, decay, Gamma_in, packed, norm_weight, hidden, \
+        p, scratch_u, gid, tid, lane, sg);                                     \
+  }
+GDN_FLA_STAGE3_ENTRY(prefill_gdn_fla_stage3, 16, 48, 128, 10240, 16640, bfloat)
+GDN_FLA_STAGE3_ENTRY(prefill_gdn_fla_stage3_f32, 16, 48, 128, 10240, 16640, float)
+GDN_FLA_STAGE3_ENTRY(prefill_gdn_fla_stage3_vh32, 16, 32, 128, 8192, 12544, bfloat)
+GDN_FLA_STAGE3_ENTRY(prefill_gdn_fla_stage3_vh32_f32, 16, 32, 128, 8192, 12544, float)
+GDN_FLA_STAGE3_ENTRY(prefill_gdn_fla_stage3_vh64, 16, 64, 128, 12288, 20736, bfloat)
+GDN_FLA_STAGE3_ENTRY(prefill_gdn_fla_stage3_vh64_f32, 16, 64, 128, 12288, 20736, float)
+GDN_FLA_STAGE3_ENTRY(prefill_gdn_fla_stage3_p16512_f32, 16, 48, 128, 10240, 16512, float)
+#undef GDN_FLA_STAGE3_ENTRY
 
 #define GDN_GATE_TILED_ENTRY(Name, KeyHeads, ValueHeads, HeadDim, ConvDim,     \
                              PackedWidth, W)                                   \
